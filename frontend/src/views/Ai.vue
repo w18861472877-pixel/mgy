@@ -210,17 +210,17 @@ onMounted(async () => {
 <style scoped>
 .ai3 { display: grid; grid-template-columns: 248px 1fr 1.05fr; gap: 14px; height: calc(100vh - 102px); transition: grid-template-columns .18s; }
 .ai3.hist-off { grid-template-columns: 52px 1fr 1.05fr; }
-.ai3 > * { min-width: 0; }
+.ai3 > * { min-width: 0; min-height: 0; }
 
 /* 左栏 历史 */
-.hist { background: #fff; border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; }
+.hist { background: #fff; border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; height: 100%; }
 .hist-top { display: flex; align-items: center; gap: 8px; padding: 12px 12px 10px; border-bottom: 1px solid var(--line); }
 .hist.collapsed .hist-top { padding: 12px 0; justify-content: center; }
 .hist-title { flex: 1; font-size: 15px; font-weight: 700; }
 .icobtn { border: 1px solid var(--line); background: #fff; color: var(--mut); width: 28px; height: 28px; border-radius: 7px; cursor: pointer; font-size: 14px; line-height: 1; display: flex; align-items: center; justify-content: center; }
 .icobtn:hover { border-color: var(--accent); color: var(--accent); }
 .icobtn.new { margin: 10px auto; font-size: 18px; }
-.hist-list { flex: 1; overflow: auto; padding: 8px; }
+.hist-list { flex: 1; min-height: 0; overflow: auto; padding: 8px; }
 .conv { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-radius: 8px; cursor: pointer; border: 1px solid transparent; margin-bottom: 2px; }
 .conv:hover { background: #f1f4f9; }
 .conv.on { background: #eaf1ff; border-color: var(--accent); }
@@ -229,8 +229,8 @@ onMounted(async () => {
 .conv-x:hover { background: #fdecec; color: var(--down); }
 
 /* 中栏 对话 */
-.chatbox { background: #fff; border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; }
-.msgs { flex: 1; overflow: auto; padding: 18px; display: flex; flex-direction: column; gap: 14px; }
+.chatbox { background: #fff; border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; height: 100%; min-height: 0; }
+.msgs { flex: 1; min-height: 0; overflow: auto; padding: 18px; display: flex; flex-direction: column; gap: 14px; }
 .m { max-width: 88%; padding: 12px 14px; border-radius: 12px; font-size: 13px; line-height: 1.8; white-space: pre-wrap; }
 .m.u { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 3px; }
 .m.a { align-self: flex-start; background: #f1f4f9; border-bottom-left-radius: 3px; }
@@ -245,11 +245,11 @@ onMounted(async () => {
 .inbar input.q:focus { border-color: var(--accent); }
 
 /* 右栏 画布 */
-.canvas { background: #fff; border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; }
+.canvas { background: #fff; border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; height: 100%; min-height: 0; }
 .canvas-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
 .canvas-top h3 { font-size: 15px; }
 .canvas-act { display: flex; gap: 8px; flex-shrink: 0; }
-.canvas-body { flex: 1; overflow: auto; padding: 18px 22px; }
+.canvas-body { flex: 1; min-height: 0; overflow: auto; padding: 18px 22px; }
 .canvas-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--mut); padding: 24px; }
 .canvas-empty .big { font-size: 44px; margin-bottom: 12px; }
 

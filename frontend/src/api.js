@@ -1,0 +1,157 @@
+import axios from 'axios'
+
+export const api = axios.create({ baseURL: '/api', timeout: 30000 })
+
+// 每次请求自动注入当前用户信息（X-User / X-Role），后端据此鉴权
+api.interceptors.request.use(config => {
+  const user = JSON.parse(localStorage.getItem('user') || 'null')
+  if (user) {
+    config.headers['X-User'] = user.username || 'admin'
+    config.headers['X-Role'] = user.role || 'admin'
+  }
+  return config
+})
+
+export const getPeriods = () => api.get('/overview/periods').then(r => r.data)
+export const getCompanies = () => api.get('/overview/companies').then(r => r.data)
+export const getOverview = (period, company) => api.get('/overview', { params: { period, company } }).then(r => r.data)
+export const getDetailTables = () => api.get('/detail/tables').then(r => r.data)
+export const getDetailPreview = (table, page = 1, pageSize = 100) =>
+  api.get('/detail/preview', { params: { table, page, pageSize } }).then(r => r.data)
+export const getWarehouses = () => api.get('/inventory/warehouses').then(r => r.data)
+export const getInventory = (period, wh) => api.get('/inventory2', { params: { period, wh } }).then(r => r.data)
+export const getCvp = (period, company) => api.get('/cvp', { params: { period, company } }).then(r => r.data)
+export const getProduction = (period) => api.get('/production', { params: { period } }).then(r => r.data)
+
+export const aiAnalyze = (question, period, company) => api.post('/ai/analyze', { question, period, company }).then(r => r.data)
+export const getConversations = () => api.get('/ai/conversations').then(r => r.data)
+export const getConversation = (id) => api.get('/ai/conversations/' + id).then(r => r.data)
+export const delConversation = (id) => api.delete('/ai/conversations/' + id).then(r => r.data)
+
+export const getReports = () => api.get('/reports').then(r => r.data)
+export const saveReport = (d) => api.post('/reports', d).then(r => r.data)
+export const delReport = (id) => api.delete('/reports/' + id).then(r => r.data)
+
+export const getBudget = (period) => api.get('/budget', { params: { period } }).then(r => r.data)
+export const saveBudget = (d) => api.post('/budget', d).then(r => r.data)
+export const setBudgetStatus = (id, status) => api.post(`/budget/${id}/status`, { status }).then(r => r.data)
+
+// ── 新预算引擎 API ──
+// 模板
+export const getTemplates = () => api.get('/budget/templates').then(r => r.data)
+export const getTemplate = (id) => api.get(`/budget/template/${id}`).then(r => r.data)
+export const createTemplate = (d) => api.post('/budget/templates', d).then(r => r.data)
+export const updateTemplate = (id, d) => api.put(`/budget/templates/${id}`, d).then(r => r.data)
+export const deleteTemplate = (id) => api.delete(`/budget/templates/${id}`).then(r => r.data)
+
+// 网格
+export const getGrid = (templateId, year, version, offset, limit, slice) =>
+  api.get('/budget/grid', { params: { templateId, year, version, offset, limit, slice } }).then(r => r.data)
+export const saveGrid = (d) => api.put('/budget/grid', d).then(r => r.data)
+export const copyBudget = (d) => api.post('/budget/copy', d).then(r => r.data)
+
+// 工作流
+export const submitBudget = (d) => api.post('/budget/submit', d).then(r => r.data)
+export const reopenBudget = (d) => api.post('/budget/reopen', d).then(r => r.data)
+export const approveBudget = (d) => api.post('/budget/approve', d).then(r => r.data)
+export const rejectBudget = (d) => api.post('/budget/reject', d).then(r => r.data)
+
+// 任务
+export const getBudgetTasks = () => api.get('/budget/tasks').then(r => r.data)
+export const openTask = (d) => api.post('/budget/open', d).then(r => r.data)
+export const unopenTask = (d) => api.post('/budget/unopen', d).then(r => r.data)
+export const getBatches = (templateId) => api.get('/budget/batches', { params: { templateId } }).then(r => r.data)
+
+// 分发
+export const getAssignments = (templateId) => api.get('/budget/assignments', { params: { templateId } }).then(r => r.data)
+export const saveAssignments = (d) => api.post('/budget/assignments', d).then(r => r.data)
+export const getBudgetUsers = () => api.get('/budget/users').then(r => r.data)
+
+// 审批
+export const getApprovalDashboard = (year, version) => api.get('/budget/approval', { params: { year, version } }).then(r => r.data)
+
+export const getUsers = () => api.get('/users').then(r => r.data)
+export const saveUser = (d) => api.post('/users', d).then(r => r.data)
+
+export const getAccounts = () => api.get('/auth/accounts').then(r => r.data)
+export const login = (username, password) => api.post('/auth/login', { username, password }).then(r => r.data)
+
+export const getLlms = () => api.get('/llm').then(r => r.data)
+export const setLlmDefault = (id) => api.post(`/llm/${id}/default`).then(r => r.data)
+export const saveLlm = (d) => api.post('/llm', d).then(r => r.data)
+export const delLlm = (id) => api.delete('/llm/' + id).then(r => r.data)
+export const testLlm = (id) => api.post(`/llm/${id}/test`).then(r => r.data)
+export const toggleLlmEnabled = (id, value) => api.post(`/llm/${id}/enabled`, { value }).then(r => r.data)
+export const setLlmRole = (id, role) => api.post(`/llm/${id}/role`, { role }).then(r => r.data) // role: 'analyst' | 'designer'
+
+// 流式 AI 分析（SSE）：回调 onMeta({period,model,context}) 与 onDelta(textPiece)
+export async function aiStream(question, period, company, convId, { onMeta, onDelta, onTool, onReasoning, onSubagents, onSubDone, signal } = {}) {
+  const resp = await fetch('/api/ai/stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ question, period, company, convId }),
+    signal
+  })
+  if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status)
+  const reader = resp.body.getReader()
+  const dec = new TextDecoder()
+  let buf = ''
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buf += dec.decode(value, { stream: true })
+    let idx
+    while ((idx = buf.indexOf('\n\n')) >= 0) {
+      const block = buf.slice(0, idx); buf = buf.slice(idx + 2)
+      const line = block.split('\n').find(l => l.startsWith('data:'))
+      if (!line) continue
+      const payload = line.slice(5).trim()
+      if (!payload) continue
+      let obj; try { obj = JSON.parse(payload) } catch { continue }
+      if (obj.meta && onMeta) onMeta(obj.meta)
+      if (obj.reasoning && onReasoning) onReasoning(obj.reasoning)
+      if (obj.subagents && onSubagents) onSubagents(obj.subagents)
+      if (obj.subDone !== undefined && onSubDone) onSubDone(obj.subDone)
+      if (obj.tool && onTool) onTool(obj.tool)
+      if (obj.delta && onDelta) onDelta(obj.delta)
+      if (obj.done) return
+    }
+  }
+}
+
+// 设计(B)角色流式：把 A 的分析结论排成研报幻灯片(HTML)。回调 onMeta({model}) / onDelta(htmlPiece) / onError(msg)
+export async function aiDesign(payload, { onMeta, onDelta, onError, signal } = {}) {
+  const resp = await fetch('/api/ai/design', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal
+  })
+  if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status)
+  const reader = resp.body.getReader()
+  const dec = new TextDecoder()
+  let buf = ''
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buf += dec.decode(value, { stream: true })
+    let idx
+    while ((idx = buf.indexOf('\n\n')) >= 0) {
+      const block = buf.slice(0, idx); buf = buf.slice(idx + 2)
+      const line = block.split('\n').find(l => l.startsWith('data:'))
+      if (!line) continue
+      const p = line.slice(5).trim(); if (!p) continue
+      let obj; try { obj = JSON.parse(p) } catch { continue }
+      if (obj.meta && onMeta) onMeta(obj.meta)
+      if (obj.error && onError) onError(obj.error)
+      if (obj.delta && onDelta) onDelta(obj.delta)
+      if (obj.done) return
+    }
+  }
+}
+
+// 格式化
+export const wan = (v) => (Number(v || 0) / 10000)
+export const fmtWan = (v) => wan(v).toLocaleString('zh-CN', { maximumFractionDigits: 1 })
+export const fmtPct = (v) => (Number(v || 0) * 100).toFixed(1) + '%'
+export const fmtNum = (v, d = 0) => Number(v || 0).toLocaleString('zh-CN', { maximumFractionDigits: d })

@@ -1,0 +1,452 @@
+<script setup>
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import * as echarts from 'echarts'
+import { fmtNum, fmtPct, fmtWan, getInventory } from '../api'
+
+const props = defineProps({
+  period: { type: String, default: 'all' },
+  company: { type: String, default: 'all' },
+  warehouse: { type: String, default: 'all' }
+})
+
+const data = ref(null)
+const error = ref('')
+const els = ref({})
+const charts = {}
+const staleTypeFilter = ref('all')
+const staleWarehouseFilter = ref('all')
+const staleAgeFilter = ref('all')
+const stalePage = ref(1)
+const stalePageSize = ref(20)
+const AGE_COLOR = ['#109ea0', '#5ecfd0', '#ffa98f', '#f06c81', '#b7e4de']
+const AGE_TYPES = ['原材料', '半成品', '成品']
+const STALE_PAGE_SIZES = [20, 50, 100]
+const STALE_AGE_OPTIONS = [
+  { value: 'all', label: '全部区间' },
+  { value: '30', label: '30日内' },
+  { value: '30-90', label: '30-90日' },
+  { value: '90-180', label: '90-180日' },
+  { value: '180-360', label: '180-360日' },
+  { value: '360+', label: '360日以上' }
+]
+
+function calcChange(current, base) {
+  const c = Number(current)
+  const b = Number(base)
+  if (!Number.isFinite(c) || !Number.isFinite(b) || b === 0) return null
+  return (c - b) / Math.abs(b)
+}
+
+function metricTone(change, inverse = false) {
+  if (change == null || change === 0) return 'm'
+  const positive = change > 0
+  if (inverse) return positive ? 'd' : 'u'
+  return positive ? 'u' : 'd'
+}
+
+function metricText(label, change) {
+  if (change == null) return `${label} --`
+  const sign = change > 0 ? '+' : ''
+  return `${label} ${sign}${(change * 100).toFixed(1)}%`
+}
+
+function formatTurnoverRate(value) {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return '--'
+  return `${fmtNum(num, 2)}次`
+}
+
+function formatTurnoverDays(value) {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return '--'
+  return `${fmtNum(num, 1)}天`
+}
+
+function agingForType(type) {
+  return data.value?.aging?.find((item) => item.type === type)?.buckets || []
+}
+
+function agingTotal(buckets) {
+  return buckets.reduce((sum, bucket) => sum + Number(bucket.value || 0), 0)
+}
+
+function agingRatio(bucket, buckets) {
+  const total = agingTotal(buckets)
+  if (!total) return '0.0%'
+  return fmtPct(Number(bucket.value || 0) / total)
+}
+
+function ageColor(index) {
+  return AGE_COLOR[index % AGE_COLOR.length]
+}
+
+function optionLabel(value) {
+  return value === 'all' ? '全部' : value
+}
+
+function inventoryTurnoverTip(type) {
+  if (type === 'raw') {
+    return '来源表：fact_raw_material_inventory；周转率=本期领料净额÷平均库存额；周转天数=当期天数÷周转率'
+  }
+  if (type === 'semi') {
+    return '来源表：fact_semi_finished_inventory；周转率=本期领料净额÷平均库存额；周转天数=当期天数÷周转率'
+  }
+  if (type === 'finished') {
+    return '来源表：fact_finished_goods_inventory；周转率=本期销货净额÷平均库存额；周转天数=当期天数÷周转率'
+  }
+  return ''
+}
+
+const cards = computed(() => {
+  if (!data.value) return []
+  const current = data.value.comparison?.current || {}
+  const mom = data.value.comparison?.mom || null
+  const yearStart = data.value.comparison?.yearStart || null
+
+  return [
+    {
+      key: 'total',
+      label: '存货总额',
+      value: Number(current.total || 0),
+      unit: '万',
+      formatter: fmtWan,
+      source: '来源表：fact_raw_material_inventory + fact_semi_finished_inventory + fact_finished_goods_inventory',
+      sub: `期间口径：${data.value.period || '--'} · 来源进销存月末库存`,
+      inverse: true,
+      mom: calcChange(current.total, mom?.total),
+      yearStart: calcChange(current.total, yearStart?.total)
+    },
+    {
+      key: 'raw',
+      label: '原材料库存',
+      value: Number(current.raw || 0),
+      unit: '万',
+      formatter: fmtWan,
+      source: inventoryTurnoverTip('raw'),
+      inverse: true,
+      mom: calcChange(current.raw, mom?.raw),
+      yearStart: calcChange(current.raw, yearStart?.raw),
+      turnover: current.rawTurnover || null
+    },
+    {
+      key: 'semi',
+      label: '半成品库存',
+      value: Number(current.semi || 0),
+      unit: '万',
+      formatter: fmtWan,
+      source: inventoryTurnoverTip('semi'),
+      inverse: true,
+      mom: calcChange(current.semi, mom?.semi),
+      yearStart: calcChange(current.semi, yearStart?.semi),
+      turnover: current.semiTurnover || null
+    },
+    {
+      key: 'finished',
+      label: '成品库存',
+      value: Number(current.finished || 0),
+      unit: '万',
+      formatter: fmtWan,
+      source: inventoryTurnoverTip('finished'),
+      inverse: true,
+      mom: calcChange(current.finished, mom?.finished),
+      yearStart: calcChange(current.finished, yearStart?.finished),
+      turnover: current.finishedTurnover || null
+    },
+    {
+      key: 'staleRatio',
+      label: '呆滞占比(>180天)',
+      value: Number(data.value.staleRatio || 0),
+      formatter: fmtPct,
+      source: '来源表：fact_inventory_aging',
+      sub: data.value.staleRatio > 0.1 ? '偏高预警' : '正常',
+      inverse: true,
+      mom: null,
+      yearStart: null
+    }
+  ]
+})
+
+const staleWarehouseOptions = computed(() => {
+  const warehouses = new Set((data.value?.agingDetails || data.value?.staleTop || []).map((row) => row.wh).filter(Boolean))
+  return ['all', ...Array.from(warehouses)]
+})
+
+const staleTypeOptions = computed(() => {
+  const types = new Set((data.value?.agingDetails || data.value?.staleTop || []).map((row) => row.type).filter(Boolean))
+  return ['all', ...Array.from(types)]
+})
+
+const staleRows = computed(() => {
+  return (data.value?.agingDetails || data.value?.staleTop || [])
+    .filter((row) => staleTypeFilter.value === 'all' || row.type === staleTypeFilter.value)
+    .filter((row) => staleWarehouseFilter.value === 'all' || row.wh === staleWarehouseFilter.value)
+    .map((row) => {
+      const option = STALE_AGE_OPTIONS.find((item) => item.value === staleAgeFilter.value)
+      const amountMap = {
+        '30': Number(row.b30 || 0),
+        '30-90': Number(row.b3090 || 0),
+        '90-180': Number(row.b90180 || 0),
+        '180-360': Number(row.b180360 || 0),
+        '360+': Number(row.b360 || 0)
+      }
+      const qtyMap = {
+        '30': Number(row.q30 || 0),
+        '30-90': Number(row.q3090 || 0),
+        '90-180': Number(row.q90180 || 0),
+        '180-360': Number(row.q180360 || 0),
+        '360+': Number(row.q360 || 0)
+      }
+      const amount = staleAgeFilter.value === 'all' ? Number(row.amt || 0) : amountMap[staleAgeFilter.value]
+      const qty = staleAgeFilter.value === 'all' ? Number(row.qty || 0) : qtyMap[staleAgeFilter.value]
+      return {
+        ...row,
+        displayAge: option?.label || '全部区间',
+        displayQty: qty,
+        displayAmt: amount
+      }
+    })
+    .filter((row) => row.displayAmt > 0)
+    .sort((a, b) => b.displayAmt - a.displayAmt)
+})
+
+const staleTotalPages = computed(() => Math.max(1, Math.ceil(staleRows.value.length / stalePageSize.value)))
+
+const pagedStaleRows = computed(() => {
+  const start = (stalePage.value - 1) * stalePageSize.value
+  return staleRows.value.slice(start, start + stalePageSize.value)
+})
+
+const stalePageStart = computed(() => staleRows.value.length ? (stalePage.value - 1) * stalePageSize.value + 1 : 0)
+const stalePageEnd = computed(() => Math.min(stalePage.value * stalePageSize.value, staleRows.value.length))
+
+function prevStalePage() {
+  if (stalePage.value > 1) stalePage.value -= 1
+}
+
+function nextStalePage() {
+  if (stalePage.value < staleTotalPages.value) stalePage.value += 1
+}
+
+function render() {
+  if (!data.value) return
+  data.value.aging
+    .filter((item) => item.type !== '其他')
+    .forEach((item) => {
+      const el = els.value[item.type]
+      if (!el) return
+      const chart = charts[item.type] || echarts.init(el)
+      charts[item.type] = chart
+      chart.setOption({
+        tooltip: {
+          trigger: 'item',
+          formatter: (params) => `${params.name}<br/>金额：${fmtWan(params.value)}万<br/>占比：${params.percent}%`
+        },
+        legend: { bottom: 0, icon: 'circle', textStyle: { fontSize: 10, color: '#6f96a8' }, type: 'scroll' },
+        color: AGE_COLOR,
+        series: [{
+          type: 'pie',
+          radius: ['40%', '66%'],
+          center: ['50%', '42%'],
+          itemStyle: { borderRadius: 4, borderColor: '#fff', borderWidth: 2 },
+          label: { show: false },
+          data: item.buckets.map((bucket) => ({ name: bucket.name, value: Math.round(bucket.value) }))
+        }]
+      })
+    })
+}
+
+function onResize() {
+  Object.values(charts).forEach((chart) => chart.resize())
+}
+
+async function load() {
+  error.value = ''
+  try {
+    data.value = await getInventory(props.period, props.warehouse)
+    await nextTick()
+    render()
+  } catch (e) {
+    error.value = '加载失败：' + (e?.response?.data?.detail || e.message)
+  }
+}
+
+watch(() => [props.period, props.warehouse], load)
+watch(() => [staleTypeFilter.value, staleWarehouseFilter.value, staleAgeFilter.value, stalePageSize.value, data.value], () => {
+  stalePage.value = 1
+})
+watch(staleTotalPages, (total) => {
+  if (stalePage.value > total) stalePage.value = total
+})
+
+onMounted(() => {
+  window.addEventListener('resize', onResize)
+  load()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onResize)
+  Object.values(charts).forEach((chart) => chart.dispose())
+})
+</script>
+
+<template>
+  <div v-if="error" class="err">{{ error }}</div>
+
+  <template v-if="data">
+    <div class="kpis">
+      <div v-for="card in cards" :key="card.key" class="kpi">
+        <div class="lab lab-with-tip">
+          <span>{{ card.label }}</span>
+          <span class="source-tip" :data-tip="card.source">i</span>
+        </div>
+        <div class="val">
+          {{ card.formatter(card.value) }}<small v-if="card.unit">{{ card.unit }}</small>
+        </div>
+        <div v-if="card.sub" class="sub">{{ card.sub }}</div>
+        <div class="kpi-metrics">
+          <span class="kpi-metric" :class="metricTone(card.mom, card.inverse)">
+            {{ metricText('环比', card.mom) }}
+          </span>
+          <span class="kpi-metric" :class="metricTone(card.yearStart, card.inverse)">
+            {{ metricText('较年初', card.yearStart) }}
+          </span>
+        </div>
+        <div v-if="card.turnover" class="turnover-lines">
+          <span class="turnover-item">
+            <label>周转率</label>
+            <strong>{{ formatTurnoverRate(card.turnover.rate) }}</strong>
+          </span>
+          <span class="turnover-item">
+            <label>周转天数</label>
+            <strong>{{ formatTurnoverDays(card.turnover.days) }}</strong>
+          </span>
+        </div>
+        <span v-if="card.key === 'staleRatio'" class="chip" :class="data.staleRatio > 0.1 ? 'd' : 'u'">
+          {{ data.staleRatio > 0.1 ? '偏高预警' : '正常' }}
+        </span>
+      </div>
+    </div>
+
+    <div class="row c3">
+      <div v-for="type in AGE_TYPES" :key="type" class="card">
+        <div class="card-head">
+          <h3>{{ type }}库龄</h3>
+          <span class="source-tip" data-tip="来源表：fact_inventory_aging">i</span>
+        </div>
+        <div class="hint">按账龄分段金额</div>
+        <div class="chart sm" :ref="(el) => (els[type] = el)"></div>
+        <div class="age-breakdown">
+          <div v-for="(bucket, index) in agingForType(type)" :key="bucket.name" class="age-breakdown-row">
+            <span class="age-breakdown-name">
+              <i :style="{ background: ageColor(index) }"></i>
+              {{ bucket.name }}
+            </span>
+            <span class="age-breakdown-value">{{ fmtWan(bucket.value) }}万</span>
+            <span class="age-breakdown-ratio">{{ agingRatio(bucket, agingForType(type)) }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="stale-table-head">
+        <div class="card-head">
+          <h3>库龄明细</h3>
+          <span class="source-tip" data-tip="来源表：fact_inventory_aging">i</span>
+        </div>
+        <div class="stale-filters">
+          <label>
+            <span>存货类型</span>
+            <select v-model="staleTypeFilter" class="sel stale-sel">
+              <option v-for="item in staleTypeOptions" :key="item" :value="item">{{ optionLabel(item) }}</option>
+            </select>
+          </label>
+          <label>
+            <span>仓库</span>
+            <select v-model="staleWarehouseFilter" class="sel stale-sel">
+              <option v-for="item in staleWarehouseOptions" :key="item" :value="item">{{ optionLabel(item) }}</option>
+            </select>
+          </label>
+          <label>
+            <span>呆滞区间</span>
+            <select v-model="staleAgeFilter" class="sel stale-sel">
+              <option v-for="item in STALE_AGE_OPTIONS" :key="item.value" :value="item.value">{{ item.label }}</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>品号</th>
+            <th>品名</th>
+            <th>存货类型</th>
+            <th>仓库</th>
+            <th>库龄区间</th>
+            <th>数量</th>
+            <th>库存金额(元)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="(row, index) in pagedStaleRows" :key="`${row.code}-${row.wh}-${row.displayAge}-${index}`">
+            <td>{{ row.code }}</td>
+            <td>{{ row.name }}</td>
+            <td>{{ row.type }}</td>
+            <td>{{ row.wh }}</td>
+            <td>{{ row.displayAge }}</td>
+            <td>{{ fmtNum(row.displayQty, 2) }}</td>
+            <td class="age-amount">{{ fmtNum(row.displayAmt, 2) }}</td>
+          </tr>
+          <tr v-if="!staleRows.length">
+            <td colspan="7" class="muted" style="text-align: center">当前筛选下暂无库龄明细</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="stale-pager">
+        <div class="stale-page-info">
+          显示 {{ stalePageStart }}-{{ stalePageEnd }} / 共 {{ staleRows.length }} 条
+        </div>
+        <div class="stale-page-controls">
+          <label>
+            <span>每页</span>
+            <select v-model.number="stalePageSize" class="sel stale-page-size">
+              <option v-for="size in STALE_PAGE_SIZES" :key="size" :value="size">{{ size }} 行</option>
+            </select>
+          </label>
+          <button class="btn o sm" :disabled="stalePage <= 1" @click="prevStalePage">上一页</button>
+          <span class="stale-page-index">第 {{ stalePage }} / {{ staleTotalPages }} 页</span>
+          <button class="btn o sm" :disabled="stalePage >= staleTotalPages" @click="nextStalePage">下一页</button>
+        </div>
+      </div>
+    </div>
+  </template>
+
+  <div v-else class="loading">正在加载...</div>
+</template>
+
+<style scoped>
+.age-breakdown{display:flex;flex-direction:column;gap:8px;margin-top:12px;padding-top:12px;border-top:1px dashed #e5e2de}
+.age-breakdown-row{display:grid;grid-template-columns:minmax(92px,1fr) auto 52px;align-items:center;gap:10px;font-size:12px;color:#5f7f8f}
+.age-breakdown-name{display:flex;align-items:center;gap:7px;min-width:0;white-space:nowrap}
+.age-breakdown-name i{width:9px;height:9px;border-radius:50%;flex-shrink:0}
+.age-breakdown-value{font-weight:700;color:#0d5a78;text-align:right;white-space:nowrap}
+.age-breakdown-ratio{font-weight:700;color:#6f96a8;text-align:right;white-space:nowrap}
+.age-amount{font-weight:700;color:#0d5a78}
+.stale-table-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:8px}
+.stale-filters{display:flex;align-items:flex-end;justify-content:flex-end;gap:10px;flex-wrap:wrap}
+.stale-filters label{display:flex;flex-direction:column;gap:5px;font-size:12px;color:#6f96a8;font-weight:700}
+.stale-sel{min-width:132px;padding:8px 11px;font-size:13px}
+.stale-pager{display:flex;align-items:center;justify-content:space-between;gap:14px;padding-top:14px;color:#6f96a8;font-size:12px}
+.stale-page-controls{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.stale-page-controls label{display:flex;align-items:center;gap:6px;font-weight:700}
+.stale-page-size{min-width:92px;padding:7px 10px;font-size:12px}
+.stale-page-index{font-weight:700;color:#0d5a78;white-space:nowrap}
+@media (max-width: 900px){
+  .stale-table-head{flex-direction:column}
+  .stale-filters{width:100%;justify-content:flex-start}
+  .stale-filters label{width:100%}
+  .stale-sel{width:100%}
+  .stale-pager{align-items:flex-start;flex-direction:column}
+  .stale-page-controls{justify-content:flex-start}
+}
+</style>

@@ -1,0 +1,291 @@
+<script setup>
+import { ref, nextTick, computed, onActivated, onMounted } from 'vue'
+import { aiStream, aiDesign, saveReport, getConversations, getConversation, delConversation } from '../api'
+import { renderMd } from '../md'
+import SlideDeck from './SlideDeck.vue'
+
+defineOptions({ name: 'Ai' }) // 供 keep-alive include 匹配，切换页面保活
+
+const props = defineProps({ period: { type: String, default: 'all' }, company: { type: String, default: 'all' }, warehouse: { type: String, default: 'all' } })
+const GREETING = () => ({ role: 'a', text: '你好，我是经营分析助手。我会基于 PG 实时数据帮你做归因、对标、给建议。可多轮追问，历史对话会保留。', model: '' })
+const msgs = ref([GREETING()])
+const q = ref(''); const busy = ref(false); const msgsEl = ref(null)
+const convId = ref(null)            // 当前会话 id（null=新对话，首次发送后由后端分配）
+const conversations = ref([])       // 历史会话列表
+const canvasMsg = ref(null)         // 当前在右侧「画布」渲染的助手消息
+const histCollapsed = ref(localStorage.getItem('ai_hist_collapsed') === '1') // 左栏折叠态
+const templates = ['本月经营利润归因分析', '哪些 SKU 在亏损？为什么', '机加生产效率为何下滑', '呆滞库存与资金占用诊断', '委外成本与报废扣款核查']
+
+const canvasHtml = computed(() => canvasMsg.value ? renderMd(canvasMsg.value.text) : '')
+
+function toggleHist() { histCollapsed.value = !histCollapsed.value; localStorage.setItem('ai_hist_collapsed', histCollapsed.value ? '1' : '0') }
+async function loadConvs() { try { conversations.value = await getConversations() } catch { /* ignore */ } }
+function newChat() { if (busy.value) return; convId.value = null; msgs.value = [GREETING()]; q.value = ''; canvasMsg.value = null }
+function pickCanvas(m) { if (m.role === 'a' && m.question) canvasMsg.value = m } // 点击历史助手气泡 → 投射到画布
+async function openConv(c) {
+  if (busy.value || c.id === convId.value) return
+  try {
+    const d = await getConversation(c.id)
+    msgs.value = d.messages.length
+      ? d.messages.map(m => m.role === 'user'
+        ? { role: 'u', text: m.content }
+        : { role: 'a', text: m.content, model: '', question: '已分析', tools: [] })
+      : [GREETING()]
+    convId.value = c.id
+    // 自动把最后一条助手结论投射到画布
+    const lastA = [...msgs.value].reverse().find(m => m.role === 'a' && m.question)
+    canvasMsg.value = lastA || null
+    await scroll()
+  } catch { /* ignore */ }
+}
+async function removeConv(c) {
+  if (!confirm('删除该会话？')) return
+  await delConversation(c.id)
+  if (c.id === convId.value) newChat()
+  await loadConvs()
+}
+
+async function send(text) {
+  const question = (text ?? q.value).trim(); if (!question || busy.value) return
+  msgs.value.push({ role: 'u', text: question }); q.value = ''; busy.value = true
+  // 取数组里的响应式代理（直接改原始对象不会触发更新）
+  const a = msgs.value[msgs.value.push({ role: 'a', text: '', model: '', question, streaming: true, tools: [], reasoning: '', showReason: true, subs: [] }) - 1]
+  await scroll()
+  try {
+    await aiStream(question, props.period, props.company, convId.value, {
+      onMeta: (m) => { a.model = m.model; if (m.conversationId) convId.value = m.conversationId },
+      onReasoning: (r) => { a.reasoning += r; scroll() },
+      onSubagents: (tasks) => { a.subs = tasks.map(t => ({ task: t, done: false })); scroll() },
+      onSubDone: (i) => { if (a.subs[i]) a.subs[i].done = true },
+      onTool: (t) => { a.tools.push(t); scroll() },
+      onDelta: (d) => { a.text += d; scroll() }
+    })
+    if (!a.text) a.text = '(模型未返回内容)'
+  } catch (e) {
+    a.text = (a.text || '') + '\n分析失败：' + (e?.message || e)
+  } finally {
+    a.streaming = false; if (a.reasoning) a.showReason = false; busy.value = false
+    canvasMsg.value = a            // 回复完成 → 在右侧画布渲染
+    await scroll(); await loadConvs()
+  }
+}
+async function collect(m) {
+  await saveReport({ title: m.question || 'AI 分析结论', question: m.question || '', content: m.text, kind: 'AI结论' })
+  m.collected = true
+}
+async function copyCanvas() {
+  try { await navigator.clipboard.writeText(canvasMsg.value?.text || ''); canvasCopied.value = true; setTimeout(() => canvasCopied.value = false, 1500) } catch { /* ignore */ }
+}
+const canvasCopied = ref(false)
+
+// ===== AB 编排：A(分析) → 设计按钮 → B(设计) 排成研报幻灯片 =====
+const deckOpen = ref(false)
+const deckBusy = ref(false)
+const deckHtml = ref('')
+const deckModel = ref('')
+const deckErr = ref('')
+const deckTitle = ref('')
+async function design() {
+  const m = canvasMsg.value
+  if (!m || !m.text || deckBusy.value) return
+  deckOpen.value = true; deckBusy.value = true; deckHtml.value = ''; deckErr.value = ''; deckModel.value = ''
+  deckTitle.value = m.question || 'AI 分析结论'
+  try {
+    await aiDesign({ question: m.question || '', analysis: m.text }, {
+      onMeta: (meta) => { deckModel.value = meta.model || '' },
+      onError: (msg) => { deckErr.value = msg },
+      onDelta: (d) => { deckHtml.value += d }
+    })
+  } catch (e) {
+    deckErr.value = '设计失败：' + (e?.message || e)
+  } finally { deckBusy.value = false }
+}
+async function saveDeck(html) {
+  await saveReport({ title: '【研报】' + (deckTitle.value || 'AI 分析'), question: deckTitle.value || '', content: html, kind: '研报' })
+  alert('已保存到报告中心（类型：研报）')
+}
+function toolSummary(tools) {
+  const c = {}; tools.forEach(t => c[t] = (c[t] || 0) + 1)
+  return Object.entries(c).map(([k, v]) => v > 1 ? `${k}×${v}` : k).join(' · ')
+}
+async function scroll() { await nextTick(); if (msgsEl.value) msgsEl.value.scrollTop = msgsEl.value.scrollHeight }
+onActivated(scroll) // 切回页面时滚到底，露出最新分析
+onMounted(async () => {
+  await loadConvs()
+  if (conversations.value.length) await openConv(conversations.value[0]) // 自动续上最近一次会话
+})
+</script>
+
+<template>
+  <div class="ai3" :class="{ 'hist-off': histCollapsed }">
+    <!-- 左栏：历史对话（可折叠） -->
+    <aside class="hist" :class="{ collapsed: histCollapsed }">
+      <div class="hist-top">
+        <button class="icobtn" :title="histCollapsed ? '展开历史' : '收起历史'" @click="toggleHist">{{ histCollapsed ? '»' : '«' }}</button>
+        <span v-if="!histCollapsed" class="hist-title">对话历史</span>
+        <button v-if="!histCollapsed" class="btn p sm" :disabled="busy" @click="newChat">＋ 新建</button>
+      </div>
+      <button v-if="histCollapsed" class="icobtn new" title="新建对话" :disabled="busy" @click="newChat">＋</button>
+      <div v-show="!histCollapsed" class="hist-list">
+        <div v-for="c in conversations" :key="c.id" class="conv" :class="{ on: c.id === convId }" @click="openConv(c)">
+          <div style="flex:1;min-width:0">
+            <div class="conv-t">{{ c.title }}</div>
+            <div class="muted" style="font-size:11px">{{ c.updated_at }} · {{ c.msg_count }} 条</div>
+          </div>
+          <span class="conv-x" title="删除" @click.stop="removeConv(c)">×</span>
+        </div>
+        <div v-if="!conversations.length" class="muted" style="font-size:12px;padding:10px">还没有历史会话</div>
+      </div>
+    </aside>
+
+    <!-- 中栏：对话窗口（流式预览） -->
+    <section class="chatbox">
+      <div class="msgs" ref="msgsEl">
+        <div v-for="(m, i) in msgs" :key="i" class="m" :class="[m.role, { pick: m.role === 'a' && m.question }]" @click="pickCanvas(m)">
+          <div v-if="m.reasoning" class="think" @click.stop>
+            <div class="think-h" @click="m.showReason = !m.showReason">
+              <span>💭 思考过程{{ m.streaming ? '（推理中…）' : '' }}</span>
+              <span class="think-c">{{ m.showReason ? '收起 ▲' : '展开 ▼' }}</span>
+            </div>
+            <div v-show="m.showReason" class="think-b">{{ m.reasoning }}</div>
+          </div>
+          <div v-if="m.subs && m.subs.length" class="subs">
+            <div class="subs-h">🤖 子代理协作（{{ m.subs.filter(s => s.done).length }}/{{ m.subs.length }} 完成）</div>
+            <div v-for="(s, si) in m.subs" :key="si" class="sub-i">
+              <span class="sub-dot" :class="{ ok: s.done }">{{ s.done ? '✓' : '⟳' }}</span>
+              <span class="sub-t">{{ s.task }}</span>
+            </div>
+          </div>
+          <div v-if="m.tools && m.tools.length" class="toolbar-ai">🔧 数据探索：{{ toolSummary(m.tools) }}</div>
+          {{ m.text }}<span v-if="m.streaming" class="cursor">▌</span>
+          <div v-if="m.role === 'a' && m.question && !m.streaming" class="m-foot" @click.stop>
+            <span class="tag m">{{ m.model || '模型' }}</span>
+            <span class="muted" style="font-size:11px">点击气泡可在右侧画布查看</span>
+          </div>
+        </div>
+        <div v-if="busy && !msgs[msgs.length - 1]?.text" class="m a muted">分析中…（基于 {{ period === 'all' ? '全部' : period }} 数据实时取数）</div>
+      </div>
+      <div class="tpls">
+        <span v-for="t in templates" :key="t" class="tpl" @click="send(t)">💡 {{ t }}</span>
+      </div>
+      <div class="inbar">
+        <input class="q" v-model="q" placeholder="向 AI 提问，例如：分析委外成本上升的原因…" @keyup.enter="send()" />
+        <button class="btn p" :disabled="busy" @click="send()">发送</button>
+      </div>
+    </section>
+
+    <!-- 右栏：分析画布（回复完成后整形渲染） -->
+    <section class="canvas">
+      <div class="canvas-top">
+        <div>
+          <h3>分析画布</h3>
+          <div class="muted" style="font-size:11px">{{ canvasMsg ? canvasMsg.question : '回复完成后在此渲染结论' }}</div>
+        </div>
+        <div v-if="canvasMsg" class="canvas-act">
+          <button class="btn p sm" :disabled="deckBusy" @click="design">🎨 设计研报</button>
+          <button class="btn o sm" @click="copyCanvas">{{ canvasCopied ? '✓ 已复制' : '复制' }}</button>
+          <button class="btn t sm" :disabled="canvasMsg.collected" @click="collect(canvasMsg)">{{ canvasMsg.collected ? '✓ 已采集' : '采集到报告中心' }}</button>
+        </div>
+      </div>
+      <div v-if="canvasMsg" class="canvas-body md" v-html="canvasHtml"></div>
+      <div v-else class="canvas-empty">
+        <div class="big">🖼️</div>
+        <div style="font-weight:600;margin-bottom:10px">画布待命中</div>
+        <div class="muted" style="font-size:12px;line-height:1.9;text-align:left;max-width:300px">
+          · 当前期间：<b>{{ period === 'all' ? '全部' : period }}</b><br>
+          · 在中间窗口提问，AI 流式预览<br>
+          · 回复完成后，结论会自动在此整形渲染<br>
+          · 点击任一历史结论气泡也可投射到画布<br>
+          · 渲染后点 <b>🎨 设计研报</b> 由设计 AI 排成 16:9 幻灯片
+        </div>
+      </div>
+    </section>
+
+    <!-- B 角色：研报幻灯片查看器 -->
+    <SlideDeck v-if="deckOpen" :html="deckHtml" :busy="deckBusy" :model="deckModel" :title="deckTitle" :error="deckErr"
+      @close="deckOpen = false" @save="saveDeck" @regenerate="design" />
+  </div>
+</template>
+
+<style scoped>
+.ai3 { display: grid; grid-template-columns: 248px 1fr 1.05fr; gap: 14px; height: calc(100vh - 102px); transition: grid-template-columns .18s; }
+.ai3.hist-off { grid-template-columns: 52px 1fr 1.05fr; }
+.ai3 > * { min-width: 0; }
+
+/* 左栏 历史 */
+.hist { background: #fff; border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; }
+.hist-top { display: flex; align-items: center; gap: 8px; padding: 12px 12px 10px; border-bottom: 1px solid var(--line); }
+.hist.collapsed .hist-top { padding: 12px 0; justify-content: center; }
+.hist-title { flex: 1; font-size: 15px; font-weight: 700; }
+.icobtn { border: 1px solid var(--line); background: #fff; color: var(--mut); width: 28px; height: 28px; border-radius: 7px; cursor: pointer; font-size: 14px; line-height: 1; display: flex; align-items: center; justify-content: center; }
+.icobtn:hover { border-color: var(--accent); color: var(--accent); }
+.icobtn.new { margin: 10px auto; font-size: 18px; }
+.hist-list { flex: 1; overflow: auto; padding: 8px; }
+.conv { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-radius: 8px; cursor: pointer; border: 1px solid transparent; margin-bottom: 2px; }
+.conv:hover { background: #f1f4f9; }
+.conv.on { background: #eaf1ff; border-color: var(--accent); }
+.conv-t { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv-x { color: var(--mut); font-size: 16px; padding: 0 4px; border-radius: 5px; }
+.conv-x:hover { background: #fdecec; color: var(--down); }
+
+/* 中栏 对话 */
+.chatbox { background: #fff; border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; }
+.msgs { flex: 1; overflow: auto; padding: 18px; display: flex; flex-direction: column; gap: 14px; }
+.m { max-width: 88%; padding: 12px 14px; border-radius: 12px; font-size: 13px; line-height: 1.8; white-space: pre-wrap; }
+.m.u { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 3px; }
+.m.a { align-self: flex-start; background: #f1f4f9; border-bottom-left-radius: 3px; }
+.m.a.pick { cursor: pointer; }
+.m.a.pick:hover { background: #e9eef6; }
+.m-foot { margin-top: 8px; display: flex; gap: 8px; align-items: center; }
+.tpls { display: flex; flex-wrap: wrap; gap: 7px; padding: 0 14px 4px; }
+.tpl { font-size: 12px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 16px; background: #fbfcfe; cursor: pointer; white-space: nowrap; }
+.tpl:hover { border-color: var(--accent); color: var(--accent); }
+.inbar { border-top: 1px solid var(--line); padding: 12px; display: flex; gap: 9px; }
+.inbar input.q { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; font-size: 13px; outline: none; }
+.inbar input.q:focus { border-color: var(--accent); }
+
+/* 右栏 画布 */
+.canvas { background: #fff; border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; }
+.canvas-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+.canvas-top h3 { font-size: 15px; }
+.canvas-act { display: flex; gap: 8px; flex-shrink: 0; }
+.canvas-body { flex: 1; overflow: auto; padding: 18px 22px; }
+.canvas-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--mut); padding: 24px; }
+.canvas-empty .big { font-size: 44px; margin-bottom: 12px; }
+
+/* 公共：思考 / 子代理 / 工具 / 光标 */
+.think { border: 1px solid #e2d9f3; background: #f7f4fc; border-radius: 8px; margin-bottom: 8px; overflow: hidden; }
+.think-h { display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; font-size: 12px; color: #6b4ea8; cursor: pointer; user-select: none; font-weight: 600; }
+.think-c { color: var(--mut); font-weight: 400; }
+.think-b { padding: 8px 11px; border-top: 1px dashed #e2d9f3; font-size: 12px; line-height: 1.7; color: #6a6a80; white-space: pre-wrap; max-height: 300px; overflow: auto; }
+.subs { border: 1px solid #cfe0fb; background: #f2f7ff; border-radius: 8px; padding: 8px 11px; margin-bottom: 8px; }
+.subs-h { font-size: 12px; font-weight: 600; color: var(--accent); margin-bottom: 6px; }
+.sub-i { display: flex; align-items: flex-start; gap: 7px; font-size: 12px; line-height: 1.6; color: #4a566f; }
+.sub-dot { flex-shrink: 0; width: 16px; text-align: center; color: var(--gold); }
+.sub-dot.ok { color: var(--up); }
+.sub-t { flex: 1; }
+.toolbar-ai { font-size: 12px; color: var(--teal); background: #eafaf7; border: 1px solid #c7ece5; border-radius: 7px; padding: 4px 9px; margin-bottom: 8px; display: inline-block; }
+.cursor { animation: blink 1s steps(1) infinite; color: var(--accent); font-weight: 700; }
+@keyframes blink { 50% { opacity: 0 } }
+
+/* 画布内 Markdown 排版 */
+.md { font-size: 13.5px; line-height: 1.85; color: var(--text); }
+.md :deep(h1) { font-size: 20px; margin: 6px 0 12px; }
+.md :deep(h2) { font-size: 17px; margin: 18px 0 9px; padding-bottom: 5px; border-bottom: 1px solid var(--line); }
+.md :deep(h3) { font-size: 15px; margin: 14px 0 7px; color: var(--accent); }
+.md :deep(h4) { font-size: 14px; margin: 12px 0 6px; }
+.md :deep(p) { margin: 8px 0; }
+.md :deep(ul), .md :deep(ol) { margin: 8px 0 8px 22px; }
+.md :deep(li) { margin: 3px 0; }
+.md :deep(strong) { color: #16203a; }
+.md :deep(code) { background: #f1f4f9; border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; font-size: 12px; font-family: Consolas, Menlo, monospace; }
+.md :deep(pre) { background: #1b2538; color: #e6ecf7; border-radius: 9px; padding: 13px 15px; overflow: auto; margin: 10px 0; }
+.md :deep(pre code) { background: none; border: none; color: inherit; padding: 0; }
+.md :deep(blockquote) { border-left: 3px solid var(--accent); background: #f7f9fc; padding: 8px 14px; margin: 10px 0; color: var(--mut); border-radius: 0 8px 8px 0; }
+.md :deep(hr) { border: none; border-top: 1px solid var(--line); margin: 16px 0; }
+.md :deep(.md-tbl) { width: 100%; border-collapse: collapse; font-size: 12.5px; margin: 12px 0; }
+.md :deep(.md-tbl th), .md :deep(.md-tbl td) { border: 1px solid var(--line); padding: 7px 10px; text-align: left; }
+.md :deep(.md-tbl thead th) { background: #f7f9fc; color: var(--mut); font-weight: 600; }
+.md :deep(.md-tbl tbody tr:nth-child(even)) { background: #fafbfd; }
+.md :deep(a) { color: var(--accent); }
+</style>

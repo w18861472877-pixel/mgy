@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Frontend build output
+frontend/dist/
+frontend/.vite/
+
+# .NET build output
+backend/bin/
+backend/obj/
+
+# Local IDE and OS files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.tmp
+*.log
+Thumbs.db
+Desktop.ini
+
+# Local environment files
+.env
+.env.*

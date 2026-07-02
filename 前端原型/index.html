@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>财务经营分析系统 · 原型</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
+<style>
+:root{
+  --nav:#1b2538; --nav2:#243150; --accent:#2f6fed; --teal:#1f8a80;
+  --bg:#f4f6fa; --card:#fff; --line:#e8ebf1; --text:#1f2a44; --mut:#6b7790;
+  --up:#16a34a; --down:#dc2626; --gold:#e8843c;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:"Microsoft YaHei","微软雅黑",system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:14px}
+.app{display:flex;min-height:100vh}
+/* sidebar */
+.side{width:220px;background:var(--nav);color:#cdd5e6;flex-shrink:0;display:flex;flex-direction:column;position:sticky;top:0;height:100vh}
+.brand{padding:18px 20px;font-size:17px;font-weight:700;color:#fff;border-bottom:1px solid #2c3a5c;display:flex;align-items:center;gap:9px}
+.brand .dot{width:11px;height:11px;border-radius:3px;background:var(--gold)}
+.brand small{display:block;font-size:11px;color:#8c99b8;font-weight:400;margin-top:2px}
+.nav{flex:1;padding:10px 0;overflow:auto}
+.nav a{display:flex;align-items:center;gap:11px;padding:11px 20px;color:#cdd5e6;text-decoration:none;font-size:14px;cursor:pointer;border-left:3px solid transparent}
+.nav a:hover{background:var(--nav2)}
+.nav a.on{background:var(--nav2);color:#fff;border-left-color:var(--accent)}
+.nav a .ic{width:18px;text-align:center;font-size:15px}
+.side .foot{padding:14px 20px;border-top:1px solid #2c3a5c;font-size:12px;color:#8c99b8}
+/* main */
+.main{flex:1;min-width:0;display:flex;flex-direction:column}
+.top{background:#fff;border-bottom:1px solid var(--line);padding:0 24px;height:58px;display:flex;align-items:center;gap:16px;position:sticky;top:0;z-index:9}
+.top h1{font-size:18px;font-weight:700}
+.top .sp{flex:1}
+.sel{border:1px solid var(--line);border-radius:7px;padding:7px 11px;background:#fff;font-size:13px;color:var(--text);cursor:pointer}
+.user{display:flex;align-items:center;gap:9px}
+.ava{width:32px;height:32px;border-radius:50%;background:linear-gradient(135deg,#2f6fed,#1f8a80);color:#fff;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700}
+.user small{color:var(--mut);font-size:12px}
+.wrap{padding:22px 24px;overflow:auto}
+.page{display:none}.page.on{display:block;animation:fade .25s}
+@keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+/* kpi */
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-bottom:18px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.kpi .lab{color:var(--mut);font-size:13px;display:flex;align-items:center;gap:6px}
+.kpi .val{font-size:26px;font-weight:700;margin:8px 0 6px}
+.kpi .val small{font-size:14px;font-weight:500;color:var(--mut);margin-left:3px}
+.chip{display:inline-flex;align-items:center;gap:3px;font-size:12px;padding:2px 7px;border-radius:20px;font-weight:600}
+.chip.u{background:#eaf7ef;color:var(--up)}.chip.d{background:#fdecec;color:var(--down)}
+.kpi .sub{color:var(--mut);font-size:12px;margin-top:5px}
+.bar{height:4px;border-radius:3px;background:var(--line);margin-top:11px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent)}
+/* cards & grid */
+.row{display:grid;gap:16px;margin-bottom:16px}
+.c2{grid-template-columns:1fr 1fr}.c3{grid-template-columns:1fr 1fr 1fr}
+.c12{grid-template-columns:1.5fr 1fr}.c21{grid-template-columns:1fr 1.6fr}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.card h3{font-size:15px;margin-bottom:4px;display:flex;align-items:center;gap:8px}
+.card .hint{color:var(--mut);font-size:12px;margin-bottom:12px}
+.chart{width:100%;height:300px}
+.chart.sm{height:240px}
+/* table */
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:9px 10px;text-align:right;border-bottom:1px solid var(--line)}
+th:first-child,td:first-child{text-align:left}
+thead th{background:#f7f9fc;color:var(--mut);font-weight:600;position:sticky;top:0}
+tbody tr:hover{background:#f9fbfe}
+.tot td{font-weight:700;background:#f3f7ff;border-top:2px solid #d6e2fb}
+.pos{color:var(--up);font-weight:600}.neg{color:var(--down);font-weight:600}
+.tag{font-size:11px;padding:2px 8px;border-radius:6px;font-weight:600}
+.tag.b{background:#eaf1ff;color:var(--accent)}.tag.g{background:#eaf7ef;color:var(--up)}
+.tag.o{background:#fdf0e6;color:var(--gold)}.tag.r{background:#fdecec;color:var(--down)}.tag.m{background:#eef1f6;color:var(--mut)}
+.btn{border:none;border-radius:8px;padding:8px 15px;font-size:13px;cursor:pointer;font-weight:600}
+.btn.p{background:var(--accent);color:#fff}.btn.o{background:#fff;border:1px solid var(--line);color:var(--text)}
+.btn.t{background:var(--teal);color:#fff}
+.steps{display:flex;gap:8px;margin-bottom:16px}
+.step{flex:1;background:#fff;border:1px solid var(--line);border-radius:10px;padding:13px 16px;position:relative}
+.step.on{border-color:var(--accent);box-shadow:0 0 0 2px #e3edff}
+.step .n{width:24px;height:24px;border-radius:50%;background:var(--line);color:var(--mut);display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;margin-right:8px}
+.step.on .n{background:var(--accent);color:#fff}
+.step.done .n{background:var(--up);color:#fff}
+.step b{font-size:14px}.step small{display:block;color:var(--mut);font-size:12px;margin-top:3px;margin-left:32px}
+/* ai */
+.ai{display:grid;grid-template-columns:1fr 300px;gap:16px}
+.chatbox{background:#fff;border:1px solid var(--line);border-radius:12px;display:flex;flex-direction:column;height:560px}
+.msgs{flex:1;overflow:auto;padding:18px;display:flex;flex-direction:column;gap:14px}
+.m{max-width:82%;padding:12px 14px;border-radius:12px;font-size:13px;line-height:1.7}
+.m.u{align-self:flex-end;background:var(--accent);color:#fff;border-bottom-right-radius:3px}
+.m.a{align-self:flex-start;background:#f1f4f9;border-bottom-left-radius:3px}
+.m.a b{color:var(--accent)} .m.a .k{color:var(--gold);font-weight:700}
+.inbar{border-top:1px solid var(--line);padding:12px;display:flex;gap:9px}
+.inbar input{flex:1;border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:13px;outline:none}
+.aside .card{margin-bottom:14px}
+.prompt{padding:9px 11px;border:1px solid var(--line);border-radius:8px;font-size:12px;color:var(--text);margin-bottom:8px;cursor:pointer;background:#fbfcfe}
+.prompt:hover{border-color:var(--accent);color:var(--accent)}
+/* report center */
+.rc{display:grid;grid-template-columns:260px 1fr;gap:16px}
+.snip{border:1px dashed #c9d3e6;border-radius:9px;padding:11px 12px;margin-bottom:10px;font-size:12px;background:#fafcff;cursor:grab}
+.snip b{font-size:13px;display:block;margin-bottom:4px}
+.canvas{background:#fff;border:1px solid var(--line);border-radius:12px;padding:26px 30px;min-height:560px}
+.canvas h2{font-size:20px;text-align:center;margin-bottom:4px}
+.canvas .meta{text-align:center;color:var(--mut);font-size:12px;margin-bottom:20px;padding-bottom:14px;border-bottom:1px solid var(--line)}
+.block{border:1px solid var(--line);border-radius:9px;padding:14px 16px;margin-bottom:14px}
+.block h4{font-size:14px;margin-bottom:7px;color:var(--accent)}
+.block p{font-size:13px;line-height:1.8;color:#3a4a63}
+.grip{color:var(--mut);font-size:12px}
+/* misc */
+.muted{color:var(--mut)}
+.flex{display:flex;align-items:center;gap:10px}
+.between{display:flex;align-items:center;justify-content:space-between}
+.permmx td .ck{color:var(--up)} .permmx td .x{color:#cbd2e0}
+.modelcard{display:flex;align-items:center;gap:14px;border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:12px}
+.logo{width:40px;height:40px;border-radius:9px;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:13px}
+.dot2{width:8px;height:8px;border-radius:50%;display:inline-block}
+.gauge-wrap{display:flex;gap:16px;flex-wrap:wrap}
+.note{background:#fff8ef;border:1px solid #f3dfc2;border-radius:9px;padding:11px 14px;font-size:12px;color:#8a5a1a;margin-bottom:14px}
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- ===== Sidebar ===== -->
+  <aside class="side">
+    <div class="brand"><span class="dot"></span><div>蘑菇云·经营分析<small>汽车外饰件代工厂</small></div></div>
+    <nav class="nav" id="nav">
+      <a data-p="overview" class="on"><span class="ic">📊</span>经营概览</a>
+      <a data-p="inv"><span class="ic">📦</span>库存分析</a>
+      <a data-p="cvp"><span class="ic">⚖️</span>本量利分析</a>
+      <a data-p="prod"><span class="ic">🏭</span>生产成本分析</a>
+      <a data-p="ai"><span class="ic">🤖</span>AI 分析</a>
+      <a data-p="report"><span class="ic">📑</span>报告中心</a>
+      <a data-p="budget"><span class="ic">💰</span>预算管理</a>
+      <a data-p="acct"><span class="ic">👤</span>账号设置</a>
+      <a data-p="llm"><span class="ic">⚙️</span>大模型配置</a>
+    </nav>
+    <div class="foot">v0.1 原型 · 数据为模拟</div>
+  </aside>
+
+  <!-- ===== Main ===== -->
+  <div class="main">
+    <header class="top">
+      <h1 id="ttl">经营概览</h1>
+      <div class="sp"></div>
+      <select class="sel"><option>2026年4月</option><option>2026年Q1</option><option>2026年</option></select>
+      <select class="sel"><option>全部厂区</option><option>丹阳</option><option>三井</option></select>
+      <div class="user"><div class="ava">王</div><div><div style="font-weight:600">王经理</div><small>财务总监 · 全部权限</small></div></div>
+    </header>
+    <div class="wrap">
+
+      <!-- ========== 经营概览 ========== -->
+      <section class="page on" id="overview">
+        <div class="kpis">
+          <div class="kpi"><div class="lab">销售收入</div><div class="val">386.2<small>万</small></div><span class="chip u">▲ 同比 +8.4%</span><div class="bar"><i style="width:78%"></i></div></div>
+          <div class="kpi"><div class="lab">营业利润</div><div class="val">41.7<small>万</small></div><span class="chip u">▲ 扭亏为盈</span><div class="sub">利润率 10.8%</div></div>
+          <div class="kpi"><div class="lab">综合毛利率</div><div class="val">21.3<small>%</small></div><span class="chip u">▲ +1.6pct</span><div class="bar"><i style="width:43%"></i></div></div>
+          <div class="kpi"><div class="lab">机加生产效率</div><div class="val">87<small>%</small></div><span class="chip d">▼ -3pct</span><div class="sub">工时利用率（标准/实际）</div></div>
+          <div class="kpi"><div class="lab">委外成本占比</div><div class="val">14.2<small>%</small></div><span class="chip u">▲ 持平</span><div class="sub">委外加工/销售成本</div></div>
+        </div>
+        <div class="row c12">
+          <div class="card">
+            <h3>管理用利润表</h3><div class="hint">本期 vs 上期 vs 预算 · 单位：万元</div>
+            <table>
+              <thead><tr><th>项目</th><th>本期</th><th>上期</th><th>预算</th><th>差异率</th></tr></thead>
+              <tbody>
+                <tr><td>销售收入</td><td>386.2</td><td>356.3</td><td>380.0</td><td class="pos">+1.6%</td></tr>
+                <tr><td>　直接材料</td><td>168.4</td><td>159.1</td><td>165.0</td><td class="neg">+2.1%</td></tr>
+                <tr><td>　委外加工</td><td>43.2</td><td>41.7</td><td>42.0</td><td class="neg">+2.9%</td></tr>
+                <tr><td>　机加人工</td><td>52.1</td><td>47.8</td><td>50.0</td><td class="neg">+4.2%</td></tr>
+                <tr><td>　包装人工</td><td>10.2</td><td>9.6</td><td>10.0</td><td class="neg">+2.0%</td></tr>
+                <tr class="tot"><td>销售成本合计</td><td>273.9</td><td>258.2</td><td>267.0</td><td class="neg">+2.6%</td></tr>
+                <tr class="tot"><td>毛利</td><td>112.3</td><td>98.1</td><td>113.0</td><td class="neg">-0.6%</td></tr>
+                <tr><td>　制造费用</td><td>31.5</td><td>30.2</td><td>32.0</td><td class="pos">-1.6%</td></tr>
+                <tr><td>　管理费用</td><td>28.1</td><td>27.4</td><td>28.0</td><td class="neg">+0.4%</td></tr>
+                <tr><td>　销售费用</td><td>11.0</td><td>10.5</td><td>11.0</td><td class="pos">0.0%</td></tr>
+                <tr class="tot"><td>营业利润</td><td class="pos">41.7</td><td>30.0</td><td>42.0</td><td class="neg">-0.7%</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:16px">
+            <div class="card"><h3>产品线收入结构</h3><div class="chart sm" id="ov_pie1"></div></div>
+            <div class="card"><h3>事业部收入结构</h3><div class="chart sm" id="ov_pie2"></div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== 库存分析 ========== -->
+      <section class="page" id="inv">
+        <div class="kpis">
+          <div class="kpi"><div class="lab">存货总额</div><div class="val">218.6<small>万</small></div><span class="chip d">▼ 环比 -4.2%</span></div>
+          <div class="kpi"><div class="lab">原材料库存</div><div class="val">96.3<small>万</small></div><div class="sub">占比 44%</div></div>
+          <div class="kpi"><div class="lab">半成品库存</div><div class="val">71.2<small>万</small></div><div class="sub">占比 33%</div></div>
+          <div class="kpi"><div class="lab">成品库存</div><div class="val">51.1<small>万</small></div><div class="sub">占比 23%</div></div>
+          <div class="kpi"><div class="lab">呆滞占比(>180天)</div><div class="val">9.4<small>%</small></div><span class="chip d">▲ +1.1pct 预警</span></div>
+        </div>
+        <div class="row c3">
+          <div class="card"><h3>原材料库龄</h3><div class="hint">按账龄分段</div><div class="chart sm" id="inv_p1"></div></div>
+          <div class="card"><h3>半成品库龄</h3><div class="hint">按账龄分段</div><div class="chart sm" id="inv_p2"></div></div>
+          <div class="card"><h3>成品库龄</h3><div class="hint">按账龄分段</div><div class="chart sm" id="inv_p3"></div></div>
+        </div>
+        <div class="card"><h3>呆滞料 TOP（>180天）</h3>
+          <table><thead><tr><th>品号</th><th>品名</th><th>仓库</th><th>库龄</th><th>数量</th><th>金额(元)</th></tr></thead>
+          <tbody>
+            <tr><td>1100010502</td><td>Q355B热板 5*1500*3000</td><td>三井原材料仓</td><td><span class="tag r">180-360天</span></td><td>281.6</td><td>1,109.06</td></tr>
+            <tr><td>1100011101</td><td>热板 4.6*1510*3000</td><td>三井原材料仓</td><td><span class="tag r">180-360天</span></td><td>159.0</td><td>516.68</td></tr>
+            <tr><td>1060106201</td><td>微型法兰封闭式轴承</td><td>丹阳原材料仓</td><td><span class="tag o">90-180天</span></td><td>50</td><td>66.50</td></tr>
+          </tbody></table>
+        </div>
+      </section>
+
+      <!-- ========== 本量利分析 ========== -->
+      <section class="page" id="cvp">
+        <div class="kpis">
+          <div class="kpi"><div class="lab">边际贡献率</div><div class="val">34.6<small>%</small></div><span class="chip u">▲ +0.8pct</span></div>
+          <div class="kpi"><div class="lab">保本收入</div><div class="val">204.5<small>万</small></div><div class="sub">固定成本/边际贡献率</div></div>
+          <div class="kpi"><div class="lab">安全边际率</div><div class="val">47.1<small>%</small></div><span class="chip u">健康</span></div>
+          <div class="kpi"><div class="lab">单位边际贡献</div><div class="val">258<small>元</small></div></div>
+          <div class="kpi"><div class="lab">固定成本</div><div class="val">70.8<small>万</small></div><div class="sub">制造+管理+销售费用</div></div>
+          <div class="kpi"><div class="lab">经营杠杆</div><div class="val">2.1<small>x</small></div></div>
+          <div class="kpi"><div class="lab">盈亏平衡量</div><div class="val">2,744<small>件</small></div></div>
+        </div>
+        <div class="row c21">
+          <div class="card"><h3>CVP 本量利模型</h3><div class="hint">收入线 / 总成本线 / 固定成本线 · 交点为保本点</div><div class="chart" id="cvp_chart"></div></div>
+          <div class="card"><h3>SKU 盈亏平衡表</h3><div class="hint">边际贡献 = 收入 − 变动成本</div>
+            <table><thead><tr><th>SKU</th><th>销量</th><th>收入(万)</th><th>变动成本(万)</th><th>边际贡献率</th><th>盈亏</th></tr></thead>
+            <tbody>
+              <tr><td>C1818</td><td>454</td><td>33.9</td><td>21.5</td><td>36.6%</td><td class="pos">+5.2</td></tr>
+              <tr><td>C1663</td><td>818</td><td>29.6</td><td>19.8</td><td>33.1%</td><td class="pos">+3.1</td></tr>
+              <tr><td>C957V02</td><td>407</td><td>21.2</td><td>14.0</td><td>34.0%</td><td class="pos">+2.0</td></tr>
+              <tr><td>C1194V03</td><td>197</td><td>16.5</td><td>11.9</td><td>27.9%</td><td class="neg">-0.4</td></tr>
+              <tr><td>C437V03</td><td>190</td><td>8.8</td><td>6.4</td><td>27.3%</td><td class="neg">-0.7</td></tr>
+            </tbody></table>
+            <div class="note" style="margin-top:12px">⚠ C1194V03、C437V03 边际贡献率偏低、当前亏损，建议复核标准工时与委外成本。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== 生产成本分析 ========== -->
+      <section class="page" id="prod">
+        <div class="kpis">
+          <div class="kpi"><div class="lab">单位生产成本</div><div class="val">15.1<small>元</small></div><span class="chip d">▲ +2.6% vs标准</span></div>
+          <div class="kpi"><div class="lab">标准成本差异率</div><div class="val">+2.6<small>%</small></div><span class="chip d">超支</span><div class="sub">(实际-标准)/标准</div></div>
+          <div class="kpi"><div class="lab">机加工时利用率</div><div class="val">87<small>%</small></div><div class="bar"><i style="width:87%"></i></div></div>
+          <div class="kpi"><div class="lab">委外报废率</div><div class="val">1.8<small>%</small></div><span class="chip d">▲ 应扣 0.6万</span></div>
+          <div class="kpi"><div class="lab">人工成本率</div><div class="val">19.0<small>%</small></div><div class="sub">人工/销售成本</div></div>
+        </div>
+        <div class="row c2">
+          <div class="card"><h3>机加效率趋势</h3><div class="hint">标准工时 vs 实际工时 · 工时利用率</div><div class="chart" id="prod_eff"></div></div>
+          <div class="card"><h3>标准 vs 实际成本差异（按料/工/费）</h3><div class="hint">单位：万元</div><div class="chart" id="prod_var"></div></div>
+        </div>
+        <div class="card"><h3>成本差异 TOP SKU</h3>
+          <table><thead><tr><th>SKU</th><th>实际单位成本</th><th>标准单位成本</th><th>差异率</th><th>主因</th></tr></thead>
+          <tbody>
+            <tr><td>C1818</td><td>758</td><td>729</td><td class="neg">+4.0%</td><td><span class="tag r">机加人工 +38%</span></td></tr>
+            <tr><td>C957V02</td><td>251</td><td>245</td><td class="neg">+2.4%</td><td><span class="tag o">委外报废</span></td></tr>
+            <tr><td>C298V03</td><td>147</td><td>152</td><td class="pos">-3.3%</td><td><span class="tag g">材料节约</span></td></tr>
+          </tbody></table>
+        </div>
+      </section>
+
+      <!-- ========== AI 分析 ========== -->
+      <section class="page" id="ai">
+        <div class="ai">
+          <div class="chatbox">
+            <div class="msgs" id="msgs">
+              <div class="m u">2026年4月营业利润扭亏为盈，帮我归因主要驱动是什么？</div>
+              <div class="m a"><b>分析结论　</b>4月营业利润 <span class="k">41.7 万</span>（上期 30.0 万，+11.7 万），扭亏为盈核心来自<b>收入增长 + 费用规模效应</b>，但成本端在反向侵蚀。<br><br>
+              <b>① 量化归因</b><br>· 收入 Δ +29.9 万（+8.4%）→ 贡献毛利约 +10.3 万<br>· 费用 Δ 仅 +0.6 万（收入升 8.4% 费用近乎持平 → 费用率 -1.5pct，规模效应显现）<br>· 但销售成本 +2.6%＞收入 +1.6%，毛利率被压 0.6pct，主要是<span class="k">机加人工 +4.2%</span>拖累<br><br>
+              <b>② 对标判断</b><br>· 营业利润率 10.8%，代工厂里属健康；较预算 42.0 万差 0.7%，基本达成<br>· 机加工时利用率 87%（环比 -3pct）是隐忧——加班工时占比升高<br><br>
+              <b>③ 建议</b><br>1. 核查 C1818 等高人工超支 SKU 的排程与工时填报<br>2. 委外报废率 1.8% 偏高，应追回报废扣款 ≈0.6 万<br>3. 维持费用管控，规模效应是本期扭亏关键</div>
+            </div>
+            <div class="inbar">
+              <select class="sel"><option>DeepSeek-V3</option><option>通义千问-Max</option><option>Claude Opus 4.8</option></select>
+              <input placeholder="向 AI 提问，例如：分析委外成本上升的原因…">
+              <button class="btn p">发送</button>
+              <button class="btn t">采集到报告中心</button>
+            </div>
+          </div>
+          <div class="aside">
+            <div class="card"><h3>分析模板</h3>
+              <div class="prompt">📈 本月经营利润归因分析</div>
+              <div class="prompt">🔍 哪些 SKU 在亏损？为什么</div>
+              <div class="prompt">🏭 机加生产效率下滑诊断</div>
+              <div class="prompt">📦 呆滞库存与资金占用</div>
+              <div class="prompt">💰 委外成本与报废扣款核查</div>
+            </div>
+            <div class="card"><h3>分析数据范围</h3>
+              <div class="flex" style="margin-bottom:8px"><span class="tag b">期间 2026-04</span><span class="tag m">全部厂区</span></div>
+              <div class="muted" style="font-size:12px;line-height:1.7">AI 基于经营数据库（21 张表）实时取数，遵循数据字典口径；结论可一键采集到报告中心拼装成报告。</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== 报告中心 ========== -->
+      <section class="page" id="report">
+        <div class="rc">
+          <div>
+            <div class="card"><h3>AI 结论素材库</h3><div class="hint">拖入右侧画布拼装 →</div>
+              <div class="snip"><span class="grip">⠿</span> <b>利润扭亏归因</b>4月营业利润 41.7 万，收入+费用规模效应驱动…</div>
+              <div class="snip"><span class="grip">⠿</span> <b>毛利率走势</b>21.3%，环比 +1.6pct，机加人工拖累…</div>
+              <div class="snip"><span class="grip">⠿</span> <b>呆滞库存预警</b>>180天占比 9.4%，三井热板积压…</div>
+              <div class="snip"><span class="grip">⠿</span> <b>机加效率诊断</b>利用率 87%，加班占比上行…</div>
+            </div>
+          </div>
+          <div class="canvas">
+            <h2>2026年4月 经营分析月报</h2>
+            <div class="meta">蘑菇云·汽车外饰件代工厂　|　生成人：AI助手 + 王经理　|　2026-05-06</div>
+            <div class="block"><h4>一、经营摘要</h4><p>本月销售收入 386.2 万（同比 +8.4%），营业利润 41.7 万实现扭亏为盈。核心驱动为收入增长叠加费用规模效应（费用率 -1.5pct）；成本端机加人工 +4.2% 形成反向侵蚀，需重点管控。</p></div>
+            <div class="block"><h4>二、利润归因</h4><p>收入 Δ +29.9 万贡献毛利 +10.3 万；费用近乎持平贡献 +1.4 万；销售成本增速（+2.6%）超过收入（+1.6%），毛利率被压 0.6pct，主因机加人工超支。</p></div>
+            <div class="block"><h4>三、风险与建议</h4><p>① 机加工时利用率 87%（环比-3pct），核查排程与工时填报；② 委外报废率 1.8%，追回扣款约 0.6 万；③ 呆滞库存>180天占比 9.4%，处理三井热板积压。</p></div>
+            <div class="between" style="margin-top:18px"><span class="muted" style="font-size:12px">3 个区块 · 可拖拽排序 / 编辑</span><div><button class="btn o">导出 PDF</button> <button class="btn p">发布</button></div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== 预算管理 ========== -->
+      <section class="page" id="budget">
+        <div class="steps">
+          <div class="step done"><span class="n">1</span><b>预算编制</b><small>财务搭框架、下发模板与目标</small></div>
+          <div class="step on"><span class="n">2</span><b>预算填报</b><small>各部门填报、提交</small></div>
+          <div class="step"><span class="n">3</span><b>预算审批</b><small>逐级审核、定版</small></div>
+        </div>
+        <div class="row c12">
+          <div class="card"><h3>预算填报 · 期间费用（2026年5月）</h3><div class="hint">机加生产部 · 草稿</div>
+            <table><thead><tr><th>科目</th><th>上月实际</th><th>本月预算</th><th>同比</th></tr></thead>
+            <tbody>
+              <tr><td>制造费用-房租</td><td>0.79</td><td>0.80</td><td class="muted">+1%</td></tr>
+              <tr><td>制造费用-折旧</td><td>4.20</td><td>4.20</td><td class="muted">0%</td></tr>
+              <tr><td>管理费用-办公费</td><td>0.34</td><td>0.30</td><td class="pos">-12%</td></tr>
+              <tr><td>管理费用-交通费</td><td>0.65</td><td>0.60</td><td class="pos">-8%</td></tr>
+              <tr><td>销售费用-运费</td><td>0.46</td><td>0.50</td><td class="neg">+9%</td></tr>
+              <tr class="tot"><td>合计（万元）</td><td>6.44</td><td>6.40</td><td class="pos">-0.6%</td></tr>
+            </tbody></table>
+            <div style="margin-top:14px"><button class="btn o">保存草稿</button> <button class="btn p">提交审批</button></div>
+          </div>
+          <div class="card"><h3>审批流</h3><div class="hint">待办 2 项</div>
+            <div class="block"><div class="between"><b>机加生产部 5月费用预算</b><span class="tag o">待审批</span></div><p class="muted" style="font-size:12px;margin-top:6px">提交人：李会计 · 6.40万 · 2026-05-02</p><div style="margin-top:8px"><button class="btn p" style="padding:5px 12px">通过</button> <button class="btn o" style="padding:5px 12px">驳回</button></div></div>
+            <div class="block"><div class="between"><b>工装组 5月费用预算</b><span class="tag o">待审批</span></div><p class="muted" style="font-size:12px;margin-top:6px">提交人：赵主管 · 3.10万 · 2026-05-02</p><div style="margin-top:8px"><button class="btn p" style="padding:5px 12px">通过</button> <button class="btn o" style="padding:5px 12px">驳回</button></div></div>
+            <div class="block"><div class="between"><b>时氪 5月费用预算</b><span class="tag g">已通过</span></div><p class="muted" style="font-size:12px;margin-top:6px">审批人：王经理 · 2026-05-03</p></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== 账号设置 ========== -->
+      <section class="page" id="acct">
+        <div class="card" style="margin-bottom:16px">
+          <div class="between"><div><h3>账号管理</h3><div class="hint">不同角色看到的模块与数据权限不同</div></div><button class="btn p">+ 新增账号</button></div>
+          <table><thead><tr><th>用户</th><th>角色</th><th>可见模块</th><th>数据权限</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr><td>王经理</td><td><span class="tag b">财务总监</span></td><td>全部 9 个模块</td><td>全部厂区 / 全部事业部</td><td><span class="tag g">启用</span></td><td><a class="muted">编辑</a></td></tr>
+            <tr><td>李会计</td><td><span class="tag b">成本会计</span></td><td>概览/成本/库存/预算</td><td>机加生产部</td><td><span class="tag g">启用</span></td><td><a class="muted">编辑</a></td></tr>
+            <tr><td>赵主管</td><td><span class="tag o">车间主管</span></td><td>生产成本分析</td><td>丹阳厂区</td><td><span class="tag g">启用</span></td><td><a class="muted">编辑</a></td></tr>
+            <tr><td>陈助理</td><td><span class="tag m">只读</span></td><td>经营概览</td><td>仅查看汇总</td><td><span class="tag r">停用</span></td><td><a class="muted">编辑</a></td></tr>
+          </tbody></table>
+        </div>
+        <div class="card"><h3>角色 · 模块权限矩阵</h3>
+          <table class="permmx"><thead><tr><th>角色</th><th>概览</th><th>库存</th><th>本量利</th><th>生产成本</th><th>AI分析</th><th>预算</th><th>账号</th><th>大模型</th></tr></thead>
+          <tbody>
+            <tr><td>财务总监</td><td class="ck">✓</td><td class="ck">✓</td><td class="ck">✓</td><td class="ck">✓</td><td class="ck">✓</td><td class="ck">✓</td><td class="ck">✓</td><td class="ck">✓</td></tr>
+            <tr><td>成本会计</td><td class="ck">✓</td><td class="ck">✓</td><td class="ck">✓</td><td class="ck">✓</td><td class="ck">✓</td><td class="ck">✓</td><td class="x">—</td><td class="x">—</td></tr>
+            <tr><td>车间主管</td><td class="x">—</td><td class="x">—</td><td class="x">—</td><td class="ck">✓</td><td class="ck">✓</td><td class="x">—</td><td class="x">—</td><td class="x">—</td></tr>
+            <tr><td>只读</td><td class="ck">✓</td><td class="x">—</td><td class="x">—</td><td class="x">—</td><td class="x">—</td><td class="x">—</td><td class="x">—</td><td class="x">—</td></tr>
+          </tbody></table>
+        </div>
+      </section>
+
+      <!-- ========== 大模型配置 ========== -->
+      <section class="page" id="llm">
+        <div class="card" style="margin-bottom:16px">
+          <div class="between"><div><h3>大模型接入</h3><div class="hint">可自由添加不同厂商模型，供 AI 分析模块调用</div></div><button class="btn p">+ 添加模型</button></div>
+          <div style="margin-top:14px">
+            <div class="modelcard"><div class="logo" style="background:#4d6bfe">DS</div><div style="flex:1"><b>DeepSeek-V3</b><div class="muted" style="font-size:12px">深度求索 · api.deepseek.com</div></div><span class="dot2" style="background:var(--up)"></span><span class="muted" style="font-size:12px">已连接 · 默认</span><button class="btn o" style="padding:6px 12px;margin-left:10px">测试</button></div>
+            <div class="modelcard"><div class="logo" style="background:#615ced">通义</div><div style="flex:1"><b>通义千问-Max</b><div class="muted" style="font-size:12px">阿里云 · dashscope.aliyuncs.com</div></div><span class="dot2" style="background:var(--up)"></span><span class="muted" style="font-size:12px">已连接</span><button class="btn o" style="padding:6px 12px;margin-left:10px">测试</button></div>
+            <div class="modelcard"><div class="logo" style="background:#d97757">CL</div><div style="flex:1"><b>Claude Opus 4.8</b><div class="muted" style="font-size:12px">Anthropic · api.anthropic.com</div></div><span class="dot2" style="background:#cbd2e0"></span><span class="muted" style="font-size:12px">未配置 Key</span><button class="btn o" style="padding:6px 12px;margin-left:10px">配置</button></div>
+          </div>
+        </div>
+        <div class="card"><h3>添加 / 编辑模型</h3>
+          <div class="row c2" style="margin-top:10px">
+            <div><label class="muted" style="font-size:12px">厂商</label><br><select class="sel" style="width:100%;margin-top:5px"><option>DeepSeek 深度求索</option><option>阿里云 通义千问</option><option>百度 文心一言</option><option>Anthropic Claude</option><option>OpenAI</option><option>智谱 GLM</option><option>本地 Ollama</option></select></div>
+            <div><label class="muted" style="font-size:12px">模型名称</label><br><input class="sel" style="width:100%;margin-top:5px" placeholder="deepseek-chat"></div>
+            <div><label class="muted" style="font-size:12px">API Base URL</label><br><input class="sel" style="width:100%;margin-top:5px" placeholder="https://api.deepseek.com/v1"></div>
+            <div><label class="muted" style="font-size:12px">API Key</label><br><input class="sel" style="width:100%;margin-top:5px" type="password" placeholder="sk-••••••••••••"></div>
+          </div>
+          <div style="margin-top:16px"><button class="btn o">测试连接</button> <button class="btn p">保存</button></div>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</div>
+
+<script>
+const TITLES={overview:'经营概览',inv:'库存分析',cvp:'本量利分析',prod:'生产成本分析',ai:'AI 分析',report:'报告中心',budget:'预算管理',acct:'账号设置',llm:'大模型配置'};
+const charts={};
+function pie(id,data,colors){
+  if(!document.getElementById(id))return;
+  const c=echarts.init(document.getElementById(id));charts[id]=c;
+  c.setOption({tooltip:{trigger:'item',formatter:'{b}: {c} ({d}%)'},legend:{bottom:0,icon:'circle',textStyle:{fontSize:11}},
+    color:colors,series:[{type:'pie',radius:['42%','68%'],center:['50%','44%'],avoidLabelOverlap:true,
+    itemStyle:{borderRadius:5,borderColor:'#fff',borderWidth:2},label:{show:false},
+    data:data}]});
+}
+function initCharts(){
+  pie('ov_pie1',[{value:182,name:'铁制连接件'},{value:96,name:'汽车装饰件'},{value:71,name:'车顶行李架'},{value:37,name:'汽车配件'}],['#2f6fed','#1f8a80','#e8843c','#9b8cf0']);
+  pie('ov_pie2',[{value:286,name:'机加生产部'},{value:71,name:'工装组'},{value:29,name:'时氪'}],['#2f6fed','#1f8a80','#e8843c']);
+  pie('inv_p1',[{value:62,name:'30天内'},{value:18,name:'30-90天'},{value:10,name:'90-180天'},{value:6,name:'>180天'}],['#16a34a','#2f6fed','#e8843c','#dc2626']);
+  pie('inv_p2',[{value:51,name:'30天内'},{value:30,name:'30-90天'},{value:13,name:'90-180天'},{value:6,name:'>180天'}],['#16a34a','#2f6fed','#e8843c','#dc2626']);
+  pie('inv_p3',[{value:70,name:'30天内'},{value:20,name:'30-90天'},{value:7,name:'90-180天'},{value:3,name:'>180天'}],['#16a34a','#2f6fed','#e8843c','#dc2626']);
+
+  if(document.getElementById('cvp_chart')){
+    const c=echarts.init(document.getElementById('cvp_chart'));charts['cvp_chart']=c;
+    const x=[0,1000,2000,2744,3500,4500,5500];
+    c.setOption({tooltip:{trigger:'axis'},legend:{bottom:0,textStyle:{fontSize:11}},grid:{left:50,right:20,top:20,bottom:40},
+      xAxis:{type:'category',data:x,name:'销量(件)',nameLocation:'middle',nameGap:26,axisLabel:{fontSize:11}},
+      yAxis:{type:'value',name:'金额(万)',axisLabel:{fontSize:11}},
+      series:[
+        {name:'销售收入',type:'line',smooth:false,data:x.map(v=>+(v*0.0747).toFixed(1)),lineStyle:{width:3,color:'#2f6fed'},itemStyle:{color:'#2f6fed'},symbol:'none'},
+        {name:'总成本',type:'line',data:x.map(v=>+(70.8+v*0.0488).toFixed(1)),lineStyle:{width:3,color:'#dc2626'},itemStyle:{color:'#dc2626'},symbol:'none'},
+        {name:'固定成本',type:'line',data:x.map(()=>70.8),lineStyle:{width:2,type:'dashed',color:'#9aa6bd'},symbol:'none'},
+        {name:'保本点',type:'line',markPoint:{data:[{coord:[3,205],value:'保本点',itemStyle:{color:'#e8843c'}}],symbolSize:46},data:[],symbol:'none'}
+      ]});
+  }
+  if(document.getElementById('prod_eff')){
+    const c=echarts.init(document.getElementById('prod_eff'));charts['prod_eff']=c;
+    const m=['1月','2月','3月','4月'];
+    c.setOption({tooltip:{trigger:'axis'},legend:{bottom:0,textStyle:{fontSize:11}},grid:{left:45,right:50,top:20,bottom:40},
+      xAxis:{type:'category',data:m},yAxis:[{type:'value',name:'工时'},{type:'value',name:'利用率%',max:100,position:'right'}],
+      series:[
+        {name:'标准工时',type:'bar',data:[3120,3260,3180,3290],itemStyle:{color:'#9bc1ff',borderRadius:[4,4,0,0]}},
+        {name:'实际工时',type:'bar',data:[3380,3520,3490,3780],itemStyle:{color:'#2f6fed',borderRadius:[4,4,0,0]}},
+        {name:'利用率',type:'line',yAxisIndex:1,data:[92.3,92.6,91.1,87.0],lineStyle:{width:3,color:'#e8843c'},itemStyle:{color:'#e8843c'}}
+      ]});
+  }
+  if(document.getElementById('prod_var')){
+    const c=echarts.init(document.getElementById('prod_var'));charts['prod_var']=c;
+    c.setOption({tooltip:{trigger:'axis'},legend:{bottom:0,textStyle:{fontSize:11}},grid:{left:45,right:20,top:20,bottom:40},
+      xAxis:{type:'category',data:['直接材料','机加人工','制造费用','委外加工']},
+      yAxis:{type:'value',name:'万元'},
+      series:[
+        {name:'标准',type:'bar',data:[165,50,32,42],itemStyle:{color:'#9bc1ff',borderRadius:[4,4,0,0]}},
+        {name:'实际',type:'bar',data:[168.4,52.1,31.5,43.2],itemStyle:{color:'#2f6fed',borderRadius:[4,4,0,0]}}
+      ]});
+  }
+}
+function resizeAll(){Object.values(charts).forEach(c=>c&&c.resize());}
+window.addEventListener('resize',resizeAll);
+document.getElementById('nav').addEventListener('click',e=>{
+  const a=e.target.closest('a');if(!a)return;
+  document.querySelectorAll('#nav a').forEach(n=>n.classList.remove('on'));a.classList.add('on');
+  const p=a.dataset.p;
+  document.querySelectorAll('.page').forEach(s=>s.classList.remove('on'));
+  document.getElementById(p).classList.add('on');
+  document.getElementById('ttl').textContent=TITLES[p];
+  setTimeout(resizeAll,60);
+});
+initCharts();setTimeout(resizeAll,120);
+</script>
+</body>
+</html>

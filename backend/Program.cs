@@ -18,6 +18,26 @@ builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAn
 
 var connStr = builder.Configuration.GetConnectionString("Pg")
     ?? "Host=127.0.0.1;Port=5433;Database=postgres;Username=postgres;Password=postgres";
+var slowRequestMs = builder.Configuration.GetValue("Monitoring:SlowRequestMs", 800);
+var slowSqlMs = builder.Configuration.GetValue("Monitoring:SlowSqlMs", 500);
+var maxMonitorEvents = builder.Configuration.GetValue("Monitoring:MaxMemoryEvents", 2000);
+var systemMonitor = new SystemMonitor(Path.Combine(builder.Environment.ContentRootPath, "logs"), slowRequestMs, slowSqlMs, maxMonitorEvents);
+builder.Services.AddSingleton(systemMonitor);
+builder.Services.AddHostedService(sp => new SqlMonitorWorker(connStr, sp.GetRequiredService<SystemMonitor>()));
+var backupOptions = new BackupOptions(
+    builder.Configuration.GetValue("Backup:Enabled", true),
+    builder.Configuration.GetValue("Backup:DailyAt", "02:00") ?? "02:00",
+    builder.Configuration.GetValue("Backup:RetentionDays", 30),
+    builder.Configuration.GetValue("Backup:MaxFiles", 30),
+    builder.Configuration.GetValue("Backup:Directory", "backups") ?? "backups",
+    builder.Configuration.GetValue("Backup:ToolDirectory", "") ?? "",
+    builder.Configuration.GetValue("Backup:CommandTimeoutMinutes", 15));
+var databaseBackup = new DatabaseBackupService(connStr, backupOptions, builder.Environment.ContentRootPath);
+builder.Services.AddSingleton(databaseBackup);
+builder.Services.AddHostedService(sp => new DatabaseBackupWorker(
+    sp.GetRequiredService<DatabaseBackupService>(), sp.GetRequiredService<SystemMonitor>()));
+var aiInsightService = new AiInsightService(connStr);
+builder.Services.AddSingleton(aiInsightService);
 // 技能(Skill)目录：业务知识(SKILL.md + reference/*.md)存于此，运行时按需读取，改规则无需重新编译
 var skillDir = builder.Configuration["Skill:Path"] ?? @"d:\mgy\mfg-cost-data";
 // 设计技能(slide-skill)：B(设计)角色专用，运行时按需读取，仅注入给设计AI，不给分析AI
@@ -26,6 +46,7 @@ Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
 var app = builder.Build();
 app.UseCors();
+app.UseSystemExceptionHandling(systemMonitor);
 
 // 轻量鉴权：从请求头 X-User / X-Role 读取当前用户（前端 localStorage 注入）。
 // 未登录请求保持匿名；“财务总监”兼容预算引擎内部使用的 admin 角色。
@@ -54,6 +75,7 @@ app.Use(async (ctx, next) =>
     }
     await next();
 });
+app.UseRequestMonitoring(systemMonitor);
 NpgsqlConnection Db() => new(connStr);
 var httpRaw = new HttpClient { Timeout = Timeout.InfiniteTimeSpan }; // 原生流式：超时由请求取消令牌控制
 
@@ -162,7 +184,7 @@ static string NormCompany(string? c) => string.IsNullOrWhiteSpace(c) || c == "al
 static string CompanyAnd(string company, string col = "公司")
     => company == "all" ? "" : $" AND \"{col}\"='{company.Replace("'", "''")}'";
 
-app.MapGet("/", () => Results.Ok(new { ok = true, service = "FinanceApi v0.2" }));
+app.MapGet("/", () => Results.Ok(new { ok = true, service = "FinanceApi v0.4.0" }));
 app.MapGet("/api/health", async () =>
 {
     try { using var db = Db(); await db.ExecuteScalarAsync<int>("SELECT 1"); return Results.Ok(new { db = "ok" }); }
@@ -713,6 +735,45 @@ app.MapGet("/api/cashflow", async (string? period, string? company) =>
             ORDER BY ABS(COALESCE(SUM({net}),0)) DESC
             LIMIT 80")).ToList();
 
+        var latestCashMonth = await db.ExecuteScalarAsync<string?>($@"
+            SELECT MAX(substring(""月"",1,7))
+            FROM fact_cash_flow
+            WHERE substring(""月"",1,7) ~ '^\d{{4}}-\d{{2}}$'{CompanyAnd(company2)}");
+        var ytdEnd = Regex.IsMatch(period, @"^\d{4}-\d{2}$")
+            ? period
+            : Regex.IsMatch(period, @"^\d{4}$") ? period + "-12" : latestCashMonth;
+        ytdEnd = Regex.IsMatch(ytdEnd ?? "", @"^\d{4}-\d{2}$") ? ytdEnd : DateTime.Now.ToString("yyyy-MM");
+        var ytdStart = ytdEnd![..4] + "-01";
+        var ytdWhere = $"substring(\"月\",1,7) BETWEEN '{ytdStart}' AND '{ytdEnd}'" + CompanyAnd(company2);
+        var ytdSummary = await db.QuerySingleAsync<CashSummary>($@"
+            SELECT
+                COALESCE(SUM({income}),0)::float8 Income,
+                COALESCE(SUM({payment}),0)::float8 Payment,
+                COALESCE(SUM({net}),0)::float8 Net,
+                COALESCE(SUM({exTax}),0)::float8 ExTax,
+                COALESCE(SUM(CASE WHEN COALESCE(""现金流量大类"",'') LIKE '%经营%' THEN {net} ELSE 0 END),0)::float8 OperatingNet,
+                COUNT(*)::bigint Rows
+            FROM fact_cash_flow WHERE {ytdWhere}");
+        var ytdCategories = (await db.QueryAsync<CashBreakdownRow>($@"
+            SELECT COALESCE(NULLIF(""现金流量大类"",''),'未分类') Name,
+                   COALESCE(SUM({income}),0)::float8 Income,
+                   COALESCE(SUM({payment}),0)::float8 Payment,
+                   COALESCE(SUM({net}),0)::float8 Net,
+                   COUNT(*)::bigint RowCount
+            FROM fact_cash_flow WHERE {ytdWhere}
+            GROUP BY COALESCE(NULLIF(""现金流量大类"",''),'未分类')
+            ORDER BY ABS(COALESCE(SUM({net}),0)) DESC")).ToList();
+        var ytdItems = (await db.QueryAsync<CashItemRow>($@"
+            SELECT COALESCE(NULLIF(""现金流量明细"",''),'未分类') Name,
+                   COALESCE(NULLIF(""现金流量大类"",''),'未分类') Category,
+                   COALESCE(SUM({income}),0)::float8 Income,
+                   COALESCE(SUM({payment}),0)::float8 Payment,
+                   COALESCE(SUM({net}),0)::float8 Net,
+                   COUNT(*)::bigint RowCount
+            FROM fact_cash_flow WHERE {ytdWhere}
+            GROUP BY COALESCE(NULLIF(""现金流量明细"",''),'未分类'), COALESCE(NULLIF(""现金流量大类"",''),'未分类')
+            ORDER BY ABS(COALESCE(SUM({net}),0)) DESC")).ToList();
+
         var rows = (await db.QueryAsync<CashDetailRow>($@"
             SELECT
                 ""月"" AS ""Month"",
@@ -748,6 +809,21 @@ app.MapGet("/api/cashflow", async (string? period, string? company) =>
             categories,
             companies,
             items,
+            ytd = new
+            {
+                start = ytdStart,
+                end = ytdEnd,
+                summary = new
+                {
+                    income = ytdSummary.Income,
+                    payment = ytdSummary.Payment,
+                    net = ytdSummary.Net,
+                    operatingNet = ytdSummary.OperatingNet,
+                    rows = ytdSummary.Rows
+                },
+                categories = ytdCategories,
+                items = ytdItems
+            },
             rows
         });
     }
@@ -1758,6 +1834,7 @@ string AiSys()
 2. 需要某张表的字段含义/取值/关联键时，调用 list_skill_references 看有哪些字典，再用 read_skill_reference(file) 读取（如 dimensions.md / facts.md）。
 3. 取数用只读数据库工具：list_tables / get_table_schema / run_sql。本库为中文列名，SQL 中列名必须加双引号（如 ""销售价格""、""订单时间""）；年月是文本列，按年 substring(列,1,4)='2026'、按月 substring(列,1,7)='2026-04'；金额单位元，自行换算万/亿；只读，禁止任何写操作。
 4. 复杂且可拆分的大任务（如同时诊断成本/效率/库存/回款、逐产品线深挖），可调用 dispatch_subagents 一次派出≤8个子代理并行执行，再汇总；简单问题自己查，不要滥用。
+5. 最终回答中的每条核心结论都必须紧跟「数据来源」和「计算口径」，优先引用系统提供的【自动异常 Top10】；结论、来源和口径必须一一对应，不得只在文末笼统罗列。
 不得编造数据；需要具体数字时务必查库求证。下方【实时经营数据】只是起点摘要，更多维度请自行查询。";
 }
 
@@ -2237,6 +2314,8 @@ app.MapPost("/api/ai/analyze", async (AskDto ask) =>
     {
         using var db = Db();
         var (period, ov, ctx) = await PrepAi(db, ask.Period, ask.Company);
+        var insightReport = await aiInsightService.GenerateAsync(period, NormCompany(ask.Company));
+        var analysisContext = ctx + "\n\n" + aiInsightService.ToPromptContext(insightReport);
         int convId = await EnsureConversation(db, ask.ConvId ?? 0, ask.Question);
         var (summaryNote, turns) = await BuildHistory(db, convId);
         var def = await PickModel(db, "analyst");
@@ -2247,14 +2326,14 @@ app.MapPost("/api/ai/analyze", async (AskDto ask) =>
             try
             {
                 using var client = BuildAgentClient((string)def.base_url, (string)def.api_key, (string)def.model);
-                var r = await client.GetResponseAsync(BuildMsgsH(summaryNote, turns, ask.Question, ctx), AgentOpts((string)def.model));
+                var r = await client.GetResponseAsync(BuildMsgsH(summaryNote, turns, ask.Question, analysisContext), AgentOpts((string)def.model));
                 answer = string.IsNullOrWhiteSpace(r.Text) ? "(空)" : r.Text;
             }
             catch (Exception ex) { answer = "调用大模型失败，已回退到规则分析。\n\n" + RuleFromOv(period, ov) + "\n\n(错误: " + ex.Message + ")"; }
         }
         else { model = "内置规则引擎(未配置大模型Key)"; answer = RuleFromOv(period, ov); }
         await StoreTurn(db, convId, ask.Question, answer);
-        return Results.Ok(new { period, model, context = ctx, answer, conversationId = convId });
+        return Results.Ok(new { period, model, context = ctx, answer, conversationId = convId, insights = insightReport });
     }
     catch (Exception ex) { return Results.Problem(ex.ToString()); }
 });
@@ -2264,6 +2343,8 @@ app.MapPost("/api/ai/stream", async (HttpContext httpCtx, AskDto ask) =>
 {
     using var db = Db();
     var (period, ov, ctx) = await PrepAi(db, ask.Period, ask.Company);
+    var insightReport = await aiInsightService.GenerateAsync(period, NormCompany(ask.Company), httpCtx.RequestAborted);
+    var analysisContext = ctx + "\n\n" + aiInsightService.ToPromptContext(insightReport);
     int convId = await EnsureConversation(db, ask.ConvId ?? 0, ask.Question);
     var (summaryNote, turns) = await BuildHistory(db, convId);
     var resp0 = httpCtx.Response;
@@ -2275,6 +2356,7 @@ app.MapPost("/api/ai/stream", async (HttpContext httpCtx, AskDto ask) =>
     var def = await PickModel(db, "analyst");
     string model = def == null ? "内置规则引擎(未配置大模型Key)" : (string)def.provider + "/" + (string)def.model;
     await Send(new { meta = new { period, model, context = ctx, conversationId = convId } });
+    await Send(new { insights = insightReport });
 
     if (def == null)
     {
@@ -2290,7 +2372,7 @@ app.MapPost("/api/ai/stream", async (HttpContext httpCtx, AskDto ask) =>
         if (anthropic)
         {
             using var client = BuildAgentClient((string)def.base_url, (string)def.api_key, (string)def.model);
-            await foreach (var upd in client.GetStreamingResponseAsync(BuildMsgsH(summaryNote, turns, ask.Question, ctx), AgentOpts((string)def.model), httpCtx.RequestAborted))
+            await foreach (var upd in client.GetStreamingResponseAsync(BuildMsgsH(summaryNote, turns, ask.Question, analysisContext), AgentOpts((string)def.model), httpCtx.RequestAborted))
             {
                 foreach (var content in upd.Contents)
                     if (content is Microsoft.Extensions.AI.FunctionCallContent fc) await Send(new { tool = fc.Name });
@@ -2300,7 +2382,7 @@ app.MapPost("/api/ai/stream", async (HttpContext httpCtx, AskDto ask) =>
         else   // OpenAI 兼容(DeepSeek/通义/GLM/Ollama)：原生流式，透出 reasoning 思考过程
         {
             var ans = await StreamOpenAiAgent((string)def.base_url, (string)def.api_key, (string)def.model,
-                RawMsgs(summaryNote, turns, ask.Question, ctx), ctx, OaiExtra(def), Send, httpCtx.RequestAborted);
+                RawMsgs(summaryNote, turns, ask.Question, analysisContext), analysisContext, OaiExtra(def), Send, httpCtx.RequestAborted);
             full.Append(ans);
         }
         await StoreTurn(db, convId, ask.Question, full.Length > 0 ? full.ToString() : "(空)");
@@ -2510,6 +2592,10 @@ app.MapPost("/api/users", async (HttpContext ctx, UserDto d) =>
 
 // ── 挂载预算引擎端点 ──
 app.MapBudgetEndpoints(state);
+app.MapDataQualityEndpoints(connStr);
+app.MapMonitoringEndpoints(connStr, systemMonitor);
+app.MapDatabaseBackupEndpoints(databaseBackup);
+app.MapAiInsightEndpoints(aiInsightService);
 
 app.Run();
 

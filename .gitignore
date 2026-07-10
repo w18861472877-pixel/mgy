@@ -8,6 +8,9 @@ frontend/.vite/
 # .NET build output
 backend/bin/
 backend/obj/
+backend/logs/
+backend/backups/
+tests/.artifacts/
 
 # Local IDE and OS files
 .vs/

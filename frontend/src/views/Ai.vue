@@ -1,12 +1,13 @@
 <script setup>
-import { ref, nextTick, computed, onActivated, onMounted } from 'vue'
-import { aiStream, aiDesign, saveReport, getConversations, getConversation, delConversation } from '../api'
+import { ref, nextTick, computed, onActivated, onMounted, watch } from 'vue'
+import { aiStream, aiDesign, saveReport, getConversations, getConversation, delConversation, getAiInsights } from '../api'
 import { renderMd } from '../md'
 import SlideDeck from './SlideDeck.vue'
 
 defineOptions({ name: 'Ai' }) // 供 keep-alive include 匹配，切换页面保活
 
 const props = defineProps({ period: { type: String, default: 'all' }, company: { type: String, default: 'all' }, warehouse: { type: String, default: 'all' } })
+const emit = defineEmits(['navigate'])
 const GREETING = () => ({ role: 'a', text: '你好，我是经营分析助手。我会基于 PG 实时数据帮你做归因、对标、给建议。可多轮追问，历史对话会保留。', model: '' })
 const msgs = ref([GREETING()])
 const q = ref(''); const busy = ref(false); const msgsEl = ref(null)
@@ -15,8 +16,14 @@ const conversations = ref([])       // 历史会话列表
 const canvasMsg = ref(null)         // 当前在右侧「画布」渲染的助手消息
 const histCollapsed = ref(localStorage.getItem('ai_hist_collapsed') === '1') // 左栏折叠态
 const templates = ['本月经营利润归因分析', '哪些 SKU 在亏损？为什么', '机加生产效率为何下滑', '呆滞库存与资金占用诊断', '委外成本与报废扣款核查']
+const insightReport = ref(null)
+const insightLoading = ref(false)
+const insightError = ref('')
 
 const canvasHtml = computed(() => canvasMsg.value ? renderMd(canvasMsg.value.text) : '')
+const visibleInsights = computed(() => canvasMsg.value?.insights?.items?.length
+  ? canvasMsg.value.insights.items
+  : (insightReport.value?.items || []))
 
 function toggleHist() { histCollapsed.value = !histCollapsed.value; localStorage.setItem('ai_hist_collapsed', histCollapsed.value ? '1' : '0') }
 async function loadConvs() { try { conversations.value = await getConversations() } catch { /* ignore */ } }
@@ -54,6 +61,7 @@ async function send(text) {
   try {
     await aiStream(question, props.period, props.company, convId.value, {
       onMeta: (m) => { a.model = m.model; if (m.conversationId) convId.value = m.conversationId },
+      onInsights: (report) => { a.insights = report; insightReport.value = report },
       onReasoning: (r) => { a.reasoning += r; scroll() },
       onSubagents: (tasks) => { a.subs = tasks.map(t => ({ task: t, done: false })); scroll() },
       onSubDone: (i) => { if (a.subs[i]) a.subs[i].done = true },
@@ -108,12 +116,32 @@ function toolSummary(tools) {
   const c = {}; tools.forEach(t => c[t] = (c[t] || 0) + 1)
   return Object.entries(c).map(([k, v]) => v > 1 ? `${k}×${v}` : k).join(' · ')
 }
+async function loadInsights() {
+  insightLoading.value = true
+  insightError.value = ''
+  try { insightReport.value = await getAiInsights(props.period, props.company) }
+  catch (e) { insightError.value = e?.response?.data?.message || e.message || '异常扫描失败' }
+  finally { insightLoading.value = false }
+}
+function severityText(value) {
+  return value === 'critical' ? '严重' : value === 'high' ? '高' : value === 'medium' ? '中' : '提示'
+}
+function jumpInsight(item) {
+  emit('navigate', {
+    module: item.targetModule,
+    period: item.targetParams?.period || props.period,
+    company: item.targetParams?.company || props.company,
+    params: item.targetParams || {}
+  })
+}
 async function scroll() { await nextTick(); if (msgsEl.value) msgsEl.value.scrollTop = msgsEl.value.scrollHeight }
 onActivated(scroll) // 切回页面时滚到底，露出最新分析
 onMounted(async () => {
+  await loadInsights()
   await loadConvs()
   if (conversations.value.length) await openConv(conversations.value[0]) // 自动续上最近一次会话
 })
+watch(() => [props.period, props.company], loadInsights)
 </script>
 
 <template>
@@ -187,6 +215,29 @@ onMounted(async () => {
           <button class="btn t sm" :disabled="canvasMsg.collected" @click="collect(canvasMsg)">{{ canvasMsg.collected ? '✓ 已采集' : '采集到报告中心' }}</button>
         </div>
       </div>
+      <section class="insight-board">
+        <div class="insight-head">
+          <div><b>自动异常 Top 10</b><span>固定口径实时扫描 · 点击结论查看对应明细</span></div>
+          <button class="btn o sm" :disabled="insightLoading" @click="loadInsights">{{ insightLoading ? '扫描中…' : '重新扫描' }}</button>
+        </div>
+        <div v-if="insightError" class="insight-error">{{ insightError }}</div>
+        <div v-else-if="insightLoading && !visibleInsights.length" class="insight-empty">正在生成异常清单…</div>
+        <div v-else-if="visibleInsights.length" class="insight-list">
+          <article v-for="item in visibleInsights" :key="item.id" class="insight-card" :class="item.severity" @click="jumpInsight(item)">
+            <div class="insight-title">
+              <span class="insight-rank">{{ item.rank }}</span>
+              <span class="insight-level">{{ severityText(item.severity) }}</span>
+              <b>{{ item.title }}</b>
+              <strong>{{ item.valueText }}</strong>
+            </div>
+            <p>{{ item.conclusion }}</p>
+            <div class="insight-proof"><span>数据来源</span><em>{{ item.dataSources.join('；') }}</em></div>
+            <div class="insight-proof"><span>计算口径</span><em>{{ item.calculation }}</em></div>
+            <div class="insight-jump">{{ item.targetLabel }} →</div>
+          </article>
+        </div>
+        <div v-else class="insight-empty">当前口径下未发现达到阈值的异常</div>
+      </section>
       <div v-if="canvasMsg" class="canvas-body md" v-html="canvasHtml"></div>
       <div v-else class="canvas-empty">
         <div class="big">🖼️</div>
@@ -252,6 +303,26 @@ onMounted(async () => {
 .canvas-body { flex: 1; min-height: 0; overflow: auto; padding: 18px 22px; }
 .canvas-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--mut); padding: 24px; }
 .canvas-empty .big { font-size: 44px; margin-bottom: 12px; }
+
+/* 自动异常与可追溯结论 */
+.insight-board { border-bottom: 1px solid var(--line); background: #fbfcfe; padding: 11px 13px; max-height: 48%; display: flex; flex-direction: column; gap: 9px; }
+.insight-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.insight-head > div { display: flex; flex-direction: column; }
+.insight-head b { font-size: 13px; }
+.insight-head span { color: var(--mut); font-size: 9px; margin-top: 2px; }
+.insight-list { overflow: auto; display: flex; flex-direction: column; gap: 7px; padding-right: 3px; }
+.insight-card { position: relative; background: #fff; border: 1px solid var(--line); border-left: 4px solid #e0a72f; border-radius: 8px; padding: 9px 10px; cursor: pointer; transition: transform .12s, border-color .12s, box-shadow .12s; }
+.insight-card:hover { transform: translateY(-1px); border-color: #8eb5f6; box-shadow: 0 5px 14px rgba(34, 70, 120, .09); }
+.insight-card.critical { border-left-color: #df4057; }.insight-card.high { border-left-color: #ef7650; }.insight-card.medium { border-left-color: #e0a72f; }
+.insight-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.insight-title b { font-size: 11px; flex: 1; min-width: 0; }.insight-title strong { color: #263b56; font-size: 10px; white-space: nowrap; }
+.insight-rank { width: 18px; height: 18px; border-radius: 5px; background: #edf3fb; color: #315e9e; font-size: 9px; font-weight: 800; display: inline-flex; align-items: center; justify-content: center; }
+.insight-level { font-size: 8px; border-radius: 4px; padding: 2px 4px; color: #9a6811; background: #fff2d7; }.critical .insight-level { color: #b0223a; background: #ffe7eb; }.high .insight-level { color: #b94b2b; background: #ffede7; }
+.insight-card p { font-size: 10px; line-height: 1.55; color: #465b74; margin: 6px 0; }
+.insight-proof { display: grid; grid-template-columns: 46px 1fr; gap: 5px; font-size: 8.5px; line-height: 1.45; margin-top: 3px; }
+.insight-proof span { color: #73849a; font-weight: 700; }.insight-proof em { color: #5b6d83; font-style: normal; word-break: break-word; }
+.insight-jump { text-align: right; color: var(--accent); font-size: 9px; font-weight: 700; margin-top: 5px; }
+.insight-empty,.insight-error { text-align: center; padding: 14px; font-size: 10px; color: var(--mut); }.insight-error { color: var(--down); }
 
 /* 公共：思考 / 子代理 / 工具 / 光标 */
 .think { border: 1px solid #e2d9f3; background: #f7f4fc; border-radius: 8px; margin-bottom: 8px; overflow: hidden; }

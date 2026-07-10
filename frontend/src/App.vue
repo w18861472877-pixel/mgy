@@ -17,6 +17,9 @@ const Production = defineAsyncComponent(() => import('./views/Production.vue'))
 const ReportCenter = defineAsyncComponent(() => import('./views/ReportCenter.vue'))
 const Overview = defineAsyncComponent(() => import('./views/OverviewMetrics.vue'))
 const SkuProfitability = defineAsyncComponent(() => import('./views/SkuProfitability.vue'))
+const DataQuality = defineAsyncComponent(() => import('./views/DataQuality.vue'))
+const Monitoring = defineAsyncComponent(() => import('./views/Monitoring.vue'))
+const DatabaseBackup = defineAsyncComponent(() => import('./views/DatabaseBackup.vue'))
 
 const user = ref(getStoredUser())
 const menuOpen = ref(false)
@@ -29,6 +32,7 @@ const warehouse = ref('all')
 const storedUnit = localStorage.getItem('amountUnit')
 const unit = ref(storedUnit === 'yuan' || storedUnit === 'wan' ? storedUnit : 'wan')
 const ready = ref(false)
+const drill = ref(null)
 
 const groups = [
   {
@@ -58,6 +62,9 @@ const groups = [
     title: '系统设置',
     items: [
       { key: 'acct', permission: 'acct', icon: '◉', name: '账号设置', comp: Accounts },
+      { key: 'data-quality', permission: 'acct', icon: '◆', name: '数据质量', comp: DataQuality },
+      { key: 'monitoring', permission: 'acct', icon: '◌', name: '运行监控', comp: Monitoring },
+      { key: 'database-backup', permission: 'acct', icon: '▣', name: '数据库备份', comp: DatabaseBackup },
       { key: 'llm', permission: 'llm', icon: '◈', name: '模型配置', comp: LlmConfig }
     ]
   }
@@ -102,7 +109,19 @@ function openAccountSettings() {
 
 function selectItem(item) {
   active.value = item.key
+  drill.value = null
   if (item.key === 'cashflow' || item.key === 'sku-profitability') period.value = 'all'
+}
+
+function navigateFromInsight(target) {
+  const item = allItems.value.find((candidate) => candidate.key === target?.module)
+  if (!item) return
+  if (target.period && (target.period === 'all' || /^\d{4}(-\d{2})?$/.test(target.period))) period.value = target.period
+  if (target.company) company.value = target.company
+  if (target.params?.warehouse) warehouse.value = target.params.warehouse
+  drill.value = { module: item.key, ...(target.params || {}), nonce: Date.now() }
+  active.value = item.key
+  history.replaceState(null, '', `${location.pathname}?m=${encodeURIComponent(item.key)}`)
 }
 
 function changeUnit() {
@@ -167,7 +186,7 @@ onMounted(async () => {
         </div>
       </nav>
 
-      <div class="foot foot-light">v0.2 · 已接 PG 5433</div>
+      <div class="foot foot-light">v0.4.0 · 已接 PG 5433</div>
     </aside>
 
     <div class="main main-light">
@@ -238,7 +257,9 @@ onMounted(async () => {
             :warehouse="warehouse"
             :unit="unit"
             :user="user"
+            :drill="drill"
             v-bind="cur.props || {}"
+            @navigate="navigateFromInsight"
           />
         </keep-alive>
         <div v-if="!ready" class="loading">正在初始化...</div>

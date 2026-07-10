@@ -30,15 +30,33 @@ const bestNetItem = computed(() => {
 })
 
 const cashflowGroups = computed(() => {
-  const itemMap = new Map()
-  for (const item of data.value?.items || []) {
-    if (!itemMap.has(item.category)) itemMap.set(item.category, [])
-    itemMap.get(item.category).push(item)
-  }
-  return (data.value?.categories || []).map((category) => ({
-    ...category,
-    items: itemMap.get(category.name) || []
-  })).filter((category) => category.items.length || Number(category.income || 0) || Number(category.payment || 0))
+  const currentCategories = data.value?.categories || []
+  const ytdCategories = data.value?.ytd?.categories || []
+  const currentCategoryMap = new Map(currentCategories.map((item) => [item.name, item]))
+  const ytdCategoryMap = new Map(ytdCategories.map((item) => [item.name, item]))
+  const currentItems = data.value?.items || []
+  const ytdItems = data.value?.ytd?.items || []
+  const currentItemMap = new Map(currentItems.map((item) => [`${item.category}\u0000${item.name}`, item]))
+  const ytdItemMap = new Map(ytdItems.map((item) => [`${item.category}\u0000${item.name}`, item]))
+  const categoryNames = [...new Set([...currentCategories.map((item) => item.name), ...ytdCategories.map((item) => item.name)])]
+
+  return categoryNames.map((name) => {
+    const category = currentCategoryMap.get(name) || { name, income: 0, payment: 0, net: 0 }
+    const itemNames = [...new Set([
+      ...currentItems.filter((item) => item.category === name).map((item) => item.name),
+      ...ytdItems.filter((item) => item.category === name).map((item) => item.name)
+    ])]
+    return {
+      ...category,
+      currentAmount: Number(category.net || 0),
+      ytdAmount: Number(ytdCategoryMap.get(name)?.net || 0),
+      items: itemNames.map((itemName) => {
+        const key = `${name}\u0000${itemName}`
+        const item = currentItemMap.get(key) || { name: itemName, category: name, income: 0, payment: 0, net: 0 }
+        return { ...item, ytdAmount: Number(ytdItemMap.get(key)?.net || 0) }
+      })
+    }
+  }).filter((category) => category.items.length || category.currentAmount || category.ytdAmount)
 })
 
 const detailMonthOptions = computed(() => uniqueOptions((data.value?.rows || []).map((row) => normalizeMonth(row.month))))
@@ -135,7 +153,7 @@ watch(detailTotalPages, (total) => {
       <section class="cashflow-title">
         <div>
           <h2>现金流量分析</h2>
-          <p>资金流入、流出、净现金流与现金结构</p>
+          <p>流入按正数、流出按负数展示，并同步查看本年累计</p>
         </div>
         <div class="cashflow-badge">{{ data.summary.rows }} 笔流水</div>
       </section>
@@ -176,10 +194,10 @@ watch(detailTotalPages, (total) => {
       <div class="row">
         <div class="card">
           <h3>现金流项目 Top</h3>
-          <div class="hint">类别为主目录，展开后查看其下现金流项目</div>
+          <div class="hint">类别为主目录，展开后查看其下现金流项目；本年累计期间 {{ data.ytd.start }} 至 {{ data.ytd.end }}</div>
           <table class="cashflow-tree-table">
             <thead>
-              <tr><th>类别 / 项目</th><th>流入({{ unitLabel() }})</th><th>流出({{ unitLabel() }})</th><th>净额({{ unitLabel() }})</th></tr>
+              <tr><th>类别 / 项目</th><th>本期发生额({{ unitLabel() }})</th><th>本年累计({{ unitLabel() }})</th></tr>
             </thead>
             <tbody>
               <template v-for="group in cashflowGroups" :key="group.name">
@@ -189,9 +207,8 @@ watch(detailTotalPages, (total) => {
                     <strong>{{ group.name }}</strong>
                     <span class="cashflow-count">{{ group.items.length }} 项</span>
                   </td>
-                  <td>{{ money(group.income) }}</td>
-                  <td>{{ money(group.payment) }}</td>
-                  <td :class="group.net >= 0 ? 'pos' : 'neg'">{{ signedMoney(group.net) }}</td>
+                  <td :class="group.currentAmount >= 0 ? 'pos' : 'neg'">{{ signedMoney(group.currentAmount) }}</td>
+                  <td :class="group.ytdAmount >= 0 ? 'pos' : 'neg'">{{ signedMoney(group.ytdAmount) }}</td>
                 </tr>
                 <tr
                   v-for="item in group.items"
@@ -200,15 +217,14 @@ watch(detailTotalPages, (total) => {
                   class="cashflow-tree-child"
                 >
                   <td><span class="cashflow-branch"></span>{{ item.name }}</td>
-                  <td>{{ money(item.income) }}</td>
-                  <td>{{ money(item.payment) }}</td>
                   <td :class="item.net >= 0 ? 'pos' : 'neg'">{{ signedMoney(item.net) }}</td>
+                  <td :class="item.ytdAmount >= 0 ? 'pos' : 'neg'">{{ signedMoney(item.ytdAmount) }}</td>
                 </tr>
               </template>
             </tbody>
           </table>
           <div v-if="bestNetItem" class="cashflow-note">
-            净流入贡献最高：{{ bestNetItem.name }}，{{ signedMoney(bestNetItem.net) }} {{ unitLabel() }}。
+            本期流入贡献最高：{{ bestNetItem.name }}，{{ signedMoney(bestNetItem.net) }} {{ unitLabel() }}。
           </div>
         </div>
       </div>

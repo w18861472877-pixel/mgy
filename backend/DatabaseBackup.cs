@@ -1,0 +1,424 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Dapper;
+using Npgsql;
+
+public sealed record BackupOptions(
+    bool Enabled,
+    string DailyAt,
+    int RetentionDays,
+    int MaxFiles,
+    string Directory,
+    string ToolDirectory,
+    int CommandTimeoutMinutes);
+
+public sealed record RestoreDrillResult(
+    bool Success,
+    DateTime CheckedAt,
+    long DurationMs,
+    int TableCount,
+    long RowCount,
+    string Message);
+
+public sealed record BackupMetadata(
+    string FileName,
+    DateTime CreatedAt,
+    long SizeBytes,
+    string Sha256,
+    string SourceDatabase,
+    string Reason,
+    bool Success,
+    string? Error,
+    RestoreDrillResult? LastRestoreDrill);
+
+public sealed class BackupBusyException : Exception
+{
+    public BackupBusyException() : base("A database backup or restore drill is already running.") { }
+}
+
+public sealed class DatabaseBackupService
+{
+    readonly string _connectionString;
+    readonly NpgsqlConnectionStringBuilder _connection;
+    readonly string _host;
+    readonly string _username;
+    readonly string _sourceDatabase;
+    readonly BackupOptions _options;
+    readonly string _backupDirectory;
+    readonly SemaphoreSlim _operationLock = new(1, 1);
+    readonly JsonSerializerOptions _json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+    volatile string? _activeOperation;
+
+    public DatabaseBackupService(string connectionString, BackupOptions options, string contentRoot)
+    {
+        _connectionString = connectionString;
+        _connection = new NpgsqlConnectionStringBuilder(connectionString);
+        _host = string.IsNullOrWhiteSpace(_connection.Host) ? "localhost" : _connection.Host;
+        _username = string.IsNullOrWhiteSpace(_connection.Username) ? Environment.UserName : _connection.Username;
+        _sourceDatabase = string.IsNullOrWhiteSpace(_connection.Database) ? "postgres" : _connection.Database;
+        _options = options with
+        {
+            RetentionDays = Math.Clamp(options.RetentionDays, 1, 3650),
+            MaxFiles = Math.Clamp(options.MaxFiles, 1, 1000),
+            CommandTimeoutMinutes = Math.Clamp(options.CommandTimeoutMinutes, 1, 180)
+        };
+        _backupDirectory = Path.GetFullPath(Path.IsPathRooted(options.Directory)
+            ? options.Directory
+            : Path.Combine(contentRoot, options.Directory));
+        Directory.CreateDirectory(_backupDirectory);
+    }
+
+    public BackupOptions PublicOptions => _options with
+    {
+        Directory = _backupDirectory,
+        ToolDirectory = string.IsNullOrWhiteSpace(_options.ToolDirectory) ? "PATH" : _options.ToolDirectory
+    };
+
+    public async Task<object> GetStatusAsync(CancellationToken cancellationToken = default)
+    {
+        var backups = await ListAsync(cancellationToken);
+        var latest = backups.FirstOrDefault(x => x.Success);
+        var latestDrill = backups
+            .Where(x => x.LastRestoreDrill != null)
+            .OrderByDescending(x => x.LastRestoreDrill!.CheckedAt)
+            .Select(x => new { x.FileName, Result = x.LastRestoreDrill })
+            .FirstOrDefault();
+        var totalBytes = backups.Where(x => x.Success).Sum(x => x.SizeBytes);
+        return new
+        {
+            checkedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+            enabled = _options.Enabled,
+            schedule = _options.DailyAt,
+            nextRunAt = GetNextRunAt(),
+            retentionDays = _options.RetentionDays,
+            maxFiles = _options.MaxFiles,
+            directory = _backupDirectory,
+            activeOperation = _activeOperation,
+            busy = _operationLock.CurrentCount == 0,
+            totalBytes,
+            successfulBackups = backups.Count(x => x.Success),
+            latestBackup = latest,
+            latestRestoreDrill = latestDrill,
+            tools = new
+            {
+                pgDump = ResolveTool("pg_dump"),
+                pgRestore = ResolveTool("pg_restore")
+            },
+            backups
+        };
+    }
+
+    public async Task<IReadOnlyList<BackupMetadata>> ListAsync(CancellationToken cancellationToken = default)
+    {
+        var result = new List<BackupMetadata>();
+        foreach (var path in Directory.EnumerateFiles(_backupDirectory, "*.json", SearchOption.TopDirectoryOnly))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var metadata = JsonSerializer.Deserialize<BackupMetadata>(await File.ReadAllTextAsync(path, cancellationToken), _json);
+                if (metadata != null) result.Add(metadata);
+            }
+            catch (JsonException) { }
+        }
+        return result.OrderByDescending(x => x.CreatedAt).ToList();
+    }
+
+    public async Task<BackupMetadata> CreateBackupAsync(string reason, CancellationToken cancellationToken = default)
+    {
+        if (!await _operationLock.WaitAsync(0, cancellationToken)) throw new BackupBusyException();
+        _activeOperation = reason == "scheduled" ? "scheduled-backup" : "manual-backup";
+        var createdAt = DateTime.Now;
+        var fileName = $"finance_{createdAt:yyyyMMdd_HHmmss_fff}.dump";
+        var backupPath = SafeBackupPath(fileName);
+        var metadataPath = backupPath + ".json";
+        try
+        {
+            var arguments = new[]
+            {
+                "-h", _host,
+                "-p", _connection.Port.ToString(),
+                "-U", _username,
+                "-d", _sourceDatabase,
+                "-Fc", "-Z", "6", "--no-owner", "--no-acl",
+                "-f", backupPath
+            };
+            await RunToolAsync("pg_dump", arguments, cancellationToken);
+            var info = new FileInfo(backupPath);
+            if (!info.Exists || info.Length == 0) throw new InvalidOperationException("pg_dump did not create a valid backup file.");
+            var metadata = new BackupMetadata(fileName, createdAt, info.Length,
+                await ComputeSha256Async(backupPath, cancellationToken), _sourceDatabase, reason, true, null, null);
+            await WriteMetadataAsync(metadataPath, metadata, cancellationToken);
+            await ApplyRetentionAsync(fileName, cancellationToken);
+            return metadata;
+        }
+        catch (Exception ex)
+        {
+            TryDelete(backupPath);
+            var failed = new BackupMetadata(fileName, createdAt, 0, "", _sourceDatabase, reason, false, ex.Message, null);
+            await WriteMetadataAsync(metadataPath, failed, CancellationToken.None);
+            throw;
+        }
+        finally
+        {
+            _activeOperation = null;
+            _operationLock.Release();
+        }
+    }
+
+    public async Task<RestoreDrillResult> RunRestoreDrillAsync(string fileName, CancellationToken cancellationToken = default)
+    {
+        if (!await _operationLock.WaitAsync(0, cancellationToken)) throw new BackupBusyException();
+        _activeOperation = "restore-drill";
+        var started = Stopwatch.StartNew();
+        var backupPath = SafeBackupPath(fileName);
+        var metadataPath = backupPath + ".json";
+        BackupMetadata? metadata = null;
+        string? drillDatabase = null;
+        try
+        {
+            if (!File.Exists(backupPath)) throw new FileNotFoundException("Backup file was not found.", fileName);
+            if (File.Exists(metadataPath))
+                metadata = JsonSerializer.Deserialize<BackupMetadata>(await File.ReadAllTextAsync(metadataPath, cancellationToken), _json);
+            if (metadata is not { Success: true }) throw new InvalidOperationException("Only a successful backup can be used for a restore drill.");
+            var actualHash = await ComputeSha256Async(backupPath, cancellationToken);
+            if (!actualHash.Equals(metadata.Sha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Backup checksum validation failed; the file may be damaged.");
+
+            drillDatabase = $"finance_restore_drill_{Guid.NewGuid():N}";
+            await using (var admin = new NpgsqlConnection(_connectionString))
+            {
+                await admin.OpenAsync(cancellationToken);
+                await admin.ExecuteAsync(new CommandDefinition($"CREATE DATABASE {QuoteIdentifier(drillDatabase)} TEMPLATE template0", cancellationToken: cancellationToken));
+            }
+
+            var restoreArguments = new[]
+            {
+                "-h", _host,
+                "-p", _connection.Port.ToString(),
+                "-U", _username,
+                "-d", drillDatabase,
+                "--exit-on-error", "--single-transaction", "--no-owner", "--no-acl",
+                backupPath
+            };
+            await RunToolAsync("pg_restore", restoreArguments, cancellationToken);
+
+            var sourceCounts = await ReadTableCountsAsync(_sourceDatabase, cancellationToken);
+            var restoredCounts = await ReadTableCountsAsync(drillDatabase, cancellationToken);
+            var mismatch = sourceCounts
+                .Where(item => !restoredCounts.TryGetValue(item.Key, out var count) || count != item.Value)
+                .Select(item => item.Key)
+                .Concat(restoredCounts.Keys.Where(key => !sourceCounts.ContainsKey(key)))
+                .Distinct(StringComparer.Ordinal)
+                .Take(10)
+                .ToList();
+            if (mismatch.Count > 0)
+                throw new InvalidOperationException($"Restore data comparison failed for: {string.Join(", ", mismatch)}");
+
+            started.Stop();
+            var result = new RestoreDrillResult(true, DateTime.Now, started.ElapsedMilliseconds,
+                restoredCounts.Count, restoredCounts.Values.Sum(), "Checksum, schema and row counts all match the source database.");
+            await WriteMetadataAsync(metadataPath, metadata with { LastRestoreDrill = result }, cancellationToken);
+            return result;
+        }
+        catch (Exception ex)
+        {
+            started.Stop();
+            var failed = new RestoreDrillResult(false, DateTime.Now, started.ElapsedMilliseconds, 0, 0, ex.Message);
+            if (metadata != null)
+                await WriteMetadataAsync(metadataPath, metadata with { LastRestoreDrill = failed }, CancellationToken.None);
+            throw;
+        }
+        finally
+        {
+            if (drillDatabase != null) await DropDrillDatabaseAsync(drillDatabase);
+            _activeOperation = null;
+            _operationLock.Release();
+        }
+    }
+
+    public async Task<bool> IsScheduledBackupDueAsync(CancellationToken cancellationToken)
+    {
+        if (!_options.Enabled) return false;
+        if (!TimeOnly.TryParse(_options.DailyAt, out var schedule)) schedule = new TimeOnly(2, 0);
+        var now = DateTime.Now;
+        if (TimeOnly.FromDateTime(now) < schedule) return false;
+        return !(await ListAsync(cancellationToken)).Any(x => x.Success && x.CreatedAt.Date == now.Date);
+    }
+
+    DateTime? GetNextRunAt()
+    {
+        if (!_options.Enabled) return null;
+        if (!TimeOnly.TryParse(_options.DailyAt, out var time)) time = new TimeOnly(2, 0);
+        var next = DateTime.Today.Add(time.ToTimeSpan());
+        return next > DateTime.Now ? next : next.AddDays(1);
+    }
+
+    async Task<Dictionary<string, long>> ReadTableCountsAsync(string database, CancellationToken cancellationToken)
+    {
+        var builder = new NpgsqlConnectionStringBuilder(_connectionString) { Database = database };
+        await using var connection = new NpgsqlConnection(builder.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        var tables = await connection.QueryAsync<(string SchemaName, string TableName)>(new CommandDefinition(@"
+            SELECT schemaname AS SchemaName, tablename AS TableName
+            FROM pg_tables
+            WHERE schemaname NOT IN ('pg_catalog','information_schema')
+            ORDER BY schemaname, tablename", cancellationToken: cancellationToken));
+        var counts = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var table in tables)
+        {
+            var count = await connection.ExecuteScalarAsync<long>(new CommandDefinition(
+                $"SELECT COUNT(*) FROM {QuoteIdentifier(table.SchemaName)}.{QuoteIdentifier(table.TableName)}", cancellationToken: cancellationToken));
+            counts[$"{table.SchemaName}.{table.TableName}"] = count;
+        }
+        return counts;
+    }
+
+    async Task DropDrillDatabaseAsync(string database)
+    {
+        try
+        {
+            await using var admin = new NpgsqlConnection(_connectionString);
+            await admin.OpenAsync();
+            await admin.ExecuteAsync($"DROP DATABASE IF EXISTS {QuoteIdentifier(database)} WITH (FORCE)");
+        }
+        catch { }
+    }
+
+    async Task RunToolAsync(string tool, IReadOnlyList<string> arguments, CancellationToken cancellationToken)
+    {
+        var start = new ProcessStartInfo
+        {
+            FileName = ResolveTool(tool),
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        foreach (var argument in arguments) start.ArgumentList.Add(argument);
+        if (!string.IsNullOrEmpty(_connection.Password)) start.Environment["PGPASSWORD"] = _connection.Password;
+        using var process = Process.Start(start) ?? throw new InvalidOperationException($"Unable to start {tool}.");
+        var outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromMinutes(_options.CommandTimeoutMinutes));
+        try { await process.WaitForExitAsync(timeout.Token); }
+        catch
+        {
+            try { process.Kill(true); } catch { }
+            throw;
+        }
+        var output = await outputTask;
+        var error = await errorTask;
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException($"{tool} exited with code {process.ExitCode}: {LimitMessage(error.Length > 0 ? error : output)}");
+    }
+
+    string ResolveTool(string name)
+    {
+        var executable = OperatingSystem.IsWindows() ? name + ".exe" : name;
+        return string.IsNullOrWhiteSpace(_options.ToolDirectory)
+            ? executable
+            : Path.Combine(_options.ToolDirectory, executable);
+    }
+
+    string SafeBackupPath(string fileName)
+    {
+        if (!fileName.EndsWith(".dump", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(fileName) != fileName)
+            throw new ArgumentException("Invalid backup file name.", nameof(fileName));
+        var path = Path.GetFullPath(Path.Combine(_backupDirectory, fileName));
+        if (!path.StartsWith(_backupDirectory.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Backup path is outside the configured directory.", nameof(fileName));
+        return path;
+    }
+
+    async Task ApplyRetentionAsync(string currentFile, CancellationToken cancellationToken)
+    {
+        var backups = (await ListAsync(cancellationToken)).Where(x => x.Success).OrderByDescending(x => x.CreatedAt).ToList();
+        var cutoff = DateTime.Now.AddDays(-_options.RetentionDays);
+        foreach (var backup in backups.Where((item, index) => item.CreatedAt < cutoff || index >= _options.MaxFiles))
+        {
+            if (backup.FileName.Equals(currentFile, StringComparison.OrdinalIgnoreCase)) continue;
+            TryDelete(SafeBackupPath(backup.FileName));
+            TryDelete(SafeBackupPath(backup.FileName) + ".json");
+        }
+    }
+
+    async Task WriteMetadataAsync(string path, BackupMetadata metadata, CancellationToken cancellationToken)
+    {
+        var temporary = path + ".tmp";
+        await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(metadata, _json), cancellationToken);
+        File.Move(temporary, path, true);
+    }
+
+    static async Task<string> ComputeSha256Async(string path, CancellationToken cancellationToken)
+    {
+        await using var stream = File.OpenRead(path);
+        return Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken)).ToLowerInvariant();
+    }
+
+    static string QuoteIdentifier(string value) => $"\"{value.Replace("\"", "\"\"")}\"";
+    static string LimitMessage(string value) => value.Length <= 2000 ? value.Trim() : value[..2000].Trim();
+    static void TryDelete(string path) { try { if (File.Exists(path)) File.Delete(path); } catch { } }
+}
+
+public sealed class DatabaseBackupWorker : BackgroundService
+{
+    readonly DatabaseBackupService _backup;
+    readonly SystemMonitor _monitor;
+
+    public DatabaseBackupWorker(DatabaseBackupService backup, SystemMonitor monitor)
+    {
+        _backup = backup;
+        _monitor = monitor;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken);
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
+        do
+        {
+            try
+            {
+                if (await _backup.IsScheduledBackupDueAsync(stoppingToken))
+                    await _backup.CreateBackupAsync("scheduled", stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (BackupBusyException) { }
+            catch (Exception ex)
+            {
+                await _monitor.RecordErrorAsync(new ErrorTrace(DateTime.Now, "background", "database_backup", ex.Message, ex.ToString()));
+            }
+        }
+        while (await timer.WaitForNextTickAsync(stoppingToken));
+    }
+}
+
+public static class DatabaseBackupEndpoints
+{
+    public static void MapDatabaseBackupEndpoints(this WebApplication app, DatabaseBackupService backup)
+    {
+        static IResult Forbidden() => Results.Json(new { message = "Only finance administrators can manage database backups." }, statusCode: 403);
+
+        app.MapGet("/api/database-backups", async (HttpContext context, CancellationToken cancellationToken) =>
+            !context.User.IsInRole("admin") ? Forbidden() : Results.Ok(await backup.GetStatusAsync(cancellationToken)));
+
+        app.MapPost("/api/database-backups", async (HttpContext context, CancellationToken cancellationToken) =>
+        {
+            if (!context.User.IsInRole("admin")) return Forbidden();
+            try { return Results.Ok(await backup.CreateBackupAsync("manual", cancellationToken)); }
+            catch (BackupBusyException ex) { return Results.Json(new { message = ex.Message }, statusCode: 409); }
+        });
+
+        app.MapPost("/api/database-backups/{fileName}/restore-drill", async (string fileName, HttpContext context, CancellationToken cancellationToken) =>
+        {
+            if (!context.User.IsInRole("admin")) return Forbidden();
+            try { return Results.Ok(await backup.RunRestoreDrillAsync(fileName, cancellationToken)); }
+            catch (BackupBusyException ex) { return Results.Json(new { message = ex.Message }, statusCode: 409); }
+            catch (FileNotFoundException ex) { return Results.NotFound(new { message = ex.Message }); }
+            catch (ArgumentException ex) { return Results.BadRequest(new { message = ex.Message }); }
+        });
+    }
+}

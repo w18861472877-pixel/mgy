@@ -47,6 +47,11 @@ export const getWarehouses = () => api.get('/inventory/warehouses').then(r => r.
 export const getInventory = (period, wh) => api.get('/inventory2', { params: { period, wh } }).then(r => r.data)
 export const getCvp = (period, company) => api.get('/cvp', { params: { period, company } }).then(r => r.data)
 export const getSkuProfitability = (period, company) => api.get('/sku-profitability', { params: { period, company } }).then(r => r.data)
+export const getDataQuality = () => api.get('/data-quality', { timeout: 120000 }).then(r => r.data)
+export const getMonitoring = () => api.get('/monitoring').then(r => r.data)
+export const getDatabaseBackups = () => api.get('/database-backups').then(r => r.data)
+export const createDatabaseBackup = () => api.post('/database-backups', null, { timeout: 900000 }).then(r => r.data)
+export const runRestoreDrill = fileName => api.post(`/database-backups/${encodeURIComponent(fileName)}/restore-drill`, null, { timeout: 900000 }).then(r => r.data)
 export const getProduction = (period) => api.get('/production', { params: { period } }).then(r => r.data)
 export const getOutsourcingPayment = (period, includeDetails = false) =>
   api.get('/outsourcing-payment', { params: { period, includeDetails } }).then(r => r.data)
@@ -114,7 +119,9 @@ export const toggleLlmEnabled = (id, value) => api.post(`/llm/${id}/enabled`, { 
 export const setLlmRole = (id, role) => api.post(`/llm/${id}/role`, { role }).then(r => r.data) // role: 'analyst' | 'designer'
 
 // 流式 AI 分析（SSE）：回调 onMeta({period,model,context}) 与 onDelta(textPiece)
-export async function aiStream(question, period, company, convId, { onMeta, onDelta, onTool, onReasoning, onSubagents, onSubDone, signal } = {}) {
+export const getAiInsights = (period, company) => api.get('/ai/insights', { params: { period, company } }).then(r => r.data)
+
+export async function aiStream(question, period, company, convId, { onMeta, onInsights, onDelta, onTool, onReasoning, onSubagents, onSubDone, signal } = {}) {
   const resp = await fetch('/api/ai/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -138,6 +145,7 @@ export async function aiStream(question, period, company, convId, { onMeta, onDe
       if (!payload) continue
       let obj; try { obj = JSON.parse(payload) } catch { continue }
       if (obj.meta && onMeta) onMeta(obj.meta)
+      if (obj.insights && onInsights) onInsights(obj.insights)
       if (obj.reasoning && onReasoning) onReasoning(obj.reasoning)
       if (obj.subagents && onSubagents) onSubagents(obj.subagents)
       if (obj.subDone !== undefined && onSubDone) onSubDone(obj.subDone)

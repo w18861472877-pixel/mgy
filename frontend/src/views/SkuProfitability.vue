@@ -6,7 +6,8 @@ import { fmtMoney, fmtNum, fmtPct, getSkuProfitability, moneyScale, moneyUnit } 
 const props = defineProps({
   period: { type: String, default: 'all' },
   company: { type: String, default: 'all' },
-  unit: { type: String, default: 'wan' }
+  unit: { type: String, default: 'wan' },
+  drill: { type: Object, default: null }
 })
 
 const data = ref(null)
@@ -74,6 +75,14 @@ function resetPage() {
 }
 function selectRow(row) {
   selectedSku.value = row.sku
+}
+function applyDrill() {
+  if (props.drill?.module !== 'sku-profitability' || !props.drill?.sku) return
+  search.value = props.drill.sku
+  statusFilter.value = 'all'
+  categoryFilter.value = 'all'
+  selectedSku.value = props.drill.sku
+  page.value = 1
 }
 function costWidth(value) {
   return `${Math.max(2, Number(value || 0) / maxSelectedCost.value * 100)}%`
@@ -167,6 +176,7 @@ async function load() {
     data.value = await getSkuProfitability(props.period, props.company)
     selectedSku.value = data.value.rows?.[0]?.sku || ''
     page.value = 1
+    applyDrill()
     await nextTick()
     renderCharts()
   } catch (e) {
@@ -189,6 +199,7 @@ onBeforeUnmount(() => {
 watch(() => [props.period, props.company], load)
 watch(() => props.unit, () => nextTick(renderCharts))
 watch([search, statusFilter, categoryFilter, sortBy, pageSize], resetPage)
+watch(() => props.drill?.nonce, applyDrill)
 watch(totalPages, (value) => { if (page.value > value) page.value = value })
 </script>
 

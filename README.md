@@ -5,7 +5,7 @@
 ## 技术栈
 - 前端：Vue 3 + Vite + ECharts（`frontend/`，端口 5173）
 - 后端：ASP.NET Core (.NET 10) + Npgsql + Dapper（`backend/`，端口 5080）
-- 数据库：PostgreSQL（`localhost:5433` / 库 `postgres`），21 张业务表 + 4 张应用表
+- 数据库：PostgreSQL（`localhost:5433` / 库 `postgres`），22 张业务表 + 4 张应用表
 
 ## 启动
 双击 `启动.bat`，或分别：
@@ -18,9 +18,9 @@ cd frontend && npm install && npm run dev   # http://localhost:5173
 ## 模块与数据来源
 | 模块 | 说明 | 主要表 |
 |---|---|---|
-| 经营概览 | KPI + 管理利润表 + 产品线/事业部饼图 | fact_sales, fact_expense |
+| 经营概览 | KPI + 管理利润表 + 产品线/事业部饼图 | fact_sales, fact_expense, dim_expense_structure |
 | 库存分析 | 存货总额/分类/呆滞 + 三类库龄饼图 + 呆滞TOP | fact_inventory_aging |
-| 本量利分析 | 边际贡献/保本/安全边际 + CVP图 + SKU盈亏 | fact_sales, fact_expense |
+| 本量利分析 | 边际贡献/保本/安全边际 + CVP图 + SKU盈亏 | fact_sales, fact_expense, dim_expense_structure |
 | 生产成本分析 | 单位成本/标准差异/工时利用率/委外报废 + 趋势 | fact_finished_goods_receipt, fact_standard_cost, dim_standard_hours, fact_payroll, fact_outsourcing_receipt |
 | AI 分析 | 数据接地的归因分析（规则引擎，可切真实大模型） | ComputeOverview + llm_config |
 | 报告中心 | 采集 AI 结论拼装报告 | ai_report |

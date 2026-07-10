@@ -1,13 +1,14 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
-import { aiStream, getOverview, fmtNum, fmtPct, fmtWan } from '../api'
+import { aiStream, getOverview, fmtMoney, fmtNum, fmtPct, moneyUnit } from '../api'
 import { renderMd } from '../md'
 
 const props = defineProps({
   period: { type: String, default: 'all' },
   company: { type: String, default: 'all' },
-  warehouse: { type: String, default: 'all' }
+  warehouse: { type: String, default: 'all' },
+  unit: { type: String, default: 'wan' }
 })
 
 const data = ref(null)
@@ -33,20 +34,16 @@ const expanded = ref({
   营业外支出: false
 })
 
-const pieProductEl = ref(null)
-const pieCompanyEl = ref(null)
 const flowChartEl = ref(null)
-let pieProduct
-let pieCompany
 let flowChart
 
 const monthPattern = /^\d{4}-\d{2}$/
 
 const healthTone = computed(() => {
   const score = Number(data.value?.healthScore || 0)
-  if (score >= 80) return { text: '健康', cls: 'u' }
-  if (score >= 60) return { text: '关注', cls: 'm' }
-  return { text: '预警', cls: 'd' }
+  if (score >= 80) return { text: '健康', cls: 'green' }
+  if (score >= 60) return { text: '关注', cls: 'yellow' }
+  return { text: '预警', cls: 'red' }
 })
 
 const periodLabel = computed(() => {
@@ -102,7 +99,7 @@ function mergeExpenseBreakdown(list) {
 }
 
 function sumOverview(list, period) {
-  const cost = { material: 0, outsourcing: 0, machining: 0, packaging: 0, total: 0 }
+  const cost = { material: 0, outsourcing: 0, machining: 0, packaging: 0, manufacturing: 0, directTotal: 0, total: 0 }
   const expense = {
     制造费用: 0,
     管理费用: 0,
@@ -186,6 +183,62 @@ function signedPoint(change, digits = 1) {
   return `${sign}${(change * 100).toFixed(digits)}pp`
 }
 
+function money(value, digits = 1) {
+  return fmtMoney(value, props.unit, digits)
+}
+
+function unitLabel() {
+  return moneyUnit(props.unit)
+}
+
+function fmtStatementMoney(value) {
+  return fmtMoney(value, props.unit, 2)
+}
+
+function moneyWithUnit(value, digits = 1) {
+  return `${money(value, digits)}${unitLabel()}`
+}
+
+function fmtScore(value) {
+  const num = Number(value || 0)
+  return Number.isFinite(num) ? num.toFixed(1).replace(/\.0$/, '') : '0'
+}
+
+function fmtAbsPoint(value) {
+  const num = Math.abs(Number(value || 0))
+  return `${(num * 100).toFixed(1)}pp`
+}
+
+function healthTargetMeta(item) {
+  const lowerIsBetter = item.label === '费用率' || item.label === '委外占比'
+  const target = Number(item.target || 0)
+  const ratioValue = Number(item.ratio || 0)
+  const gap = lowerIsBetter ? target - ratioValue : ratioValue - target
+  return {
+    targetText: `${lowerIsBetter ? '目标≤' : '目标≥'}${fmtPct(target)}`,
+    gapText: gap >= 0 ? `达标 +${fmtAbsPoint(gap)}` : `差 ${fmtAbsPoint(gap)}`,
+    gapTone: gap >= 0 ? 'u' : 'd'
+  }
+}
+
+const healthBreakdown = computed(() => {
+  const parts = data.value?.healthBreakdown
+  if (!parts) return []
+  return [
+    parts.grossMargin,
+    parts.netMargin,
+    parts.expenseRatio,
+    parts.outsourcingRatio
+  ].filter(Boolean).map((item) => ({
+    label: item.label,
+    score: Number(item.score || 0),
+    max: Number(item.max || 0),
+    ratio: Number(item.ratio || 0),
+    target: Number(item.target || 0),
+    ...healthTargetMeta(item)
+  }))
+})
+
 function comparisonValue(source, key) {
   if (!source) return null
   if (key === 'revenue') return source.revenue
@@ -225,33 +278,26 @@ function sparklinePoints(values) {
     .join(' ')
 }
 
-const heroCard = computed(() => {
-  if (!data.value) return null
-  const current = data.value
-  const mom = calcChange(current.operatingProfit, comparisonValue(prevMonthData.value, 'operatingProfit'))
-  const yoy = calcChange(current.operatingProfit, comparisonValue(prevYearData.value, 'operatingProfit'))
-  return {
-    label: '营业利润',
-    value: current.operatingProfit,
-    margin: current.operatingMargin,
-    tone: current.operatingProfit >= 0 ? 'u' : 'd',
-    chip: healthTone.value.text,
-    chipClass: healthTone.value.cls,
-    mom,
-    yoy,
-    trend: trendValues('operatingProfit')
-  }
-})
-
 const summaryCards = computed(() => {
   if (!data.value) return []
   return [
     {
+      key: 'operatingProfit',
+      label: '营业利润',
+      value: data.value.operatingProfit,
+      formatter: money,
+      unit: unitLabel(),
+      primaryChange: calcChange(data.value.operatingProfit, comparisonValue(prevYearData.value, 'operatingProfit')),
+      secondaryChange: calcChange(data.value.operatingProfit, comparisonValue(prevMonthData.value, 'operatingProfit')),
+      secondaryLabel: '环比',
+      inverse: false
+    },
+    {
       key: 'revenue',
       label: '营业收入',
       value: data.value.revenue,
-      formatter: fmtWan,
-      unit: '万',
+      formatter: money,
+      unit: unitLabel(),
       primaryChange: calcChange(data.value.revenue, comparisonValue(prevYearData.value, 'revenue')),
       secondaryChange: calcChange(data.value.revenue, comparisonValue(prevMonthData.value, 'revenue')),
       secondaryLabel: '环比',
@@ -261,8 +307,8 @@ const summaryCards = computed(() => {
       key: 'grossProfit',
       label: '毛利',
       value: data.value.grossProfit,
-      formatter: fmtWan,
-      unit: '万',
+      formatter: money,
+      unit: unitLabel(),
       primaryChange: calcChange(data.value.grossProfit, comparisonValue(prevYearData.value, 'grossProfit')),
       secondaryChange: calcChange(data.value.grossProfit, comparisonValue(prevMonthData.value, 'grossProfit')),
       secondaryLabel: '环比',
@@ -283,8 +329,8 @@ const summaryCards = computed(() => {
       key: 'expense',
       label: '期间费用',
       value: data.value.expense?.total || 0,
-      formatter: fmtWan,
-      unit: '万',
+      formatter: money,
+      unit: unitLabel(),
       primaryChange: calcChange(data.value.expense?.total || 0, comparisonValue(prevYearData.value, 'expense')),
       secondaryChange: calcChange(data.value.expense?.total || 0, comparisonValue(prevMonthData.value, 'expense')),
       secondaryLabel: '环比',
@@ -294,34 +340,6 @@ const summaryCards = computed(() => {
     ...item,
     trend: trendValues(item.key)
   }))
-})
-
-const benchmarkItems = computed(() => {
-  if (!data.value) return []
-  const revenueYoY = calcChange(data.value.revenue, comparisonValue(prevYearData.value, 'revenue'))
-  const expenseRate = ratio(data.value.expense?.total || 0)
-  return [
-    {
-      label: '收入同比',
-      value: signedPercent(revenueYoY),
-      tone: metricTone(revenueYoY)
-    },
-    {
-      label: '成本率',
-      value: fmtPct(ratio(data.value.cost?.total || 0)),
-      tone: 'm'
-    },
-    {
-      label: '毛利率',
-      value: fmtPct(data.value.grossMargin || 0),
-      tone: metricTone(calcChange(data.value.grossMargin, comparisonValue(prevYearData.value, 'grossMargin')))
-    },
-    {
-      label: '费用率',
-      value: fmtPct(expenseRate),
-      tone: metricTone(calcChange(expenseRate, prevYearData.value ? ((prevYearData.value.expense?.total || 0) / Math.max(prevYearData.value.revenue || 0, 1)) : null), true)
-    }
-  ]
 })
 
 function buildPnlRows(d) {
@@ -341,17 +359,36 @@ function buildPnlRows(d) {
     '营业外支出'
   ]
 
+  const manufacturingChildren = (detail.制造费用 || []).map((item) => ({
+    key: `expenseDetail.制造费用.${item.name}`,
+    type: 'detail',
+    label: item.name,
+    value: item.amount,
+    indent: 2,
+    parent: '制造费用'
+  }))
+
   const rows = [
     { key: 'revenue', type: 'item', label: '营业收入', value: d.revenue, indent: 0 },
     { key: 'cost.material', type: 'item', label: '直接材料', value: c.material || 0, indent: 1 },
     { key: 'cost.outsourcing', type: 'item', label: '委外加工', value: c.outsourcing || 0, indent: 1 },
     { key: 'cost.machining', type: 'item', label: '机加人工', value: c.machining || 0, indent: 1 },
     { key: 'cost.packaging', type: 'item', label: '包装人工', value: c.packaging || 0, indent: 1 },
+    {
+      key: 'cost.manufacturing',
+      type: 'group',
+      label: '制造费用',
+      value: c.manufacturing ?? e.制造费用 ?? 0,
+      expandable: manufacturingChildren.length > 0,
+      expanded: !!expanded.value.制造费用,
+      indent: 1
+    },
+    ...(expanded.value.制造费用 ? manufacturingChildren : []),
     { key: 'cost.total', type: 'subtotal', label: '营业成本', value: c.total || 0 },
     { key: 'grossProfit', type: 'subtotal', label: '毛利', value: d.grossProfit || 0 }
   ]
 
-  for (const name of ['制造费用', '管理费用', '销售费用']) {
+  for (const name of ['管理费用', '销售费用']) {
     const children = (detail[name] || []).map((item) => ({
       key: `expenseDetail.${name}.${item.name}`,
       type: 'detail',
@@ -532,9 +569,9 @@ const flowWaterfall = computed(() => {
   })
 
   const colors = totals.map((value, index) => {
-    if (index === 4) return value >= 0 ? '#5a92c8' : '#9b87c8'
-    if (isTotal[index]) return '#2f8e95'
-    return '#f2a78f'
+    if (index === 4) return value >= 0 ? '#2f6fed' : '#8b7cf6'
+    if (isTotal[index]) return '#2f6fed'
+    return '#ffb15c'
   })
 
   return {
@@ -600,25 +637,6 @@ function rowYtdRatio(row) {
   return fmtPct(ytdRatio(rowYtdValue(row)))
 }
 
-function donut(el, inst, list, colors) {
-  if (!el) return inst
-  const chart = inst || echarts.init(el)
-  chart.setOption({
-    tooltip: { trigger: 'item', formatter: '{b}: {d}%' },
-    legend: { bottom: 6, icon: 'circle', textStyle: { fontSize: 11, color: '#6f96a8' }, type: 'scroll' },
-    color: colors,
-    series: [{
-      type: 'pie',
-      radius: ['34%', '68%'],
-      center: ['33%', '46%'],
-      itemStyle: { borderRadius: 6, borderColor: '#fff', borderWidth: 3 },
-      label: { show: false },
-      data: list.map((item) => ({ name: item.name, value: Math.round(item.value || 0) }))
-    }]
-  })
-  return chart
-}
-
 function renderFlow() {
   if (!flowChartEl.value || !flowSankey.value) return
   const chart = flowChart || echarts.init(flowChartEl.value)
@@ -631,7 +649,7 @@ function renderFlow() {
       confine: true,
       formatter(params) {
         if (params.dataType === 'edge') {
-          return `${params.data.source} → ${params.data.target}<br/>${fmtWan(params.data.actualValue ?? params.data.value)}万`
+          return `${params.data.source} → ${params.data.target}<br/>${moneyWithUnit(params.data.actualValue ?? params.data.value)}`
         }
         const valueMap = {
           营业收入: values.revenue,
@@ -640,7 +658,7 @@ function renderFlow() {
           营业利润: values.operating,
           营业成本: values.cost
         }
-        return `${params.name}<br/>${fmtWan(valueMap[params.name] || 0)}万`
+        return `${params.name}<br/>${moneyWithUnit(valueMap[params.name] || 0)}`
       }
     },
     series: [{
@@ -659,16 +677,16 @@ function renderFlow() {
         ...node,
         itemStyle: {
           color: ({
-            '钀ヤ笟鏀跺叆': '#2f8e95',
-            '姣涘埄': '#3b9aa0',
-            '鏈熼棿璐圭敤': '#c98a55',
-            '钀ヤ笟鍒╂鼎': values.operating >= 0 ? '#2f8e95' : '#d76a7b',
-            '钀ヤ笟鎴愭湰': '#c98a55'
+            '钀ヤ笟鏀跺叆': '#2f6fed',
+            '姣涘埄': '#5da2ff',
+            '鏈熼棿璐圭敤': '#ffb15c',
+            '钀ヤ笟鍒╂鼎': values.operating >= 0 ? '#2f6fed' : '#ef4d63',
+            '钀ヤ笟鎴愭湰': '#ffb15c'
           })[node.name]
         },
       })),
       label: {
-        color: '#2d5365',
+        color: '#40516b',
         fontSize: 12,
         fontWeight: 600,
         formatter(params) {
@@ -679,7 +697,7 @@ function renderFlow() {
             营业利润: values.operating,
             营业成本: values.cost
           }
-          return `${params.name}  ${fmtWan(valueMap[params.name] || 0)}`
+          return `${params.name}  ${moneyWithUnit(valueMap[params.name] || 0)}`
         }
       },
       lineStyle: {
@@ -689,16 +707,16 @@ function renderFlow() {
       },
       edgeLabel: {
         show: true,
-        color: '#365c6e',
+        color: '#4b5d76',
         fontSize: 12,
         formatter(params) {
-          return `${params.data.target}  ${fmtWan(params.data.value)}`
+          return `${params.data.target}  ${moneyWithUnit(params.data.value)}`
         }
       },
       levels: [
-        { depth: 0, itemStyle: { color: '#2f8e95' }, lineStyle: { color: '#8bbdc2', opacity: 0.55 } },
-        { depth: 1, itemStyle: { color: '#3b9aa0' }, lineStyle: { color: '#b7c6c2', opacity: 0.5 } },
-        { depth: 2, itemStyle: { color: '#c98a55' }, lineStyle: { color: '#d6b89d', opacity: 0.5 } }
+        { depth: 0, itemStyle: { color: '#2f6fed' }, lineStyle: { color: '#8ebcff', opacity: 0.55 } },
+        { depth: 1, itemStyle: { color: '#5da2ff' }, lineStyle: { color: '#bcd8ff', opacity: 0.5 } },
+        { depth: 2, itemStyle: { color: '#ffb15c' }, lineStyle: { color: '#f5cf9b', opacity: 0.5 } }
       ],
       links: flowSankey.value.links
     }]
@@ -722,15 +740,15 @@ function renderFlowWaterfall() {
         const ratioValue = Number(wf.totals[params.dataIndex] || 0)
         const amountValue = Number(wf.amounts[params.dataIndex] || 0)
         const sign = ratioValue > 0 ? '+' : ''
-        return `${wf.categories[params.dataIndex]}<br/>${sign}${(ratioValue * 100).toFixed(1)}%<br/>${fmtWan(amountValue)}万`
+        return `${wf.categories[params.dataIndex]}<br/>${sign}${(ratioValue * 100).toFixed(1)}%<br/>${moneyWithUnit(amountValue)}`
       }
     },
     xAxis: {
       type: 'category',
       data: wf.categories,
       axisTick: { show: false },
-      axisLine: { lineStyle: { color: '#d8e3e5' } },
-      axisLabel: { color: '#6f96a8', fontSize: 12, interval: 0 }
+      axisLine: { lineStyle: { color: '#dce8f8' } },
+      axisLabel: { color: '#74859f', fontSize: 12, interval: 0 }
     },
     yAxis: {
       type: 'value',
@@ -738,12 +756,12 @@ function renderFlowWaterfall() {
       axisTick: { show: false },
       axisLine: { show: false },
       axisLabel: {
-        color: '#8aa3af',
+        color: '#8a99ae',
         formatter(value) {
           return `${Math.round(value * 100)}%`
         }
       },
-      splitLine: { lineStyle: { color: '#e9eeef', type: 'dashed' } }
+      splitLine: { lineStyle: { color: '#e9f0fb', type: 'dashed' } }
     },
     series: [
       {
@@ -771,7 +789,7 @@ function renderFlowWaterfall() {
         label: {
           show: true,
           position: 'top',
-          color: '#5c7c8e',
+          color: '#63738b',
           fontSize: 12,
           formatter(params) {
             const raw = Number(wf.totals[params.dataIndex] || 0)
@@ -789,8 +807,6 @@ function renderFlowWaterfall() {
 function render() {
   if (!data.value) return
   renderFlowWaterfall()
-  pieProduct = donut(pieProductEl.value, pieProduct, data.value.productLine || [], ['#109ea0', '#5ecfd0', '#ffa98f', '#f06c81', '#b7e4de'])
-  pieCompany = donut(pieCompanyEl.value, pieCompany, data.value.company || [], ['#109ea0', '#5ecfd0', '#ffa98f'])
 }
 
 async function load() {
@@ -880,8 +896,6 @@ function askPreset(question) {
 
 function onResize() {
   flowChart?.resize()
-  pieProduct?.resize()
-  pieCompany?.resize()
 }
 
 onMounted(() => {
@@ -892,8 +906,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
   flowChart?.dispose()
-  pieProduct?.dispose()
-  pieCompany?.dispose()
 })
 
 watch(() => [props.period, props.company], () => {
@@ -902,6 +914,7 @@ watch(() => [props.period, props.company], () => {
   aiError.value = ''
   load()
 })
+watch(() => props.unit, render)
 </script>
 
 <template>
@@ -961,62 +974,32 @@ watch(() => [props.period, props.company], () => {
         </div>
       </section>
 
-      <div class="overview-top-grid">
-        <section class="hero-panel">
-          <div class="hero-copy">
-            <div class="hero-kicker">营业利润 · {{ periodLabel }}</div>
-            <div class="hero-value" :class="heroCard?.tone">
-              {{ fmtWan(heroCard?.value || 0) }}<small>万</small>
-            </div>
-            <div class="hero-meta">
-              <span>营业利润率 <b>{{ fmtPct(heroCard?.margin || 0) }}</b></span>
-              <span :class="`tone-${heroCard?.chipClass || 'm'}`">{{ heroCard?.chip }}</span>
-            </div>
+      <section class="summary-panel">
+        <article v-for="card in summaryCards" :key="card.key" class="summary-stat">
+          <div class="summary-head">
+            <span>{{ card.label }}</span>
+            <b :class="`tone-${card.primaryTone || metricTone(card.primaryChange, card.inverse)}`">
+              {{ card.primaryText || (card.pointMode ? signedPoint(card.primaryChange) : signedPercent(card.primaryChange)) }}
+            </b>
           </div>
-
-          <div class="hero-visual">
-            <div class="hero-chip" :class="heroCard?.chipClass">{{ heroCard?.chip }}</div>
-            <svg class="hero-spark" viewBox="0 0 132 40" preserveAspectRatio="none">
-              <polyline :points="sparklinePoints(heroCard?.trend || [0, 0, 0])" fill="none" stroke="#12a3a5" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            <div class="hero-mini-note">营业利润 · 同比 {{ signedPercent(heroCard?.yoy) }}</div>
+          <div class="summary-value">
+            {{ card.formatter(card.value) }}<small v-if="card.unit">{{ card.unit }}</small>
           </div>
-
-          <div class="hero-benchmarks">
-            <div v-for="item in benchmarkItems" :key="item.label" class="benchmark-item">
-              <span>{{ item.label }}</span>
-              <strong :class="`tone-${item.tone}`">{{ item.value }}</strong>
-            </div>
+          <div class="summary-sub" :class="`tone-${card.secondaryTone || metricTone(card.secondaryChange, card.inverse)}`">
+            {{ card.secondaryText || `${card.secondaryLabel} ${card.pointMode ? signedPoint(card.secondaryChange) : signedPercent(card.secondaryChange)}` }}
           </div>
-        </section>
-
-        <section class="summary-panel">
-          <article v-for="card in summaryCards" :key="card.key" class="summary-stat">
-            <div class="summary-head">
-              <span>{{ card.label }}</span>
-              <b :class="`tone-${metricTone(card.primaryChange, card.inverse)}`">
-                {{ card.pointMode ? signedPoint(card.primaryChange) : signedPercent(card.primaryChange) }}
-              </b>
-            </div>
-            <div class="summary-value">
-              {{ card.formatter(card.value) }}<small v-if="card.unit">{{ card.unit }}</small>
-            </div>
-            <div class="summary-sub" :class="`tone-${metricTone(card.secondaryChange, card.inverse)}`">
-              {{ card.secondaryLabel }} {{ card.pointMode ? signedPoint(card.secondaryChange) : signedPercent(card.secondaryChange) }}
-            </div>
-            <svg class="summary-spark" viewBox="0 0 132 40" preserveAspectRatio="none">
-              <polyline :points="sparklinePoints(card.trend)" fill="none" stroke="#12a3a5" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-          </article>
-        </section>
-      </div>
+          <svg class="summary-spark" viewBox="0 0 132 40" preserveAspectRatio="none">
+            <polyline :points="sparklinePoints(card.trend)" fill="none" stroke="#2f6fed" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </article>
+      </section>
 
       <div class="overview-main-grid">
         <section class="statement-panel card">
           <div class="statement-head">
             <div>
               <h3>管理利润表</h3>
-              <div class="hint">{{ periodLabel }} · {{ props.company === 'all' ? '全部公司' : props.company }} · 单位：万元</div>
+              <div class="hint">{{ periodLabel }} · {{ props.company === 'all' ? '全部公司' : props.company }} · 单位：{{ unitLabel() }}</div>
             </div>
             <div class="statement-actions">
               <button class="btn o sm" @click="expandAll">全部展开</button>
@@ -1046,9 +1029,9 @@ watch(() => [props.period, props.company], () => {
                     <span v-else-if="row.indent" class="row-spacer"></span>
                     {{ row.label }}
                   </td>
-                  <td :class="amountClass(row)">{{ fmtWan(row.value) }}</td>
+                  <td :class="amountClass(row)">{{ fmtStatementMoney(row.value) }}</td>
                   <td class="muted">{{ rowRatio(row) }}</td>
-                  <td :class="amountClass({ ...row, value: rowYtdValue(row) })">{{ fmtWan(rowYtdValue(row)) }}</td>
+                  <td :class="amountClass({ ...row, value: rowYtdValue(row) })">{{ fmtStatementMoney(rowYtdValue(row)) }}</td>
                   <td class="muted">{{ rowYtdRatio(row) }}</td>
                 </tr>
               </tbody>
@@ -1057,6 +1040,33 @@ watch(() => [props.period, props.company], () => {
         </section>
 
         <aside class="overview-side-stack">
+          <section class="health-panel card" :class="`health-status-${healthTone.cls}`">
+            <div class="panel-head">
+              <h3>经营健康分</h3>
+              <span class="health-status-text">{{ healthTone.text }}</span>
+            </div>
+            <div class="health-hero">
+              <div>
+                <strong>{{ Math.round(Number(data.healthScore || 0)) }}</strong><small>分</small>
+                <p>经营状态 {{ healthTone.text }}</p>
+              </div>
+              <svg class="health-spark" viewBox="0 0 132 40" preserveAspectRatio="none">
+                <polyline :points="sparklinePoints(trendValues('healthScore'))" fill="none" stroke="#2f6fed" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </div>
+            <div v-if="healthBreakdown.length" class="health-score-detail">
+              <div v-for="item in healthBreakdown" :key="item.label" class="health-score-row">
+                <span>{{ item.label }}</span>
+                <b>{{ fmtScore(item.score) }}/{{ fmtScore(item.max) }}</b>
+                <em>{{ fmtPct(item.ratio) }}</em>
+                <small>
+                  {{ item.targetText }}
+                  <i :class="`tone-${item.gapTone}`">{{ item.gapText }}</i>
+                </small>
+              </div>
+            </div>
+          </section>
+
           <section class="flow-panel card">
             <div class="panel-head">
               <h3>利润流向</h3>
@@ -1074,31 +1084,31 @@ watch(() => [props.period, props.company], () => {
 
               <article class="flow-node node-revenue">
                 <span>{{ flowDiagram.revenue.label }}</span>
-                <strong>{{ fmtWan(flowDiagram.revenue.value) }}万</strong>
+                <strong>{{ moneyWithUnit(flowDiagram.revenue.value) }}</strong>
                 <small>{{ flowDiagram.revenue.note }}</small>
               </article>
 
               <article class="flow-node node-cost">
                 <span>{{ flowDiagram.cost.label }}</span>
-                <strong>{{ fmtWan(flowDiagram.cost.value) }}万</strong>
+                <strong>{{ moneyWithUnit(flowDiagram.cost.value) }}</strong>
                 <small>{{ flowDiagram.cost.note }}</small>
               </article>
 
               <article class="flow-node node-gross">
                 <span>{{ flowDiagram.gross.label }}</span>
-                <strong>{{ fmtWan(flowDiagram.gross.value) }}万</strong>
+                <strong>{{ moneyWithUnit(flowDiagram.gross.value) }}</strong>
                 <small>{{ flowDiagram.gross.note }}</small>
               </article>
 
               <article class="flow-node node-expense">
                 <span>{{ flowDiagram.expense.label }}</span>
-                <strong>{{ fmtWan(flowDiagram.expense.value) }}万</strong>
+                <strong>{{ moneyWithUnit(flowDiagram.expense.value) }}</strong>
                 <small>{{ flowDiagram.expense.note }}</small>
               </article>
 
               <article class="flow-node node-operating" :class="flowDiagram.operating.tone">
                 <span>{{ flowDiagram.operating.label }}</span>
-                <strong>{{ fmtWan(flowDiagram.operating.value) }}万</strong>
+                <strong>{{ moneyWithUnit(flowDiagram.operating.value) }}</strong>
                 <small>{{ flowDiagram.operating.note }}</small>
               </article>
             </div>
@@ -1106,7 +1116,7 @@ watch(() => [props.period, props.company], () => {
               <div v-for="item in flowBars" :key="item.label" class="flow-item">
                 <div class="flow-meta">
                   <span>{{ item.label }}</span>
-                  <b>{{ fmtWan(item.value) }}万</b>
+                  <b>{{ moneyWithUnit(item.value) }}</b>
                 </div>
                 <div class="flow-track">
                   <i :class="`tone-${item.tone}`" :style="{ width: `${Math.max(item.ratio, 6)}%` }"></i>
@@ -1115,23 +1125,6 @@ watch(() => [props.period, props.company], () => {
             </div>
           </section>
 
-          <section class="donut-panel card">
-            <div class="panel-head">
-              <h3>产品线 · 收入占比</h3>
-              <span>当前期间结构</span>
-            </div>
-            <div v-if="(data.productLine || []).length" class="chart chart-donut" ref="pieProductEl"></div>
-            <div v-else class="empty-plot">当前期间暂无产品线收入数据</div>
-          </section>
-
-          <section class="donut-panel card">
-            <div class="panel-head">
-              <h3>事业部 · 收入占比</h3>
-              <span>当前期间结构</span>
-            </div>
-            <div v-if="(data.company || []).length" class="chart chart-donut" ref="pieCompanyEl"></div>
-            <div v-else class="empty-plot">当前期间暂无事业部收入数据</div>
-          </section>
         </aside>
       </div>
     </template>
@@ -1141,122 +1134,120 @@ watch(() => [props.period, props.company], () => {
 <style scoped>
 .overview-shell{display:flex;flex-direction:column;gap:18px}
 .overview-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
-.overview-head h2{font-size:33px;line-height:1;color:#0d5a78;letter-spacing:-.02em}
-.overview-head p{margin-top:6px;color:#6f96a8;font-size:14px}
-.ai-action{border:1px solid rgba(18,163,165,.28);background:linear-gradient(135deg,#109ea0,#5ecfd0);color:#fff;border-radius:12px;padding:10px 16px;font-size:14px;font-weight:800;cursor:pointer;box-shadow:0 10px 22px rgba(18,163,165,.16);white-space:nowrap}
+.overview-head h2{font-size:33px;line-height:1;color:#182b47;letter-spacing:-.02em}
+.overview-head p{margin-top:6px;color:#74859f;font-size:14px}
+.ai-action{border:1px solid rgba(47,111,237,.28);background:linear-gradient(135deg,#2f6fed,#65a8ff);color:#fff;border-radius:12px;padding:10px 16px;font-size:14px;font-weight:800;cursor:pointer;box-shadow:0 10px 22px rgba(47,111,237,.18);white-space:nowrap}
 .ai-action:disabled{opacity:.58;cursor:not-allowed;box-shadow:none}
-.ai-panel{padding:18px 20px;background:linear-gradient(180deg,#fcfbfa,#f7fbfb)}
+.ai-panel{padding:18px 20px;background:linear-gradient(180deg,#ffffff,#f7fbff)}
 .ai-panel-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px}
-.ai-panel-head h3{font-size:20px;color:#0d5a78;margin-bottom:4px}
-.ai-panel-head span{font-size:12px;color:#6f96a8}
-.ai-status{padding:5px 9px;border-radius:999px;background:#e6f7f5;color:#109ea0;font-size:12px;font-weight:800}
-.ai-chat{height:260px;overflow:auto;padding:12px;border:1px solid #e5e2de;border-radius:14px;background:rgba(255,255,255,.64);display:flex;flex-direction:column;gap:12px}
+.ai-panel-head h3{font-size:20px;color:#182b47;margin-bottom:4px}
+.ai-panel-head span{font-size:12px;color:#74859f}
+.ai-status{padding:5px 9px;border-radius:999px;background:#eaf3ff;color:#2f6fed;font-size:12px;font-weight:800}
+.ai-chat{height:260px;overflow:auto;padding:12px;border:1px solid #e5edf8;border-radius:14px;background:rgba(255,255,255,.72);display:flex;flex-direction:column;gap:12px}
 .ai-msg{display:flex;align-items:flex-start;gap:9px}
 .ai-msg.u{flex-direction:row-reverse}
-.ai-avatar{width:34px;height:34px;border-radius:10px;background:#e6f7f5;color:#109ea0;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:800;flex-shrink:0}
-.ai-msg.u .ai-avatar{background:#f3f1ee;color:#6f96a8}
-.ai-bubble{max-width:min(760px,82%);padding:10px 12px;border-radius:14px;background:#fff;border:1px solid #ebe7e2;color:#173949;font-size:13px;line-height:1.75;box-shadow:0 8px 18px rgba(13,90,120,.04)}
-.ai-msg.u .ai-bubble{background:#109ea0;color:#fff;border-color:#109ea0}
-.ai-bubble small{display:block;margin-top:6px;color:#8aa6b3;font-size:11px}
-.ai-error{font-size:13px;line-height:1.8;color:#6f96a8;padding:8px 0}
-.ai-error{color:#e84a5f}
-.ai-answer{font-size:13px;line-height:1.85;color:#173949}
+.ai-avatar{width:34px;height:34px;border-radius:10px;background:#eaf3ff;color:#2f6fed;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:800;flex-shrink:0}
+.ai-msg.u .ai-avatar{background:#f2f6fc;color:#74859f}
+.ai-bubble{max-width:min(760px,82%);padding:10px 12px;border-radius:14px;background:#fff;border:1px solid #e5edf8;color:#1b2b44;font-size:13px;line-height:1.75;box-shadow:0 8px 18px rgba(47,111,237,.05)}
+.ai-msg.u .ai-bubble{background:#2f6fed;color:#fff;border-color:#2f6fed}
+.ai-bubble small{display:block;margin-top:6px;color:#8c9bb0;font-size:11px}
+.ai-error{font-size:13px;line-height:1.8;color:#74859f;padding:8px 0}
+.ai-error{color:#ef4d63}
+.ai-answer{font-size:13px;line-height:1.85;color:#1b2b44}
 .ai-answer :deep(p){margin:8px 0}
 .ai-answer :deep(ul),.ai-answer :deep(ol){padding-left:20px;margin:8px 0}
 .ai-answer :deep(li){margin:4px 0}
-.ai-answer :deep(strong){color:#0d5a78}
+.ai-answer :deep(strong){color:#182b47}
 .ai-presets{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .ai-input-row{display:grid;grid-template-columns:1fr 88px;gap:10px;margin-top:10px}
-.ai-input-row input{width:100%;border:1px solid #dfe5e6;border-radius:12px;padding:10px 12px;font-size:13px;color:#173949;outline:none;background:#fff}
-.ai-input-row input:focus{border-color:#8ed7d3;box-shadow:0 0 0 3px rgba(18,163,165,.10)}
-.ai-input-row input:disabled{background:#f6f4f1;color:#8aa6b3}
-.overview-top-grid{display:grid;grid-template-columns:1.6fr 1fr;gap:16px}
-.hero-panel,.summary-panel,.statement-panel,.flow-panel,.donut-panel{background:#fcfbfa;border:1px solid #e5e2de;border-radius:22px;box-shadow:0 12px 24px rgba(13,90,120,.06)}
-.hero-panel{display:grid;grid-template-columns:1.2fr .9fr;gap:16px;padding:22px 22px 14px;position:relative;overflow:hidden;background:linear-gradient(135deg,#0fa1a3 0%,#37b8bb 46%,#69d8d8 100%);border-color:rgba(255,255,255,.35);box-shadow:0 18px 34px rgba(18,163,165,.18)}
-.hero-panel::before{content:'';position:absolute;inset:auto -80px -120px auto;width:260px;height:260px;background:radial-gradient(circle at center,rgba(255,255,255,.24),transparent 68%)}
-.hero-copy{position:relative;z-index:1}
-.hero-kicker{font-size:14px;color:rgba(244,252,252,.92);font-weight:600}
-.hero-value{margin-top:10px;font-size:62px;line-height:1;font-weight:800;color:#efffff;letter-spacing:-.04em;text-shadow:0 8px 24px rgba(5,96,98,.18)}
-.hero-value.u{color:#efffff}.hero-value.d{color:#fff2f4}
-.hero-value small{font-size:24px;font-weight:600;color:rgba(236,255,255,.82);margin-left:6px}
-.hero-meta{display:flex;gap:14px;flex-wrap:wrap;margin-top:14px;color:rgba(236,255,255,.86);font-size:15px}
-.hero-meta b{color:#ffffff}
-.hero-visual{display:flex;flex-direction:column;justify-content:space-between;align-items:flex-end;position:relative;z-index:1}
-.hero-chip{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border-radius:999px;font-size:12px;font-weight:700}
-.hero-chip.u{background:rgba(255,255,255,.2);color:#ffffff;border:1px solid rgba(255,255,255,.32)}.hero-chip.m{background:rgba(255,255,255,.18);color:#f4ffff;border:1px solid rgba(255,255,255,.28)}.hero-chip.d{background:rgba(255,236,239,.22);color:#ffffff;border:1px solid rgba(255,255,255,.3)}
-.hero-spark{width:100%;max-width:260px;height:88px;margin-top:auto;filter:drop-shadow(0 8px 16px rgba(7,118,120,.12))}
-.hero-mini-note{font-size:13px;color:rgba(240,255,255,.88)}
-.hero-benchmarks{grid-column:1/-1;display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:4px}
-.benchmark-item{border:1px solid rgba(255,255,255,.24);border-radius:16px;padding:13px 14px;background:rgba(255,255,255,.14);backdrop-filter:blur(8px)}
-.benchmark-item span{display:block;font-size:12px;color:rgba(242,255,255,.86);margin-bottom:6px}
-.benchmark-item strong{font-size:24px;line-height:1.1;color:#ffffff}
-.summary-panel{display:grid;grid-template-columns:1fr 1fr;background:rgba(252,251,250,.84);backdrop-filter:blur(8px)}
-.summary-stat{padding:18px 18px 16px;min-height:132px;border-right:1px solid #ebe7e2;border-bottom:1px solid #ebe7e2;background:linear-gradient(180deg,#fdfcfb,#f7f5f2)}
-.summary-stat:nth-child(2n){border-right:none}
-.summary-stat:nth-last-child(-n+2){border-bottom:none}
-.summary-head{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:14px;color:#5f89a0}
+.ai-input-row input{width:100%;border:1px solid #dce8f8;border-radius:12px;padding:10px 12px;font-size:13px;color:#1b2b44;outline:none;background:#fff}
+.ai-input-row input:focus{border-color:#9bc2ff;box-shadow:0 0 0 3px rgba(47,111,237,.12)}
+.ai-input-row input:disabled{background:#f2f6fc;color:#8c9bb0}
+.summary-panel{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:14px;margin-bottom:16px}
+.summary-stat{display:flex;flex-direction:column;justify-content:space-between;min-height:158px;padding:18px 18px 16px;border:1px solid #e5edf8;border-radius:22px;background:linear-gradient(180deg,#ffffff,#f7fbff);box-shadow:0 14px 30px rgba(47,111,237,.08)}
+.statement-panel,.flow-panel,.health-panel{background:#ffffff;border:1px solid #e5edf8;border-radius:22px;box-shadow:0 14px 30px rgba(47,111,237,.08)}
+.summary-head{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:14px;color:#617793}
 .summary-head b{font-size:12px}
-.summary-value{margin-top:10px;font-size:42px;line-height:1;font-weight:800;color:#0d5a78;letter-spacing:-.03em}
-.summary-value small{font-size:18px;color:#6f96a8;font-weight:600;margin-left:4px}
+.summary-value{margin-top:10px;font-size:32px;line-height:1;font-weight:800;color:#182b47;letter-spacing:-.02em}
+.summary-value small{font-size:16px;color:#74859f;font-weight:600;margin-left:4px}
 .summary-sub{margin-top:10px;font-size:13px;font-weight:600}
-.summary-spark{width:100%;height:38px;margin-top:8px}
-.overview-main-grid{display:grid;grid-template-columns:1.55fr .95fr;gap:16px;align-items:stretch}
+.summary-spark{width:100%;height:34px;margin-top:8px}
+.health-score-detail{display:flex;flex-direction:column;gap:7px;margin-top:12px;padding-top:10px;border-top:1px solid #e5edf8}
+.health-score-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:4px 8px;font-size:12px;color:#617793}
+.health-score-row span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.health-score-row b{font-size:12px;color:#182b47;font-weight:800;white-space:nowrap}
+.health-score-row em{font-style:normal;color:#74859f;white-space:nowrap}
+.health-score-row small{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:#8c9bb0}
+.health-score-row small i{font-style:normal;font-weight:800;white-space:nowrap}
+.overview-main-grid{display:grid;grid-template-columns:1.55fr .95fr;gap:16px;align-items:stretch;min-height:760px}
 .statement-panel{padding:0;overflow:hidden;height:100%}
-.statement-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:18px 20px;border-bottom:1px solid #ebe7e2}
-.statement-head h3{font-size:24px;color:#0d5a78}
+.statement-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:18px 20px;border-bottom:1px solid #e5edf8}
+.statement-head h3{font-size:24px;color:#182b47}
 .statement-actions{display:flex;gap:8px}
-.statement-table-wrap{max-height:820px;overflow:auto}
+.statement-table-wrap{height:calc(100% - 85px);min-height:675px;overflow:auto}
 .statement-table{width:100%;border-collapse:collapse;font-size:13px}
-.statement-table thead th{position:sticky;top:0;z-index:1;background:#f3f1ee;color:#6f96a8;font-weight:700}
-.statement-table th,.statement-table td{padding:12px 14px;text-align:right;border-bottom:1px solid #ece8e3}
+.statement-table thead th{position:sticky;top:0;z-index:1;background:#f3f8ff;color:#74859f;font-weight:700}
+.statement-table th,.statement-table td{padding:12px 14px;text-align:right;border-bottom:1px solid #e8eff9}
 .statement-table th:first-child,.statement-table td:first-child{text-align:left}
-.statement-table tbody tr:hover{background:#faf8f6}
-.overview-side-stack{display:flex;flex-direction:column;gap:16px;height:100%}
-.flow-panel,.donut-panel{padding:18px 18px 16px}
+.statement-table tbody tr:hover{background:#f8fbff}
+.overview-side-stack{display:grid;grid-template-rows:minmax(0,.45fr) minmax(0,.55fr);gap:16px;height:100%;min-height:760px}
+.flow-panel,.health-panel{display:flex;flex-direction:column;padding:22px 22px 20px}
 .panel-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:14px}
-.panel-head h3{font-size:20px;color:#0d5a78}
-.panel-head span{font-size:12px;color:#7d9cab}
-.chart-flow{height:210px;border-radius:16px;background:linear-gradient(180deg,#fcfbfa,#f6f3ef);border:1px solid #ebe6df}
-.flow-diagram{position:relative;min-height:280px;border-radius:18px;background:linear-gradient(180deg,#fdfcfb,#f6f3ef);border:1px solid #ece7e1;overflow:hidden}
+.panel-head h3{font-size:20px;color:#182b47}
+.panel-head span{font-size:12px;color:#7f8fa8}
+.health-panel{order:0}
+.health-status-text{font-weight:900}
+.health-hero{display:grid;grid-template-columns:auto minmax(160px,1fr);align-items:end;gap:24px;margin-bottom:18px}
+.health-hero strong{font-size:58px;line-height:1;color:#182b47;font-weight:900;letter-spacing:-.02em}
+.health-hero small{margin-left:5px;font-size:16px;color:#74859f;font-weight:800}
+.health-hero p{margin-top:8px;font-size:13px;color:#617793;font-weight:700}
+.health-status-green .health-status-text,.health-status-green .health-hero strong,.health-status-green .health-hero p{color:#16a34a}
+.health-status-yellow .health-status-text,.health-status-yellow .health-hero strong,.health-status-yellow .health-hero p{color:#d97706}
+.health-status-red .health-status-text,.health-status-red .health-hero strong,.health-status-red .health-hero p{color:#ef4d63}
+.health-spark{width:100%;height:82px}
+.chart-flow{flex:1;min-height:300px;border-radius:16px;background:linear-gradient(180deg,#ffffff,#f7fbff);border:1px solid #e5edf8}
+.flow-diagram{position:relative;min-height:280px;border-radius:18px;background:linear-gradient(180deg,#ffffff,#f7fbff);border:1px solid #e5edf8;overflow:hidden}
 .flow-svg{position:absolute;inset:0;width:100%;height:100%}
 .flow-branch{fill:none;stroke-linecap:round;stroke-width:var(--branch-width,12px);opacity:.95}
-.branch-teal{stroke:#17a5a6}
-.branch-sand{stroke:#ffb8a3}
-.branch-blue{stroke:#82d4d7}
-.branch-orange{stroke:#ff9f86}
-.branch-green{stroke:#22b7a8}
-.branch-red{stroke:#e86a7a}
-.flow-node{position:absolute;width:138px;padding:12px 14px;border-radius:18px;background:rgba(255,255,255,.9);border:1px solid rgba(225,219,211,.95);box-shadow:0 10px 22px rgba(13,90,120,.08);backdrop-filter:blur(6px)}
-.flow-node span{display:block;font-size:12px;font-weight:700;letter-spacing:.02em;color:#6f96a8}
-.flow-node strong{display:block;margin-top:6px;font-size:27px;line-height:1.05;color:#0d5a78}
-.flow-node small{display:block;margin-top:6px;font-size:12px;color:#87a2af}
+.branch-teal{stroke:#2f6fed}
+.branch-sand{stroke:#ffbf72}
+.branch-blue{stroke:#7db8ff}
+.branch-orange{stroke:#ffb15c}
+.branch-green{stroke:#4f9cff}
+.branch-red{stroke:#ef4d63}
+.flow-node{position:absolute;width:138px;padding:12px 14px;border-radius:18px;background:rgba(255,255,255,.92);border:1px solid rgba(229,237,248,.96);box-shadow:0 10px 22px rgba(47,111,237,.08);backdrop-filter:blur(6px)}
+.flow-node span{display:block;font-size:12px;font-weight:700;letter-spacing:.02em;color:#74859f}
+.flow-node strong{display:block;margin-top:6px;font-size:27px;line-height:1.05;color:#182b47}
+.flow-node small{display:block;margin-top:6px;font-size:12px;color:#8c9bb0}
 .node-revenue{left:18px;top:88px}
 .node-cost{right:18px;top:20px}
 .node-gross{left:236px;top:88px}
 .node-expense{right:18px;top:142px}
 .node-operating{right:18px;top:206px}
-.node-operating.negative strong,.node-operating.negative small{color:#c94d61}
+.node-operating.negative strong,.node-operating.negative small{color:#ef4d63}
 .legacy-flow-list{display:none}
 .flow-list{display:flex;flex-direction:column;gap:14px}
 .flow-item{display:flex;flex-direction:column;gap:8px}
-.flow-meta{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;color:#5f89a0}
-.flow-meta b{font-size:14px;color:#0d5a78}
-.flow-track{height:16px;border-radius:999px;background:#f1efec;overflow:hidden}
+.flow-meta{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;color:#617793}
+.flow-meta b{font-size:14px;color:#182b47}
+.flow-track{height:16px;border-radius:999px;background:#edf3fb;overflow:hidden}
 .flow-track i{display:block;height:100%;border-radius:999px}
-.chart-donut{height:238px}
-.empty-plot{display:flex;align-items:center;justify-content:center;height:238px;border:1px dashed #e5e2de;border-radius:18px;background:#f8f6f3;color:#7d9cab;font-size:13px}
-.tone-u,.tone-green{color:#109ea0}
-.tone-d,.tone-red{color:#e84a5f}
-.tone-m{color:#6f96a8}
-.tone-teal{background:linear-gradient(90deg,#109ea0,#61d3d3)}
-.tone-blue{background:linear-gradient(90deg,#9fdede,#71c8cd)}
-.tone-sand{background:linear-gradient(90deg,#ffd8cb,#ffb5a0)}
-.tone-orange{background:linear-gradient(90deg,#ffc5b0,#ffa98f)}
-.tone-green{background:linear-gradient(90deg,#7dd9d7,#29b7b7)}
-.tone-red{background:linear-gradient(90deg,#ff9fb0,#e84a5f)}
+.empty-plot{display:flex;align-items:center;justify-content:center;height:238px;border:1px dashed #dce8f8;border-radius:18px;background:#f8fbff;color:#7f8fa8;font-size:13px}
+.tone-u,.tone-green{color:#2f6fed}
+.tone-d,.tone-red{color:#ef4d63}
+.tone-m{color:#74859f}
+.tone-teal{background:linear-gradient(90deg,#2f6fed,#65a8ff)}
+.tone-blue{background:linear-gradient(90deg,#9bc2ff,#63a8ff)}
+.tone-sand{background:linear-gradient(90deg,#ffd9a8,#ffb15c)}
+.tone-orange{background:linear-gradient(90deg,#ffc987,#ff9f43)}
+.tone-green{background:linear-gradient(90deg,#8fc4ff,#4f9cff)}
+.tone-red{background:linear-gradient(90deg,#ff9cad,#ef4d63)}
 
 @media (max-width: 1360px){
-  .overview-top-grid,.overview-main-grid{grid-template-columns:1fr}
+  .summary-panel{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .overview-main-grid{grid-template-columns:1fr;min-height:0}
+  .overview-side-stack{display:flex;min-height:0}
+  .statement-table-wrap{height:auto;max-height:820px;min-height:0}
 }
 
 @media (max-width: 860px){
@@ -1265,14 +1256,11 @@ watch(() => [props.period, props.company], () => {
   .ai-chat{height:320px}
   .ai-bubble{max-width:86%}
   .ai-input-row{grid-template-columns:1fr}
-  .hero-panel{grid-template-columns:1fr;padding:18px}
-  .hero-value{font-size:48px}
-  .hero-benchmarks{grid-template-columns:1fr 1fr}
-  .summary-panel{grid-template-columns:1fr}
-  .summary-stat{border-right:none}
-  .summary-stat:not(:last-child){border-bottom:1px solid #ebe7e2}
+  .summary-panel{grid-template-columns:repeat(2,minmax(0,1fr))}
   .statement-head,.panel-head{flex-direction:column;align-items:flex-start}
-  .chart-flow{height:260px}
+  .health-hero{grid-template-columns:1fr;align-items:start}
+  .health-spark{height:64px}
+  .chart-flow{height:260px;min-height:260px;flex:none}
   .flow-diagram{min-height:400px}
   .flow-node{width:calc(100% - 32px)}
   .node-revenue{left:16px;top:18px}
@@ -1280,5 +1268,9 @@ watch(() => [props.period, props.company], () => {
   .node-gross{left:16px;top:170px}
   .node-expense{left:16px;right:auto;top:246px}
   .node-operating{left:16px;right:auto;top:322px}
+}
+
+@media (max-width: 560px){
+  .summary-panel{grid-template-columns:1fr}
 }
 </style>

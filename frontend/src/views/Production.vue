@@ -1,11 +1,14 @@
 <script setup>
 import { ref, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import * as echarts from 'echarts'
-import { getProduction, fmtWan, fmtPct, fmtNum } from '../api'
+import { getProduction, fmtMoney, fmtPct, fmtNum, moneyScale, moneyUnit } from '../api'
 
-const props = defineProps({ period: { type: String, default: 'all' }, company: { type: String, default: 'all' }, warehouse: { type: String, default: 'all' } })
+const props = defineProps({ period: { type: String, default: 'all' }, company: { type: String, default: 'all' }, warehouse: { type: String, default: 'all' }, unit: { type: String, default: 'wan' } })
 const d = ref(null); const error = ref('')
 const effEl = ref(null); const varEl = ref(null); let effC, varC
+const money = (v) => fmtMoney(v, props.unit)
+const unitLabel = () => moneyUnit(props.unit)
+const chartValue = (v) => +(Number(v || 0) / moneyScale(props.unit)).toFixed(props.unit === 'yuan' ? 0 : 2)
 
 function render() {
   if (!d.value) return
@@ -23,11 +26,11 @@ function render() {
   })
   varC = varC || echarts.init(varEl.value)
   varC.setOption({
-    tooltip: { trigger: 'axis', valueFormatter: x => (x / 1e4).toFixed(1) + '万' }, legend: { bottom: 0, textStyle: { fontSize: 11 } }, grid: { left: 50, right: 20, top: 16, bottom: 40 },
-    xAxis: { type: 'category', data: d.value.variance.map(x => x.name) }, yAxis: { type: 'value', name: '万元', axisLabel: { formatter: x => (x / 1e4).toFixed(0) } },
+    tooltip: { trigger: 'axis', valueFormatter: x => fmtNum(x, props.unit === 'yuan' ? 0 : 1) + unitLabel() }, legend: { bottom: 0, textStyle: { fontSize: 11 } }, grid: { left: 50, right: 20, top: 16, bottom: 40 },
+    xAxis: { type: 'category', data: d.value.variance.map(x => x.name) }, yAxis: { type: 'value', name: unitLabel(), axisLabel: { formatter: x => fmtNum(x, 0) } },
     series: [
-      { name: '标准', type: 'bar', data: d.value.variance.map(x => Math.round(x.std)), itemStyle: { color: '#9bc1ff', borderRadius: [4, 4, 0, 0] } },
-      { name: '实际', type: 'bar', data: d.value.variance.map(x => Math.round(x.act)), itemStyle: { color: '#2f6fed', borderRadius: [4, 4, 0, 0] } },
+      { name: '标准', type: 'bar', data: d.value.variance.map(x => chartValue(x.std)), itemStyle: { color: '#9bc1ff', borderRadius: [4, 4, 0, 0] } },
+      { name: '实际', type: 'bar', data: d.value.variance.map(x => chartValue(x.act)), itemStyle: { color: '#2f6fed', borderRadius: [4, 4, 0, 0] } },
     ]
   })
 }
@@ -39,6 +42,7 @@ async function load() {
 onMounted(() => { window.addEventListener('resize', onResize); load() })
 onBeforeUnmount(() => { window.removeEventListener('resize', onResize); effC && effC.dispose(); varC && varC.dispose() })
 watch(() => props.period, load)
+watch(() => props.unit, render)
 </script>
 
 <template>
@@ -50,11 +54,11 @@ watch(() => props.period, load)
         <span class="chip" :class="d.costDiffRate > 0 ? 'd' : 'u'">{{ d.costDiffRate > 0 ? '超支' : '节约' }}</span></div>
       <div class="kpi"><div class="lab">机加工时利用率</div><div class="val">{{ fmtPct(d.utilization) }}</div><div class="bar"><i :style="{ width: Math.min(100, d.utilization * 100) + '%' }"></i></div></div>
       <div class="kpi"><div class="lab">委外报废率</div><div class="val">{{ fmtPct(d.scrapRate) }}</div><div class="sub">报废 {{ fmtNum(d.scrapQty) }} 件</div></div>
-      <div class="kpi"><div class="lab">委外报废扣款</div><div class="val">{{ fmtNum(d.scrapDeduct, 0) }}<small>元</small></div><span class="chip o">应追回</span></div>
+      <div class="kpi"><div class="lab">委外报废扣款</div><div class="val">{{ money(d.scrapDeduct) }}<small>{{ unitLabel() }}</small></div><span class="chip o">应追回</span></div>
     </div>
     <div class="row c2">
       <div class="card"><h3>机加效率趋势</h3><div class="hint">标准工时 vs 实际工时 · 工时利用率</div><div class="chart lg" ref="effEl"></div></div>
-      <div class="card"><h3>标准 vs 实际成本差异（料/工/费）</h3><div class="hint">匹配 SKU 口径 · 单位万元</div><div class="chart lg" ref="varEl"></div></div>
+      <div class="card"><h3>标准 vs 实际成本差异（料/工/费）</h3><div class="hint">匹配 SKU 口径 · 单位{{ unitLabel() }}</div><div class="chart lg" ref="varEl"></div></div>
     </div>
     <div class="card">
       <h3>成本差异 TOP SKU</h3><div class="hint">实际单位成本 vs 标准单位成本</div>

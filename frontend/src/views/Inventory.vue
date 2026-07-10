@@ -1,12 +1,13 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
-import { fmtNum, fmtPct, fmtWan, getInventory } from '../api'
+import { fmtMoney, fmtNum, fmtPct, getInventory, moneyUnit } from '../api'
 
 const props = defineProps({
   period: { type: String, default: 'all' },
   company: { type: String, default: 'all' },
-  warehouse: { type: String, default: 'all' }
+  warehouse: { type: String, default: 'all' },
+  unit: { type: String, default: 'wan' }
 })
 
 const data = ref(null)
@@ -18,7 +19,8 @@ const staleWarehouseFilter = ref('all')
 const staleAgeFilter = ref('all')
 const stalePage = ref(1)
 const stalePageSize = ref(20)
-const AGE_COLOR = ['#109ea0', '#5ecfd0', '#ffa98f', '#f06c81', '#b7e4de']
+const tip = ref({ show: false, text: '', left: 0, top: 0 })
+const AGE_COLOR = ['#2f6fed', '#65a8ff', '#ffb15c', '#ef4d63', '#8b7cf6']
 const AGE_TYPES = ['原材料', '半成品', '成品']
 const STALE_PAGE_SIZES = [20, 50, 100]
 const STALE_AGE_OPTIONS = [
@@ -84,6 +86,26 @@ function optionLabel(value) {
   return value === 'all' ? '全部' : value
 }
 
+function money(value) {
+  return fmtMoney(value, props.unit)
+}
+
+function unitLabel() {
+  return moneyUnit(props.unit)
+}
+
+function showTip(event, text) {
+  const rect = event.currentTarget.getBoundingClientRect()
+  const width = Math.min(520, window.innerWidth - 32)
+  const left = Math.min(Math.max(rect.left + rect.width / 2 - width / 2, 16), window.innerWidth - width - 16)
+  const top = Math.max(rect.top - 12, 16)
+  tip.value = { show: true, text, left, top }
+}
+
+function hideTip() {
+  tip.value = { ...tip.value, show: false }
+}
+
 function inventoryTurnoverTip(type) {
   if (type === 'raw') {
     return '来源表：fact_raw_material_inventory；周转率=本期领料净额÷平均库存额；周转天数=当期天数÷周转率'
@@ -108,8 +130,8 @@ const cards = computed(() => {
       key: 'total',
       label: '存货总额',
       value: Number(current.total || 0),
-      unit: '万',
-      formatter: fmtWan,
+      unit: unitLabel(),
+      formatter: money,
       source: '来源表：fact_raw_material_inventory + fact_semi_finished_inventory + fact_finished_goods_inventory',
       sub: `期间口径：${data.value.period || '--'} · 来源进销存月末库存`,
       inverse: true,
@@ -120,8 +142,8 @@ const cards = computed(() => {
       key: 'raw',
       label: '原材料库存',
       value: Number(current.raw || 0),
-      unit: '万',
-      formatter: fmtWan,
+      unit: unitLabel(),
+      formatter: money,
       source: inventoryTurnoverTip('raw'),
       inverse: true,
       mom: calcChange(current.raw, mom?.raw),
@@ -132,8 +154,8 @@ const cards = computed(() => {
       key: 'semi',
       label: '半成品库存',
       value: Number(current.semi || 0),
-      unit: '万',
-      formatter: fmtWan,
+      unit: unitLabel(),
+      formatter: money,
       source: inventoryTurnoverTip('semi'),
       inverse: true,
       mom: calcChange(current.semi, mom?.semi),
@@ -144,8 +166,8 @@ const cards = computed(() => {
       key: 'finished',
       label: '成品库存',
       value: Number(current.finished || 0),
-      unit: '万',
-      formatter: fmtWan,
+      unit: unitLabel(),
+      formatter: money,
       source: inventoryTurnoverTip('finished'),
       inverse: true,
       mom: calcChange(current.finished, mom?.finished),
@@ -239,9 +261,9 @@ function render() {
       chart.setOption({
         tooltip: {
           trigger: 'item',
-          formatter: (params) => `${params.name}<br/>金额：${fmtWan(params.value)}万<br/>占比：${params.percent}%`
+          formatter: (params) => `${params.name}<br/>金额：${money(params.value)}${unitLabel()}<br/>占比：${params.percent}%`
         },
-        legend: { bottom: 0, icon: 'circle', textStyle: { fontSize: 10, color: '#6f96a8' }, type: 'scroll' },
+        legend: { bottom: 0, icon: 'circle', textStyle: { fontSize: 10, color: '#74859f' }, type: 'scroll' },
         color: AGE_COLOR,
         series: [{
           type: 'pie',
@@ -271,6 +293,7 @@ async function load() {
 }
 
 watch(() => [props.period, props.warehouse], load)
+watch(() => props.unit, render)
 watch(() => [staleTypeFilter.value, staleWarehouseFilter.value, staleAgeFilter.value, stalePageSize.value, data.value], () => {
   stalePage.value = 1
 })
@@ -297,7 +320,7 @@ onBeforeUnmount(() => {
       <div v-for="card in cards" :key="card.key" class="kpi">
         <div class="lab lab-with-tip">
           <span>{{ card.label }}</span>
-          <span class="source-tip" :data-tip="card.source">i</span>
+          <span class="source-tip source-tip-managed" @mouseenter="showTip($event, card.source)" @mouseleave="hideTip" @focus="showTip($event, card.source)" @blur="hideTip">i</span>
         </div>
         <div class="val">
           {{ card.formatter(card.value) }}<small v-if="card.unit">{{ card.unit }}</small>
@@ -331,7 +354,7 @@ onBeforeUnmount(() => {
       <div v-for="type in AGE_TYPES" :key="type" class="card">
         <div class="card-head">
           <h3>{{ type }}库龄</h3>
-          <span class="source-tip" data-tip="来源表：fact_inventory_aging">i</span>
+          <span class="source-tip source-tip-managed" @mouseenter="showTip($event, '来源表：fact_inventory_aging')" @mouseleave="hideTip" @focus="showTip($event, '来源表：fact_inventory_aging')" @blur="hideTip">i</span>
         </div>
         <div class="hint">按账龄分段金额</div>
         <div class="chart sm" :ref="(el) => (els[type] = el)"></div>
@@ -341,7 +364,7 @@ onBeforeUnmount(() => {
               <i :style="{ background: ageColor(index) }"></i>
               {{ bucket.name }}
             </span>
-            <span class="age-breakdown-value">{{ fmtWan(bucket.value) }}万</span>
+            <span class="age-breakdown-value">{{ money(bucket.value) }}{{ unitLabel() }}</span>
             <span class="age-breakdown-ratio">{{ agingRatio(bucket, agingForType(type)) }}</span>
           </div>
         </div>
@@ -352,7 +375,7 @@ onBeforeUnmount(() => {
       <div class="stale-table-head">
         <div class="card-head">
           <h3>库龄明细</h3>
-          <span class="source-tip" data-tip="来源表：fact_inventory_aging">i</span>
+          <span class="source-tip source-tip-managed" @mouseenter="showTip($event, '来源表：fact_inventory_aging')" @mouseleave="hideTip" @focus="showTip($event, '来源表：fact_inventory_aging')" @blur="hideTip">i</span>
         </div>
         <div class="stale-filters">
           <label>
@@ -384,7 +407,7 @@ onBeforeUnmount(() => {
             <th>仓库</th>
             <th>库龄区间</th>
             <th>数量</th>
-            <th>库存金额(元)</th>
+            <th>库存金额({{ unitLabel() }})</th>
           </tr>
         </thead>
         <tbody>
@@ -395,7 +418,7 @@ onBeforeUnmount(() => {
             <td>{{ row.wh }}</td>
             <td>{{ row.displayAge }}</td>
             <td>{{ fmtNum(row.displayQty, 2) }}</td>
-            <td class="age-amount">{{ fmtNum(row.displayAmt, 2) }}</td>
+            <td class="age-amount">{{ money(row.displayAmt) }}</td>
           </tr>
           <tr v-if="!staleRows.length">
             <td colspan="7" class="muted" style="text-align: center">当前筛选下暂无库龄明细</td>
@@ -419,28 +442,39 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+    <Teleport to="body">
+      <div
+        v-if="tip.show"
+        class="source-tip-float"
+        :style="{ left: tip.left + 'px', top: tip.top + 'px' }"
+      >
+        {{ tip.text }}
+      </div>
+    </Teleport>
   </template>
 
   <div v-else class="loading">正在加载...</div>
 </template>
 
 <style scoped>
-.age-breakdown{display:flex;flex-direction:column;gap:8px;margin-top:12px;padding-top:12px;border-top:1px dashed #e5e2de}
-.age-breakdown-row{display:grid;grid-template-columns:minmax(92px,1fr) auto 52px;align-items:center;gap:10px;font-size:12px;color:#5f7f8f}
+.age-breakdown{display:flex;flex-direction:column;gap:8px;margin-top:12px;padding-top:12px;border-top:1px dashed #e5edf8}
+.age-breakdown-row{display:grid;grid-template-columns:minmax(92px,1fr) auto 52px;align-items:center;gap:10px;font-size:12px;color:#617793}
 .age-breakdown-name{display:flex;align-items:center;gap:7px;min-width:0;white-space:nowrap}
 .age-breakdown-name i{width:9px;height:9px;border-radius:50%;flex-shrink:0}
-.age-breakdown-value{font-weight:700;color:#0d5a78;text-align:right;white-space:nowrap}
-.age-breakdown-ratio{font-weight:700;color:#6f96a8;text-align:right;white-space:nowrap}
-.age-amount{font-weight:700;color:#0d5a78}
+.age-breakdown-value{font-weight:700;color:#182b47;text-align:right;white-space:nowrap}
+.age-breakdown-ratio{font-weight:700;color:#74859f;text-align:right;white-space:nowrap}
+.age-amount{font-weight:700;color:#182b47}
 .stale-table-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:8px}
 .stale-filters{display:flex;align-items:flex-end;justify-content:flex-end;gap:10px;flex-wrap:wrap}
-.stale-filters label{display:flex;flex-direction:column;gap:5px;font-size:12px;color:#6f96a8;font-weight:700}
+.stale-filters label{display:flex;flex-direction:column;gap:5px;font-size:12px;color:#74859f;font-weight:700}
 .stale-sel{min-width:132px;padding:8px 11px;font-size:13px}
-.stale-pager{display:flex;align-items:center;justify-content:space-between;gap:14px;padding-top:14px;color:#6f96a8;font-size:12px}
+.stale-pager{display:flex;align-items:center;justify-content:space-between;gap:14px;padding-top:14px;color:#74859f;font-size:12px}
 .stale-page-controls{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
 .stale-page-controls label{display:flex;align-items:center;gap:6px;font-weight:700}
 .stale-page-size{min-width:92px;padding:7px 10px;font-size:12px}
-.stale-page-index{font-weight:700;color:#0d5a78;white-space:nowrap}
+.stale-page-index{font-weight:700;color:#182b47;white-space:nowrap}
+.source-tip-managed::before,.source-tip-managed::after{display:none}
+.source-tip-float{position:fixed;z-index:9999;max-width:min(520px,calc(100vw - 32px));transform:translateY(-100%);padding:10px 12px;border-radius:9px;background:rgba(27,37,56,.97);color:#fff;font-size:12px;line-height:1.6;white-space:normal;word-break:break-word;box-shadow:0 12px 28px rgba(20,28,48,.22);pointer-events:none}
 @media (max-width: 900px){
   .stale-table-head{flex-direction:column}
   .stale-filters{width:100%;justify-content:flex-start}

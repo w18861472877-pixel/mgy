@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
-import { fmtNum, getDetailPreview, getDetailTables } from '../api'
+import { fmtNum, getDetailPreview, getDetailTables, importDetailTable } from '../api'
 
 defineProps({
   period: { type: String, default: 'all' },
@@ -17,6 +17,11 @@ const loadingPreview = ref(false)
 const error = ref('')
 const page = ref(1)
 const pageSize = 100
+const importFile = ref(null)
+const importInput = ref(null)
+const importBusy = ref(false)
+const importResult = ref(null)
+const importError = ref('')
 
 const filteredTables = computed(() => {
   const keyword = searchText.value.trim().toLowerCase()
@@ -42,6 +47,10 @@ function selectTable(name) {
   if (!name || selectedTable.value === name) return
   selectedTable.value = name
   page.value = 1
+  importFile.value = null
+  importResult.value = null
+  importError.value = ''
+  if (importInput.value) importInput.value.value = ''
 }
 
 function locateTable() {
@@ -82,6 +91,38 @@ function prevPage() {
 
 function nextPage() {
   if (page.value < totalPages.value) page.value += 1
+}
+
+function onImportFileChange(event) {
+  importResult.value = null
+  importError.value = ''
+  const file = event.target.files?.[0] || null
+  importFile.value = file
+  const tableFromFile = file?.name?.replace(/\.csv$/i, '')
+  if (tableFromFile && tables.value.some((item) => item.name === tableFromFile) && selectedTable.value !== tableFromFile) {
+    selectedTable.value = tableFromFile
+    page.value = 1
+  }
+}
+
+async function importCsv() {
+  if (!selectedTable.value || !importFile.value || importBusy.value) return
+  importBusy.value = true
+  importResult.value = null
+  importError.value = ''
+  error.value = ''
+  try {
+    const result = await importDetailTable(selectedTable.value, importFile.value, true)
+    importResult.value = result
+    page.value = 1
+    await loadTables()
+    await loadPreview()
+  } catch (e) {
+    const data = e?.response?.data
+    importError.value = data?.message || data?.detail || e.message
+  } finally {
+    importBusy.value = false
+  }
 }
 
 function displayCell(value) {
@@ -172,6 +213,29 @@ onMounted(loadTables)
               <button class="btn o sm" :disabled="page <= 1 || loadingPreview" @click="prevPage">上一页</button>
               <button class="btn o sm" :disabled="page >= totalPages || loadingPreview" @click="nextPage">下一页</button>
             </div>
+          </div>
+
+          <div class="detail-import-box">
+            <div class="detail-import-copy">
+              <b>CSV 覆盖导入</b>
+              <span>导入前会校验 CSV 表头与当前表字段一致，表头中的空格会自动兼容，文件名匹配表名时会自动定位对应表。</span>
+            </div>
+            <div class="detail-import-actions">
+              <label class="btn o sm detail-file-btn">
+                选择 CSV
+                <input ref="importInput" type="file" accept=".csv,text/csv" @change="onImportFileChange" />
+              </label>
+              <span class="detail-file-name" :title="importFile?.name || ''">
+                {{ importFile?.name || '未选择文件' }}
+              </span>
+              <button class="btn p sm" :disabled="!importFile || importBusy" @click="importCsv">
+                {{ importBusy ? '导入中...' : '覆盖导入' }}
+              </button>
+            </div>
+            <div v-if="importResult" class="detail-import-ok">
+              已导入 {{ selectedMeta.cnName || importResult.table }}：{{ fmtNum(importResult.rows || 0) }} 条，{{ importResult.columns }} 列。
+            </div>
+            <div v-if="importError" class="detail-import-err">{{ importError }}</div>
           </div>
 
           <div v-if="selectedMeta.comment" class="detail-comment">{{ selectedMeta.comment }}</div>

@@ -2,13 +2,31 @@ import axios from 'axios'
 
 export const api = axios.create({ baseURL: '/api', timeout: 30000 })
 
+export function getStoredUser() {
+  try {
+    const raw = localStorage.getItem('user')
+    if (!raw) return null
+    const user = JSON.parse(raw)
+    return user && typeof user === 'object' ? user : null
+  } catch {
+    localStorage.removeItem('user')
+    return null
+  }
+}
+
+function authHeaders() {
+  const user = getStoredUser()
+  return user
+    ? {
+        'X-User': encodeURIComponent(user.username || 'admin'),
+        'X-Role': encodeURIComponent(user.role || 'admin')
+      }
+    : {}
+}
+
 // 每次请求自动注入当前用户信息（X-User / X-Role），后端据此鉴权
 api.interceptors.request.use(config => {
-  const user = JSON.parse(localStorage.getItem('user') || 'null')
-  if (user) {
-    config.headers['X-User'] = user.username || 'admin'
-    config.headers['X-Role'] = user.role || 'admin'
-  }
+  Object.assign(config.headers, authHeaders())
   return config
 })
 
@@ -18,10 +36,20 @@ export const getOverview = (period, company) => api.get('/overview', { params: {
 export const getDetailTables = () => api.get('/detail/tables').then(r => r.data)
 export const getDetailPreview = (table, page = 1, pageSize = 100) =>
   api.get('/detail/preview', { params: { table, page, pageSize } }).then(r => r.data)
+export const importDetailTable = (table, file, overwrite = true) => {
+  const form = new FormData()
+  form.append('table', table)
+  form.append('overwrite', String(overwrite))
+  form.append('file', file)
+  return api.post('/detail/import', form, { timeout: 180000 }).then(r => r.data)
+}
 export const getWarehouses = () => api.get('/inventory/warehouses').then(r => r.data)
 export const getInventory = (period, wh) => api.get('/inventory2', { params: { period, wh } }).then(r => r.data)
 export const getCvp = (period, company) => api.get('/cvp', { params: { period, company } }).then(r => r.data)
 export const getProduction = (period) => api.get('/production', { params: { period } }).then(r => r.data)
+export const getOutsourcingPayment = (period, includeDetails = false) =>
+  api.get('/outsourcing-payment', { params: { period, includeDetails } }).then(r => r.data)
+export const getCashFlow = (period, company) => api.get('/cashflow', { params: { period, company } }).then(r => r.data)
 
 export const aiAnalyze = (question, period, company) => api.post('/ai/analyze', { question, period, company }).then(r => r.data)
 export const getConversations = () => api.get('/ai/conversations').then(r => r.data)
@@ -88,7 +116,7 @@ export const setLlmRole = (id, role) => api.post(`/llm/${id}/role`, { role }).th
 export async function aiStream(question, period, company, convId, { onMeta, onDelta, onTool, onReasoning, onSubagents, onSubDone, signal } = {}) {
   const resp = await fetch('/api/ai/stream', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ question, period, company, convId }),
     signal
   })
@@ -123,7 +151,7 @@ export async function aiStream(question, period, company, convId, { onMeta, onDe
 export async function aiDesign(payload, { onMeta, onDelta, onError, signal } = {}) {
   const resp = await fetch('/api/ai/design', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify(payload),
     signal
   })
@@ -153,5 +181,9 @@ export async function aiDesign(payload, { onMeta, onDelta, onError, signal } = {
 // 格式化
 export const wan = (v) => (Number(v || 0) / 10000)
 export const fmtWan = (v) => wan(v).toLocaleString('zh-CN', { maximumFractionDigits: 1 })
+export const moneyScale = (unit = 'wan') => unit === 'yuan' ? 1 : 10000
+export const moneyUnit = (unit = 'wan') => unit === 'yuan' ? '元' : '万'
+export const fmtMoney = (v, unit = 'wan', digits = unit === 'yuan' ? 0 : 1) =>
+  (Number(v || 0) / moneyScale(unit)).toLocaleString('zh-CN', { maximumFractionDigits: digits })
 export const fmtPct = (v) => (Number(v || 0) * 100).toFixed(1) + '%'
 export const fmtNum = (v, d = 0) => Number(v || 0).toLocaleString('zh-CN', { maximumFractionDigits: d })

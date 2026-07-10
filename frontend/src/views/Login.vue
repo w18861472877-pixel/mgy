@@ -66,8 +66,8 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; background: linear-gradient(135deg, #1b2538, #243150); padding: 20px; }
-.login-card { width: 380px; max-width: 92vw; background: #fff; border-radius: 16px; padding: 30px 32px; box-shadow: 0 24px 70px rgba(0, 0, 0, .35); }
+.login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; background: linear-gradient(135deg, #f8fbff, #eaf3ff); padding: 20px; }
+.login-card { width: 380px; max-width: 92vw; background: #fff; border: 1px solid var(--line); border-radius: 16px; padding: 30px 32px; box-shadow: 0 24px 70px rgba(47, 111, 237, .16); }
 .login-brand { display: flex; align-items: center; gap: 9px; font-size: 17px; font-weight: 700; color: var(--text); }
 .login-brand .dot { width: 11px; height: 11px; border-radius: 3px; background: var(--gold); }
 .login-brand small { display: block; font-size: 11px; color: var(--mut); font-weight: 400; margin-top: 2px; }
@@ -77,6 +77,6 @@ onMounted(async () => {
 .acct { display: flex; align-items: center; gap: 11px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; cursor: pointer; transition: .15s; }
 .acct:hover { border-color: #c9d6f5; background: #fafbfe; }
 .acct.on { border-color: var(--accent); box-shadow: 0 0 0 2px #e3edff; }
-.acct .ava { width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #2f6fed, #1f8a80); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 13px; flex-shrink: 0; }
+.acct .ava { width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #2f6fed, #65a8ff); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 13px; flex-shrink: 0; }
 .login-err { background: #fdecec; color: var(--down); font-size: 12px; padding: 8px 11px; border-radius: 8px; margin-top: 10px; }
 </style>

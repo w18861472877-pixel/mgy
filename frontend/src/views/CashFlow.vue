@@ -1,0 +1,330 @@
+<script setup>
+import { computed, onMounted, ref, watch } from 'vue'
+import { fmtMoney, fmtNum, fmtPct, getCashFlow, moneyUnit } from '../api'
+
+const props = defineProps({
+  period: { type: String, default: 'all' },
+  company: { type: String, default: 'all' },
+  unit: { type: String, default: 'wan' }
+})
+
+const data = ref(null)
+const error = ref('')
+const expandedCategories = ref({})
+const detailMonth = ref('all')
+const detailCompany = ref('all')
+const detailCategory = ref('all')
+const detailPage = ref(1)
+const detailPageSize = ref(20)
+
+const DETAIL_PAGE_SIZES = [20, 30, 50, 100]
+
+const maxOutflow = computed(() => {
+  const rows = data.value?.categories || []
+  return [...rows].sort((a, b) => Number(b.payment || 0) - Number(a.payment || 0))[0]
+})
+
+const bestNetItem = computed(() => {
+  const rows = data.value?.items || []
+  return [...rows].sort((a, b) => Number(b.net || 0) - Number(a.net || 0))[0]
+})
+
+const cashflowGroups = computed(() => {
+  const itemMap = new Map()
+  for (const item of data.value?.items || []) {
+    if (!itemMap.has(item.category)) itemMap.set(item.category, [])
+    itemMap.get(item.category).push(item)
+  }
+  return (data.value?.categories || []).map((category) => ({
+    ...category,
+    items: itemMap.get(category.name) || []
+  })).filter((category) => category.items.length || Number(category.income || 0) || Number(category.payment || 0))
+})
+
+const detailMonthOptions = computed(() => uniqueOptions((data.value?.rows || []).map((row) => normalizeMonth(row.month))))
+const detailCompanyOptions = computed(() => uniqueOptions((data.value?.rows || []).map((row) => row.company)))
+const detailCategoryOptions = computed(() => uniqueOptions((data.value?.rows || []).map((row) => row.category)))
+
+const filteredDetailRows = computed(() => {
+  return (data.value?.rows || []).filter((row) => {
+    const monthMatched = detailMonth.value === 'all' || normalizeMonth(row.month) === detailMonth.value
+    const companyMatched = detailCompany.value === 'all' || row.company === detailCompany.value
+    const categoryMatched = detailCategory.value === 'all' || row.category === detailCategory.value
+    return monthMatched && companyMatched && categoryMatched
+  })
+})
+
+const detailTotalPages = computed(() => Math.max(1, Math.ceil(filteredDetailRows.value.length / detailPageSize.value)))
+const pagedDetailRows = computed(() => {
+  const start = (detailPage.value - 1) * detailPageSize.value
+  return filteredDetailRows.value.slice(start, start + detailPageSize.value)
+})
+const detailPageStart = computed(() => filteredDetailRows.value.length ? (detailPage.value - 1) * detailPageSize.value + 1 : 0)
+const detailPageEnd = computed(() => Math.min(detailPage.value * detailPageSize.value, filteredDetailRows.value.length))
+
+function normalizeMonth(value) {
+  const text = String(value || '').trim()
+  if (/^\d{6}$/.test(text)) return `${text.slice(0, 4)}-${text.slice(4, 6)}`
+  return text.slice(0, 7)
+}
+
+function uniqueOptions(values) {
+  return [...new Set(values.map((value) => String(value || '').trim()).filter(Boolean))].sort()
+}
+
+function money(value) {
+  return fmtMoney(value, props.unit)
+}
+
+function unitLabel() {
+  return moneyUnit(props.unit)
+}
+
+function signedMoney(value) {
+  const n = Number(value || 0)
+  const sign = n > 0 ? '+' : ''
+  return sign + money(n)
+}
+
+function toggleCategory(name) {
+  expandedCategories.value = {
+    ...expandedCategories.value,
+    [name]: expandedCategories.value[name] === false
+  }
+}
+
+function isCategoryOpen(name) {
+  return expandedCategories.value[name] !== false
+}
+
+function prevDetailPage() {
+  if (detailPage.value > 1) detailPage.value -= 1
+}
+
+function nextDetailPage() {
+  if (detailPage.value < detailTotalPages.value) detailPage.value += 1
+}
+
+async function load() {
+  try {
+    error.value = ''
+    data.value = await getCashFlow(props.period, props.company)
+    expandedCategories.value = Object.fromEntries((data.value.categories || []).map((category) => [category.name, true]))
+  } catch (e) {
+    error.value = '加载失败：' + (e?.response?.data?.detail || e.message)
+  }
+}
+
+onMounted(() => {
+  load()
+})
+
+watch(() => [props.period, props.company], load)
+watch([detailMonth, detailCompany, detailCategory, detailPageSize], () => {
+  detailPage.value = 1
+})
+watch(detailTotalPages, (total) => {
+  if (detailPage.value > total) detailPage.value = total
+})
+</script>
+
+<template>
+  <div v-if="error" class="err">{{ error }}</div>
+  <template v-if="data">
+    <div class="cashflow-page">
+      <section class="cashflow-title">
+        <div>
+          <h2>现金流量分析</h2>
+          <p>资金流入、流出、净现金流与现金结构</p>
+        </div>
+        <div class="cashflow-badge">{{ data.summary.rows }} 笔流水</div>
+      </section>
+
+      <div class="kpis">
+        <div class="kpi">
+          <div class="lab">净现金流</div>
+          <div class="val" :class="data.summary.net >= 0 ? 'pos' : 'neg'">{{ signedMoney(data.summary.net) }}<small>{{ unitLabel() }}</small></div>
+          <div class="sub">现金流入 - 现金流出</div>
+        </div>
+        <div class="kpi">
+          <div class="lab">现金流入</div>
+          <div class="val">{{ money(data.summary.income) }}<small>{{ unitLabel() }}</small></div>
+          <div class="sub">收款及其他流入合计</div>
+        </div>
+        <div class="kpi">
+          <div class="lab">现金流出</div>
+          <div class="val">{{ money(data.summary.payment) }}<small>{{ unitLabel() }}</small></div>
+          <div class="sub">付款及其他流出合计</div>
+        </div>
+        <div class="kpi">
+          <div class="lab">收付比</div>
+          <div class="val">{{ fmtPct(data.summary.receiptPaymentRatio) }}</div>
+          <span class="chip" :class="data.summary.receiptPaymentRatio >= 1 ? 'u' : 'd'">{{ data.summary.receiptPaymentRatio >= 1 ? '流入覆盖' : '流出承压' }}</span>
+        </div>
+        <div class="kpi">
+          <div class="lab">经营净现金流</div>
+          <div class="val" :class="data.summary.operatingNet >= 0 ? 'pos' : 'neg'">{{ signedMoney(data.summary.operatingNet) }}<small>{{ unitLabel() }}</small></div>
+          <div class="sub">现金流量大类含“经营”</div>
+        </div>
+        <div class="kpi">
+          <div class="lab">主要流出类别</div>
+          <div class="val cashflow-text">{{ maxOutflow?.name || '-' }}</div>
+          <div class="sub">流出 {{ money(maxOutflow?.payment || 0) }} {{ unitLabel() }}</div>
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="card">
+          <h3>现金流项目 Top</h3>
+          <div class="hint">类别为主目录，展开后查看其下现金流项目</div>
+          <table class="cashflow-tree-table">
+            <thead>
+              <tr><th>类别 / 项目</th><th>流入({{ unitLabel() }})</th><th>流出({{ unitLabel() }})</th><th>净额({{ unitLabel() }})</th></tr>
+            </thead>
+            <tbody>
+              <template v-for="group in cashflowGroups" :key="group.name">
+                <tr class="cashflow-tree-parent" @click="toggleCategory(group.name)">
+                  <td>
+                    <button class="row-toggle" :class="{ closed: !isCategoryOpen(group.name) }" type="button">⌃</button>
+                    <strong>{{ group.name }}</strong>
+                    <span class="cashflow-count">{{ group.items.length }} 项</span>
+                  </td>
+                  <td>{{ money(group.income) }}</td>
+                  <td>{{ money(group.payment) }}</td>
+                  <td :class="group.net >= 0 ? 'pos' : 'neg'">{{ signedMoney(group.net) }}</td>
+                </tr>
+                <tr
+                  v-for="item in group.items"
+                  v-show="isCategoryOpen(group.name)"
+                  :key="group.name + item.name"
+                  class="cashflow-tree-child"
+                >
+                  <td><span class="cashflow-branch"></span>{{ item.name }}</td>
+                  <td>{{ money(item.income) }}</td>
+                  <td>{{ money(item.payment) }}</td>
+                  <td :class="item.net >= 0 ? 'pos' : 'neg'">{{ signedMoney(item.net) }}</td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+          <div v-if="bestNetItem" class="cashflow-note">
+            净流入贡献最高：{{ bestNetItem.name }}，{{ signedMoney(bestNetItem.net) }} {{ unitLabel() }}。
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="cashflow-detail-head">
+          <div>
+            <h3>现金流量表</h3>
+            <div class="hint">按明细筛选查看现金流水</div>
+          </div>
+          <div class="cashflow-detail-filters">
+            <label>
+              <span>月份</span>
+              <select v-model="detailMonth" class="sel cashflow-detail-sel">
+                <option value="all">全部</option>
+                <option v-for="month in detailMonthOptions" :key="month" :value="month">{{ month }}</option>
+              </select>
+            </label>
+            <label>
+              <span>公司</span>
+              <select v-model="detailCompany" class="sel cashflow-detail-sel">
+                <option value="all">全部</option>
+                <option v-for="company in detailCompanyOptions" :key="company" :value="company">{{ company }}</option>
+              </select>
+            </label>
+            <label>
+              <span>大类</span>
+              <select v-model="detailCategory" class="sel cashflow-detail-sel">
+                <option value="all">全部</option>
+                <option v-for="category in detailCategoryOptions" :key="category" :value="category">{{ category }}</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div class="cashflow-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>月份</th><th>公司</th><th>大类</th><th>明细</th><th>对方账户</th><th>摘要</th><th>流入({{ unitLabel() }})</th><th>流出({{ unitLabel() }})</th><th>净额({{ unitLabel() }})</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(row, i) in pagedDetailRows" :key="`${row.month}-${row.company}-${row.category}-${row.item}-${i}`">
+                <td>{{ row.month }}</td>
+                <td>{{ row.company }}</td>
+                <td>{{ row.category }}</td>
+                <td>{{ row.item }}</td>
+                <td>{{ row.counterparty || '-' }}</td>
+                <td class="cashflow-summary">{{ row.summary || '-' }}</td>
+                <td>{{ money(row.income) }}</td>
+                <td>{{ money(row.payment) }}</td>
+                <td :class="row.net >= 0 ? 'pos' : 'neg'">{{ signedMoney(row.net) }}</td>
+              </tr>
+              <tr v-if="!pagedDetailRows.length">
+                <td colspan="9" class="cashflow-empty">暂无匹配流水</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="cashflow-pager">
+          <div>显示 {{ detailPageStart }}-{{ detailPageEnd }} / 共 {{ filteredDetailRows.length }} 条</div>
+          <div class="cashflow-page-controls">
+            <label>
+              <span>每页</span>
+              <select v-model.number="detailPageSize" class="sel cashflow-page-size">
+                <option v-for="size in DETAIL_PAGE_SIZES" :key="size" :value="size">{{ size }} 行</option>
+              </select>
+            </label>
+            <button class="btn o sm" type="button" :disabled="detailPage <= 1" @click="prevDetailPage">上一页</button>
+            <span class="cashflow-page-index">第 {{ detailPage }} / {{ detailTotalPages }} 页</span>
+            <button class="btn o sm" type="button" :disabled="detailPage >= detailTotalPages" @click="nextDetailPage">下一页</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </template>
+  <div v-else class="loading">正在加载...</div>
+</template>
+
+<style scoped>
+.cashflow-page{display:flex;flex-direction:column;gap:16px}
+.cashflow-title{display:flex;align-items:flex-end;justify-content:space-between;gap:16px}
+.cashflow-title h2{font-size:28px;line-height:1.1;margin-bottom:6px}
+.cashflow-title p{font-size:13px;color:var(--mut)}
+.cashflow-badge{border:1px solid var(--line);background:rgba(255,255,255,.82);border-radius:999px;padding:8px 13px;color:var(--mut);font-size:12px;font-weight:700;white-space:nowrap}
+.cashflow-text{font-size:22px;line-height:1.2;letter-spacing:0}
+.cashflow-note{margin-top:12px;padding:10px 12px;border-radius:10px;background:#f3f8ff;color:#58708e;font-size:12px}
+.cashflow-tree-table th:first-child,.cashflow-tree-table td:first-child{text-align:left}
+.cashflow-tree-parent{background:#f3f8ff;cursor:pointer}
+.cashflow-tree-parent:hover{background:#eaf3ff}
+.cashflow-tree-parent td{font-weight:800;border-top:1px solid #dce8f8}
+.cashflow-tree-parent .row-toggle{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;margin-right:8px;border-radius:6px;background:#fff;border:1px solid #dce8f8;color:var(--accent);transition:transform .16s}
+.cashflow-tree-parent .row-toggle.closed{transform:rotate(180deg)}
+.cashflow-count{display:inline-flex;margin-left:8px;padding:2px 7px;border-radius:999px;background:#eaf3ff;color:#74859f;font-size:11px;font-weight:700}
+.cashflow-tree-child td:first-child{padding-left:38px;color:#2f5f9f}
+.cashflow-tree-child:hover{background:#f8fbff}
+.cashflow-branch{display:inline-block;width:16px;height:12px;margin-right:8px;border-left:1px solid #b8d4ff;border-bottom:1px solid #b8d4ff;border-bottom-left-radius:5px;vertical-align:2px}
+.cashflow-detail-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:8px}
+.cashflow-detail-filters{display:flex;align-items:flex-end;justify-content:flex-end;gap:10px;flex-wrap:wrap}
+.cashflow-detail-filters label{display:flex;flex-direction:column;gap:5px;font-size:12px;color:#74859f;font-weight:700}
+.cashflow-detail-sel{min-width:132px;padding:8px 11px;font-size:13px}
+.cashflow-table-wrap{overflow:auto;max-height:430px}
+.cashflow-table-wrap table{min-width:1180px}
+.cashflow-table-wrap th{position:sticky;top:0;z-index:1}
+.cashflow-summary{max-width:360px;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#52647d}
+.cashflow-empty{text-align:center!important;color:#7f8fa8;padding:24px 12px!important}
+.cashflow-pager{display:flex;align-items:center;justify-content:space-between;gap:14px;padding-top:14px;color:#74859f;font-size:12px}
+.cashflow-page-controls{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.cashflow-page-controls label{display:flex;align-items:center;gap:6px;font-weight:700}
+.cashflow-page-size{min-width:92px;padding:7px 10px;font-size:12px}
+.cashflow-page-index{font-weight:700;color:#182b47;white-space:nowrap}
+@media (max-width: 900px){
+  .cashflow-title{align-items:flex-start;flex-direction:column}
+  .cashflow-detail-head{flex-direction:column}
+  .cashflow-detail-filters{width:100%;justify-content:flex-start}
+  .cashflow-pager{align-items:flex-start;flex-direction:column}
+  .cashflow-page-controls{justify-content:flex-start}
+}
+</style>

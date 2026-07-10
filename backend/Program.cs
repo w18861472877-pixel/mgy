@@ -22,24 +22,35 @@ var connStr = builder.Configuration.GetConnectionString("Pg")
 var skillDir = builder.Configuration["Skill:Path"] ?? @"d:\mgy\mfg-cost-data";
 // 设计技能(slide-skill)：B(设计)角色专用，运行时按需读取，仅注入给设计AI，不给分析AI
 var designSkillFile = builder.Configuration["Design:SkillFile"] ?? @"d:\mgy\slide-skill.md";
+Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
 var app = builder.Build();
 app.UseCors();
 
-// 轻量鉴权模拟：从请求头 X-User / X-Role 读取当前用户（前端 localStorage 注入），无头时默认 admin
+// 轻量鉴权：从请求头 X-User / X-Role 读取当前用户（前端 localStorage 注入）。
+// 未登录请求保持匿名；“财务总监”兼容预算引擎内部使用的 admin 角色。
 app.Use(async (ctx, next) =>
 {
-    var user = ctx.Request.Headers["X-User"].FirstOrDefault();
-    var role = ctx.Request.Headers["X-Role"].FirstOrDefault();
+    static string? DecodeHeader(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        try { return Uri.UnescapeDataString(value); }
+        catch (UriFormatException) { return value; }
+    }
+
+    var user = DecodeHeader(ctx.Request.Headers["X-User"].FirstOrDefault());
+    var role = DecodeHeader(ctx.Request.Headers["X-Role"].FirstOrDefault());
     if (!string.IsNullOrEmpty(user))
     {
         var identity = new GenericIdentity(user);
-        ctx.User = new GenericPrincipal(identity, new[] { role ?? "admin" });
+        var roles = role == "财务总监"
+            ? new[] { role, "admin" }
+            : string.IsNullOrWhiteSpace(role) ? Array.Empty<string>() : new[] { role };
+        ctx.User = new GenericPrincipal(identity, roles);
     }
     else
     {
-        var identity = new GenericIdentity("admin");
-        ctx.User = new GenericPrincipal(identity, new[] { "admin" });
+        ctx.User = new GenericPrincipal(new GenericIdentity(""), Array.Empty<string>());
     }
     await next();
 });
@@ -50,6 +61,17 @@ var httpRaw = new HttpClient { Timeout = Timeout.InfiniteTimeSpan }; // 原生�
 using (var initDb = Db())
     try
     {
+        await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS llm_config(
+            id serial PRIMARY KEY,
+            provider text NOT NULL DEFAULT '',
+            model text NOT NULL DEFAULT '',
+            base_url text NOT NULL DEFAULT '',
+            api_key text NOT NULL DEFAULT '',
+            is_default boolean NOT NULL DEFAULT false,
+            enabled boolean NOT NULL DEFAULT false,
+            status text NOT NULL DEFAULT '未测试',
+            created_at timestamp DEFAULT now()
+        )");
         await initDb.ExecuteAsync("ALTER TABLE llm_config ADD COLUMN IF NOT EXISTS enabled boolean NOT NULL DEFAULT false");
         // 多角色模型：分析角色(A) / 设计角色(B) 可各自指向不同模型服务商
         await initDb.ExecuteAsync("ALTER TABLE llm_config ADD COLUMN IF NOT EXISTS is_analyst boolean NOT NULL DEFAULT false");
@@ -105,7 +127,10 @@ using (var initDb = Db())
             id serial PRIMARY KEY, session_id int NOT NULL, role text NOT NULL, content text,
             created_at timestamp DEFAULT now())");
     }
-    catch { }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"[startup migration] {ex}");
+    }
 
 // ── 装配共享状态 + 启动种子模板 ──
 var state = AppState.Build(app);
@@ -119,8 +144,18 @@ static string NormPeriod(string? p)
 static string Where(string period, string col)
 {
     if (period == "all") return "1=1";
-    int n = period.Length == 4 ? 4 : 7;
-    return $"substring(\"{col}\",1,{n})='{period}'";
+    var q = QuoteIdent(col);
+    if (period.Length == 4) return $"substring({q},1,4)='{period}'";
+    return $"{YmExpr(col)}='{period}'";
+}
+static string YmExpr(string col)
+{
+    var q = QuoteIdent(col);
+    return $@"CASE
+        WHEN {q} ~ '^\d{{6}}$' THEN substring({q},1,4)||'-'||substring({q},5,2)
+        WHEN {q} ~ '^\d{{4}}-\d{{1,2}}(-\d{{1,2}})?$' THEN to_char(to_date(CASE WHEN {q} ~ '^\d{{4}}-\d{{1,2}}$' THEN {q}||'-01' ELSE {q} END, 'YYYY-MM-DD'), 'YYYY-MM')
+        ELSE substring({q},1,7)
+    END";
 }
 static string NormCompany(string? c) => string.IsNullOrWhiteSpace(c) || c == "all" ? "all" : c.Trim();
 // 公司过滤片段：返回 " AND \"公司\"='X'"（单引号转义防注入），全部时返回空
@@ -137,15 +172,15 @@ app.MapGet("/api/overview/periods", async () =>
 {
     using var db = Db();
     // 取所有事实表日期列的并集，覆盖完整数据区间（销售只到 2026-04，但费用等到 2026-12）
-    return Results.Ok(await db.QueryAsync<string>(@"
+    return Results.Ok(await db.QueryAsync<string>($@"
         SELECT DISTINCT ym FROM (
-            SELECT substring(""订单时间"",1,7) ym FROM fact_sales WHERE ""订单时间"" IS NOT NULL
-            UNION SELECT substring(""月份"",1,7) FROM fact_expense WHERE ""月份"" IS NOT NULL
-            UNION SELECT substring(""日期"",1,7) FROM fact_finished_goods_receipt WHERE ""日期"" IS NOT NULL
-            UNION SELECT substring(""日期"",1,7) FROM fact_semi_finished_receipt WHERE ""日期"" IS NOT NULL
-            UNION SELECT substring(""验收/退货日"",1,7) FROM fact_outsourcing_receipt WHERE ""验收/退货日"" IS NOT NULL
-            UNION SELECT substring(""月份"",1,7) FROM fact_payroll WHERE ""月份"" IS NOT NULL
-        ) t WHERE ym ~ '^\d{4}-\d{2}$' ORDER BY ym DESC"));
+            SELECT {YmExpr("订单时间")} ym FROM fact_sales WHERE ""订单时间"" IS NOT NULL
+            UNION SELECT {YmExpr("月份")} FROM fact_expense WHERE ""月份"" IS NOT NULL
+            UNION SELECT {YmExpr("日期")} FROM fact_finished_goods_receipt WHERE ""日期"" IS NOT NULL
+            UNION SELECT {YmExpr("日期")} FROM fact_semi_finished_receipt WHERE ""日期"" IS NOT NULL
+            UNION SELECT {YmExpr("验收/退货日")} FROM fact_outsourcing_receipt WHERE ""验收/退货日"" IS NOT NULL
+            UNION SELECT {YmExpr("月份")} FROM fact_payroll WHERE ""月份"" IS NOT NULL
+        ) t WHERE ym ~ '^\d{{4}}-\d{{2}}$' ORDER BY ym DESC"));
 });
 // 公司/事业部切片器选项（取实际有数据的公司）
 app.MapGet("/api/overview/companies", async () =>
@@ -153,12 +188,45 @@ app.MapGet("/api/overview/companies", async () =>
     using var db = Db();
     return Results.Ok(await db.QueryAsync<string>(@"
         SELECT DISTINCT c FROM (
-            SELECT ""公司"" c FROM fact_sales WHERE COALESCE(""公司"",'')<>''
+            SELECT ""公司"" c FROM dim_company WHERE COALESCE(""公司"",'')<>''
+            UNION SELECT ""公司"" FROM fact_sales WHERE COALESCE(""公司"",'')<>''
             UNION SELECT ""公司"" FROM fact_expense WHERE COALESCE(""公司"",'')<>''
+            UNION SELECT ""公司"" FROM fact_cash_flow WHERE COALESCE(""公司"",'')<>''
         ) t ORDER BY c"));
 });
 
 static string QuoteIdent(string ident) => "\"" + (ident ?? "").Replace("\"", "\"\"") + "\"";
+static string CashAmount(string col) => $"NULLIF(regexp_replace(COALESCE({QuoteIdent(col)}::text,''), ',', '', 'g'), '')::numeric";
+static string NormalizeCsvColumnName(string name) => Regex.Replace((name ?? "").Trim().TrimStart('\uFEFF'), @"\s+", "");
+static string DecodeCsvBytes(byte[] bytes)
+{
+    try { return new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true).GetString(bytes); }
+    catch (DecoderFallbackException) { return Encoding.GetEncoding("GB18030").GetString(bytes); }
+}
+static List<string> ParseCsvLine(string line)
+{
+    var result = new List<string>();
+    var cell = new StringBuilder();
+    var quoted = false;
+    for (var i = 0; i < line.Length; i++)
+    {
+        var ch = line[i];
+        if (quoted)
+        {
+            if (ch == '"' && i + 1 < line.Length && line[i + 1] == '"') { cell.Append('"'); i++; }
+            else if (ch == '"') quoted = false;
+            else cell.Append(ch);
+        }
+        else
+        {
+            if (ch == '"') quoted = true;
+            else if (ch == ',') { result.Add(cell.ToString()); cell.Clear(); }
+            else cell.Append(ch);
+        }
+    }
+    result.Add(cell.ToString());
+    return result;
+}
 static string TableCnName(string table) => table switch
 {
     "fact_sales" => "销售明细",
@@ -182,6 +250,8 @@ static string TableCnName(string table) => table switch
     "dim_standard_hours" => "半成品单位工时",
     "dim_outsourcing_price" => "委外工艺单价",
     "dim_outsourcing_weight" => "委外子件重量",
+    "dim_expense_structure" => "费用结构",
+    "app_metric_target" => "经营指标目标",
     "app_budget" => "预算",
     "app_user" => "账号",
     "ai_conversation" => "AI会话",
@@ -206,6 +276,12 @@ static string TableCategory(string table) =>
     table.StartsWith("llm_", StringComparison.OrdinalIgnoreCase) ? "配置表" :
     "其他";
 
+// 明细查询和覆盖导入只面向原始业务数据。应用、账号、AI、预算和模型配置表
+// 必须通过各自的专用接口维护，避免泄露密码/API Key 或误清空系统配置。
+static bool IsDetailDataTable(string table) =>
+    table.StartsWith("fact_", StringComparison.OrdinalIgnoreCase) ||
+    table.StartsWith("dim_", StringComparison.OrdinalIgnoreCase);
+
 app.MapGet("/api/detail/tables", async () =>
 {
     using var db = Db();
@@ -222,7 +298,9 @@ app.MapGet("/api/detail/tables", async () =>
         LEFT JOIN information_schema.columns cols
             ON cols.table_schema = t.table_schema
            AND cols.table_name = t.table_name
-        WHERE t.table_schema = 'public' AND t.table_type = 'BASE TABLE'
+        WHERE t.table_schema = 'public'
+          AND t.table_type = 'BASE TABLE'
+          AND (t.table_name LIKE 'fact\_%' ESCAPE '\' OR t.table_name LIKE 'dim\_%' ESCAPE '\')
         GROUP BY t.table_name, c.oid, s.n_live_tup, c.reltuples
         ORDER BY
             CASE
@@ -257,6 +335,7 @@ app.MapGet("/api/detail/tables", async () =>
 app.MapGet("/api/detail/preview", async (string table, int? page, int? pageSize) =>
 {
     if (string.IsNullOrWhiteSpace(table)) return Results.BadRequest(new { message = "请选择数据表" });
+    if (!IsDetailDataTable(table)) return Results.NotFound(new { message = $"未找到可查询的数据表：{table}" });
 
     using var db = Db();
     var publicTables = (await db.QueryAsync<string>(@"
@@ -299,7 +378,161 @@ app.MapGet("/api/detail/preview", async (string table, int? page, int? pageSize)
     });
 });
 
+app.MapPost("/api/detail/import", async (HttpContext ctx) =>
+{
+    try
+    {
+        if (!ctx.User.IsInRole("admin") && !ctx.User.IsInRole("成本会计"))
+            return Results.Json(new { message = "无权覆盖导入数据" }, statusCode: 403);
+        var form = await ctx.Request.ReadFormAsync();
+        var table = form["table"].FirstOrDefault()?.Trim();
+        var overwrite = string.Equals(form["overwrite"].FirstOrDefault(), "true", StringComparison.OrdinalIgnoreCase);
+        var file = form.Files.GetFile("file");
+
+        if (string.IsNullOrWhiteSpace(table)) return Results.BadRequest(new { message = "请选择目标数据表" });
+        if (!IsDetailDataTable(table)) return Results.BadRequest(new { message = "仅允许导入事实表和维度表" });
+        if (!overwrite) return Results.BadRequest(new { message = "请确认覆盖导入" });
+        if (file == null || file.Length == 0) return Results.BadRequest(new { message = "请选择要导入的 CSV 文件" });
+        if (!file.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
+            return Results.BadRequest(new { message = "当前仅支持 CSV 文件导入" });
+        if (file.Length > 50L * 1024 * 1024)
+            return Results.BadRequest(new { message = "CSV 文件不能超过 50 MB" });
+
+        using var db = Db();
+        await db.OpenAsync();
+
+        var tableExists = await db.ExecuteScalarAsync<int>(@"
+            SELECT COUNT(*)
+            FROM information_schema.tables
+            WHERE table_schema='public' AND table_type='BASE TABLE' AND table_name=@table", new { table });
+        if (tableExists == 0) return Results.NotFound(new { message = $"未找到数据表：{table}" });
+
+        var columns = (await db.QueryAsync<string>(@"
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema='public' AND table_name=@table
+            ORDER BY ordinal_position", new { table })).ToList();
+        if (columns.Count == 0) return Results.BadRequest(new { message = $"数据表 {table} 没有可导入字段" });
+
+        byte[] fileBytes;
+        await using (var upload = file.OpenReadStream())
+        await using (var ms = new MemoryStream())
+        {
+            await upload.CopyToAsync(ms);
+            fileBytes = ms.ToArray();
+        }
+        var csvText = DecodeCsvBytes(fileBytes);
+        if (string.IsNullOrWhiteSpace(csvText)) return Results.BadRequest(new { message = "CSV 文件内容为空" });
+
+        var firstLineEnd = csvText.IndexOfAny(new[] { '\r', '\n' });
+        var headerLine = (firstLineEnd >= 0 ? csvText[..firstLineEnd] : csvText).TrimStart('\uFEFF');
+        var csvColumns = ParseCsvLine(headerLine);
+        var normalizedCsvColumns = csvColumns.Select(NormalizeCsvColumnName).ToList();
+        var normalizedColumns = columns.Select(NormalizeCsvColumnName).ToList();
+        if (normalizedCsvColumns.Count != normalizedColumns.Count || normalizedCsvColumns.Where((name, index) => name != normalizedColumns[index]).Any())
+        {
+            return Results.BadRequest(new
+            {
+                message = "CSV 表头和目标表字段不一致，请确认选择了正确的数据表",
+                expected = columns,
+                actual = csvColumns,
+                normalizedActual = normalizedCsvColumns
+            });
+        }
+
+        await using var tx = await db.BeginTransactionAsync();
+        await db.ExecuteAsync($"TRUNCATE TABLE {QuoteIdent(table)}", transaction: tx);
+        var quotedColumns = string.Join(",", columns.Select(QuoteIdent));
+        await using (var writer = await db.BeginTextImportAsync(
+            $"COPY {QuoteIdent(table)} ({quotedColumns}) FROM STDIN WITH (FORMAT csv, HEADER true, NULL '')"))
+        {
+            await writer.WriteAsync(csvText);
+        }
+        await tx.CommitAsync();
+
+        var rowCount = await db.ExecuteScalarAsync<long>($"SELECT COUNT(*) FROM {QuoteIdent(table)}");
+        return Results.Ok(new
+        {
+            ok = true,
+            table,
+            cnName = TableCnName(table),
+            fileName = file.FileName,
+            rows = rowCount,
+            columns = columns.Count,
+            importedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+        });
+    }
+    catch (PostgresException ex)
+    {
+        return Results.BadRequest(new { message = "数据库导入失败：" + ex.MessageText, detail = ex.Detail });
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(ex.ToString());
+    }
+});
+
 // ============ 经营概览 ============
+Dictionary<string, MetricTarget> DefaultMetricTargets() => new()
+{
+    ["gross_margin"] = new("gross_margin", "毛利率", 0.10, "gte", 30),
+    ["net_margin"] = new("net_margin", "净利率", 0.04, "gte", 30),
+    ["expense_ratio"] = new("expense_ratio", "费用率", 0.08, "lte", 20),
+    ["outsourcing_ratio"] = new("outsourcing_ratio", "委外占比", 0.18, "lte", 20)
+};
+
+async Task<Dictionary<string, MetricTarget>> LoadMetricTargets(NpgsqlConnection db, string period, string company)
+{
+    var result = DefaultMetricTargets();
+    try
+    {
+        var year = period != "all" && period.Length >= 4 ? period[..4] : "all";
+        var rows = await db.QueryAsync<MetricTarget>($@"
+            SELECT
+                ""指标编码"" Code,
+                ""指标名称"" Name,
+                ""目标值"" Target,
+                ""比较方向"" Direction,
+                ""权重分"" MaxScore
+            FROM app_metric_target
+            WHERE ""指标编码"" IN ('gross_margin','net_margin','expense_ratio','outsourcing_ratio')
+              AND ""适用公司"" IN ('all', @company)
+              AND ""适用期间"" IN ('all', @year, @period)
+            ORDER BY
+                CASE WHEN ""适用公司"" = @company THEN 1 ELSE 0 END DESC,
+                CASE WHEN ""适用期间"" = @period THEN 2 WHEN ""适用期间"" = @year THEN 1 ELSE 0 END DESC",
+            new { company, year, period });
+
+        foreach (var row in rows)
+            if (!string.IsNullOrWhiteSpace(row.Code) && !result.ContainsKey(row.Code + ":locked"))
+            {
+                result[row.Code] = row;
+                result[row.Code + ":locked"] = row;
+            }
+
+        foreach (var key in result.Keys.Where(k => k.EndsWith(":locked")).ToList()) result.Remove(key);
+    }
+    catch
+    {
+        // 目标表不存在或暂不可用时使用默认目标，避免经营概览不可用。
+    }
+    return result;
+}
+
+double MetricScore(double value, MetricTarget target)
+{
+    var maxScore = Math.Max(0, target.MaxScore);
+    var goal = Math.Max(0.000001, target.Target);
+    if (target.Direction == "lte")
+    {
+        if (value <= goal) return maxScore;
+        var zeroAt = Math.Min(1.0, Math.Max(goal * 2.5, goal + 0.01));
+        return Math.Max(0, (zeroAt - Math.Min(value, zeroAt)) / (zeroAt - goal) * maxScore);
+    }
+    if (value >= goal) return maxScore;
+    return value > 0 ? Math.Max(0, value / goal * maxScore) : 0;
+}
+
 async Task<Dictionary<string, object>> ComputeOverview(NpgsqlConnection db, string period, string company)
 {
     var sw = Where(period, "订单时间"); var ew = Where(period, "月份");
@@ -310,7 +543,7 @@ async Task<Dictionary<string, object>> ComputeOverview(NpgsqlConnection db, stri
         COALESCE(SUM(""包装人工""),0)::float8 packaging, COALESCE(SUM(""数量""),0)::bigint qty
         FROM fact_sales WHERE {sw}{sc}");
     double rev = s.revenue, mat = s.material, os = s.outsourcing, mac = s.machining, pak = s.packaging;
-    double cost = mat + os + mac + pak, gross = rev - cost;
+    double salesDirectCost = mat + os + mac + pak;
     var exp = (await db.QueryAsync<ExpRow>($@"SELECT COALESCE(""一级科目"",'其他') Cat, COALESCE(SUM(""金额""),0)::float8 Amt FROM fact_expense WHERE {ew}{ec} GROUP BY ""一级科目""")).ToList();
     var expDetail = (await db.QueryAsync<ExpDetailRow>($@"
         SELECT
@@ -323,8 +556,10 @@ async Task<Dictionary<string, object>> ComputeOverview(NpgsqlConnection db, stri
         ORDER BY ""一级科目"", COALESCE(SUM(""金额""),0)::float8 DESC, COALESCE(NULLIF(""二级科目"",''),'其他')
     ")).ToList();
     double E(string c) => exp.Where(x => x.Cat == c).Sum(x => x.Amt);
-    // 期间费用只取营业类三科目（制造/管理/销售）；营业外收支、税金及附加、资产减值、财务费用属线下/营业外项，不计入营业利润
-    double mfg = E("制造费用"), adm = E("管理费用"), sell = E("销售费用"), expTot = mfg + adm + sell;
+    // 管理用利润表口径：制造费用归入营业成本；期间费用只包含管理费用、销售费用。
+    // 营业外收支、税金及附加、资产减值、财务费用属线下/营业外项，不计入营业利润。
+    double mfg = E("制造费用"), adm = E("管理费用"), sell = E("销售费用");
+    double cost = salesDirectCost + mfg, gross = rev - cost, expTot = adm + sell;
     double tax = E("营业税金及附加"), fin = E("财务费用"), impair = E("资产减值损失"), nonOpIncome = E("营业外收入"), nonOpExpense = E("营业外支出");
     double op = gross - expTot;
     double net = op - tax - fin - impair + nonOpIncome - nonOpExpense;
@@ -332,11 +567,17 @@ async Task<Dictionary<string, object>> ComputeOverview(NpgsqlConnection db, stri
     double operatingMargin = rev == 0 ? 0 : op / rev;
     double netMargin = rev == 0 ? 0 : net / rev;
     double expenseRatio = rev == 0 ? 0 : expTot / rev;
-    double healthScore =
-        (grossMargin >= 0.25 ? 30 : grossMargin > 0 ? Math.Max(0, grossMargin / 0.25 * 30) : 0) +
-        (netMargin >= 0.08 ? 30 : netMargin > 0 ? Math.Max(0, netMargin / 0.08 * 30) : 0) +
-        (expenseRatio <= 0.20 ? 20 : Math.Max(0, (1 - Math.Min(expenseRatio, 0.50) - 0.20) / 0.30 * 20)) +
-        (os == 0 || cost == 0 ? 20 : Math.Max(0, (1 - Math.Min(os / cost, 0.60) / 0.60) * 20));
+    double outsourcingRatio = cost == 0 ? 0 : os / cost;
+    var targets = await LoadMetricTargets(db, period, company);
+    var grossTarget = targets["gross_margin"];
+    var netTarget = targets["net_margin"];
+    var expenseTarget = targets["expense_ratio"];
+    var outsourcingTarget = targets["outsourcing_ratio"];
+    double grossScore = MetricScore(grossMargin, grossTarget);
+    double netScore = MetricScore(netMargin, netTarget);
+    double expenseScore = MetricScore(expenseRatio, expenseTarget);
+    double outsourcingScore = MetricScore(outsourcingRatio, outsourcingTarget);
+    double healthScore = grossScore + netScore + expenseScore + outsourcingScore;
     var pl = (await db.QueryAsync<NameVal>($@"SELECT COALESCE(NULLIF(""产品类别"",''),'未分类') Name, COALESCE(SUM(""销售价格""),0)::float8 Value FROM fact_sales WHERE {sw}{sc} GROUP BY ""产品类别"" ORDER BY Value DESC")).Select(r => new { name = r.Name, value = r.Value });
     var co = (await db.QueryAsync<NameVal>($@"SELECT COALESCE(NULLIF(""公司"",''),'未分类') Name, COALESCE(SUM(""销售价格""),0)::float8 Value FROM fact_sales WHERE {sw}{sc} GROUP BY ""公司"" ORDER BY Value DESC")).Select(r => new { name = r.Name, value = r.Value });
     var expenseBreakdown = expDetail
@@ -357,21 +598,159 @@ async Task<Dictionary<string, object>> ComputeOverview(NpgsqlConnection db, stri
     return new()
     {
         ["period"] = period, ["revenue"] = rev, ["qty"] = (long)s.qty,
-        ["cost"] = new { material = mat, outsourcing = os, machining = mac, packaging = pak, total = cost },
+        ["cost"] = new { material = mat, outsourcing = os, machining = mac, packaging = pak, manufacturing = mfg, directTotal = salesDirectCost, total = cost },
         ["grossProfit"] = gross, ["grossMargin"] = grossMargin,
         ["expense"] = new Dictionary<string, double> { ["制造费用"] = mfg, ["管理费用"] = adm, ["销售费用"] = sell, ["营业税金及附加"] = tax, ["财务费用"] = fin, ["资产减值损失"] = impair, ["营业外收入"] = nonOpIncome, ["营业外支出"] = nonOpExpense, ["total"] = expTot },
         ["expenseBreakdown"] = expenseBreakdown,
         ["belowOperating"] = belowOperating,
         ["operatingProfit"] = op, ["operatingMargin"] = operatingMargin,
         ["netProfit"] = net, ["netMargin"] = netMargin,
-        ["outsourcingRatio"] = cost == 0 ? 0 : os / cost,
+        ["expenseRatio"] = expenseRatio,
+        ["outsourcingRatio"] = outsourcingRatio,
         ["healthScore"] = Math.Round(Math.Max(0, Math.Min(100, healthScore)), 1),
+        ["healthBreakdown"] = new
+        {
+            grossMargin = new { label = grossTarget.Name, score = Math.Round(grossScore, 1), max = grossTarget.MaxScore, ratio = grossMargin, target = grossTarget.Target },
+            netMargin = new { label = netTarget.Name, score = Math.Round(netScore, 1), max = netTarget.MaxScore, ratio = netMargin, target = netTarget.Target },
+            expenseRatio = new
+            {
+                label = expenseTarget.Name,
+                score = Math.Round(expenseScore, 1),
+                max = expenseTarget.MaxScore,
+                ratio = expenseRatio,
+                target = expenseTarget.Target,
+                amount = expTot,
+                items = new[]
+                {
+                    new { label = "管理费用", amount = adm },
+                    new { label = "销售费用", amount = sell }
+                }
+            },
+            outsourcingRatio = new { label = outsourcingTarget.Name, score = Math.Round(outsourcingScore, 1), max = outsourcingTarget.MaxScore, ratio = outsourcingRatio, target = outsourcingTarget.Target, amount = os }
+        },
         ["productLine"] = pl, ["company"] = co
     };
 }
 app.MapGet("/api/overview", async (string? period, string? company) =>
 {
     try { using var db = Db(); return Results.Ok(await ComputeOverview(db, NormPeriod(period), NormCompany(company))); }
+    catch (Exception ex) { return Results.Problem(ex.ToString()); }
+});
+
+// ============ 现金流量分析 ============
+app.MapGet("/api/cashflow", async (string? period, string? company) =>
+{
+    try
+    {
+        period = NormPeriod(period);
+        var company2 = NormCompany(company);
+        using var db = Db();
+
+        var where = Where(period, "月") + CompanyAnd(company2);
+        var income = CashAmount("收入金额（元）");
+        var payment = CashAmount("付款金额(元)");
+        var exTax = CashAmount("不含税");
+        var net = $"(COALESCE({income},0)-COALESCE({payment},0))";
+
+        var summary = await db.QuerySingleAsync<CashSummary>($@"
+            SELECT
+                COALESCE(SUM({income}),0)::float8 Income,
+                COALESCE(SUM({payment}),0)::float8 Payment,
+                COALESCE(SUM({net}),0)::float8 Net,
+                COALESCE(SUM({exTax}),0)::float8 ExTax,
+                COALESCE(SUM(CASE WHEN COALESCE(""现金流量大类"",'') LIKE '%经营%' THEN {net} ELSE 0 END),0)::float8 OperatingNet,
+                COUNT(*)::bigint Rows
+            FROM fact_cash_flow
+            WHERE {where}");
+
+        var trend = (await db.QueryAsync<CashTrendRow>($@"
+            SELECT
+                substring(""月"",1,7) Ym,
+                COALESCE(SUM({income}),0)::float8 Income,
+                COALESCE(SUM({payment}),0)::float8 Payment,
+                COALESCE(SUM({net}),0)::float8 Net
+            FROM fact_cash_flow
+            WHERE {where} AND ""月"" IS NOT NULL
+            GROUP BY substring(""月"",1,7)
+            HAVING substring(""月"",1,7) ~ '^\d{{4}}-\d{{2}}$'
+            ORDER BY Ym")).ToList();
+
+        var categories = (await db.QueryAsync<CashBreakdownRow>($@"
+            SELECT
+                COALESCE(NULLIF(""现金流量大类"",''),'未分类') Name,
+                COALESCE(SUM({income}),0)::float8 Income,
+                COALESCE(SUM({payment}),0)::float8 Payment,
+                COALESCE(SUM({net}),0)::float8 Net,
+                COUNT(*)::bigint RowCount
+            FROM fact_cash_flow
+            WHERE {where}
+            GROUP BY COALESCE(NULLIF(""现金流量大类"",''),'未分类')
+            ORDER BY ABS(COALESCE(SUM({net}),0)) DESC")).ToList();
+
+        var companies = (await db.QueryAsync<CashBreakdownRow>($@"
+            SELECT
+                COALESCE(NULLIF(""公司"",''),'未分类') Name,
+                COALESCE(SUM({income}),0)::float8 Income,
+                COALESCE(SUM({payment}),0)::float8 Payment,
+                COALESCE(SUM({net}),0)::float8 Net,
+                COUNT(*)::bigint RowCount
+            FROM fact_cash_flow
+            WHERE {where}
+            GROUP BY COALESCE(NULLIF(""公司"",''),'未分类')
+            ORDER BY ABS(COALESCE(SUM({net}),0)) DESC")).ToList();
+
+        var items = (await db.QueryAsync<CashItemRow>($@"
+            SELECT
+                COALESCE(NULLIF(""现金流量明细"",''),'未分类') Name,
+                COALESCE(NULLIF(""现金流量大类"",''),'未分类') Category,
+                COALESCE(SUM({income}),0)::float8 Income,
+                COALESCE(SUM({payment}),0)::float8 Payment,
+                COALESCE(SUM({net}),0)::float8 Net,
+                COUNT(*)::bigint RowCount
+            FROM fact_cash_flow
+            WHERE {where}
+            GROUP BY COALESCE(NULLIF(""现金流量明细"",''),'未分类'), COALESCE(NULLIF(""现金流量大类"",''),'未分类')
+            ORDER BY ABS(COALESCE(SUM({net}),0)) DESC
+            LIMIT 80")).ToList();
+
+        var rows = (await db.QueryAsync<CashDetailRow>($@"
+            SELECT
+                ""月"" AS ""Month"",
+                COALESCE(NULLIF(""公司"",''),'未分类') AS ""Company"",
+                COALESCE(NULLIF(""现金流量大类"",''),'未分类') AS ""Category"",
+                COALESCE(NULLIF(""现金流量明细"",''),'未分类') AS ""Item"",
+                COALESCE(""对方账户"",'') AS ""Counterparty"",
+                COALESCE(""摘要"",'') AS ""Summary"",
+                COALESCE({income},0)::float8 AS ""Income"",
+                COALESCE({payment},0)::float8 AS ""Payment"",
+                COALESCE({net},0)::float8 AS ""Net""
+            FROM fact_cash_flow
+            WHERE {where}
+            ORDER BY substring(""月"",1,7) DESC, ABS({net}) DESC
+            LIMIT 2000")).ToList();
+
+        return Results.Ok(new
+        {
+            period,
+            company = company2,
+            summary = new
+            {
+                income = summary.Income,
+                payment = summary.Payment,
+                net = summary.Net,
+                exTax = summary.ExTax,
+                operatingNet = summary.OperatingNet,
+                rows = summary.Rows,
+                receiptPaymentRatio = summary.Payment == 0 ? 0 : summary.Income / summary.Payment,
+                operatingShare = summary.Net == 0 ? 0 : summary.OperatingNet / summary.Net
+            },
+            trend,
+            categories,
+            companies,
+            items,
+            rows
+        });
+    }
     catch (Exception ex) { return Results.Problem(ex.ToString()); }
 });
 
@@ -586,7 +965,7 @@ app.MapGet("/api/inventory2", async (string? period, string? wh) =>
                    (""30日以内库存金额""+""30 至 60日库存金额""+""60 至 90日库存金额""+""90 至 180日库存金额""+""180 至 360日库存金额""+""360日以上库存金额"")::float8 Amt
             FROM fact_inventory_aging
             WHERE {whf}
-            ORDER BY Amt DESC")).Select(r => new { code = r.Code, name = r.Name, wh = r.Wh, type = r.Type, q30 = r.Q30, q3090 = r.Q3090, q90180 = r.Q90180, q180360 = r.Q180360, q360 = r.Q360, qty = r.Qty, b30 = r.B30, b3090 = r.B3090, b90180 = r.B90180, b180360 = r.B180360, b360 = r.B360, amt = r.Amt });
+            ORDER BY Amt DESC")).Select(r => new { code = r.Code, name = r.Name, wh = r.Wh, type = r.Type, q30 = r.Q30, q3090 = r.Q3090, q90180 = r.Q90180, q180360 = r.Q180360, q360 = r.Q360, qty = r.Qty, b30 = r.B30, b3090 = r.B3090, b90180 = r.B90180, b180360 = r.B180360, b360 = r.B360, amt = r.Amt }).ToList();
         return Results.Ok(new
         {
             period = anchor,
@@ -604,7 +983,7 @@ app.MapGet("/api/inventory2", async (string? period, string? wh) =>
             byType,
             aging,
             agingDetails = staleTop,
-            staleTop
+            staleTop = staleTop.Take(20)
         });
     }
     catch (Exception ex) { return Results.Problem(ex.ToString()); }
@@ -617,11 +996,20 @@ app.MapGet("/api/cvp", async (string? period, string? company) =>
         period = NormPeriod(period); var company2 = NormCompany(company); using var db = Db();
         var sw = Where(period, "订单时间"); var ew = Where(period, "月份");
         var sc = CompanyAnd(company2); var ec = CompanyAnd(company2);
+        var expenseWhere = ew.Replace("\"月份\"", "e.\"月份\"") + ec.Replace("\"公司\"", "e.\"公司\"");
         var s = await db.QuerySingleAsync($@"SELECT COALESCE(SUM(""销售价格""),0)::float8 rev,
             COALESCE(SUM(""直接材料""+""委外加工""+""包装人工""+""机加人工""),0)::float8 var, COALESCE(SUM(""数量""),0)::bigint qty
             FROM fact_sales WHERE {sw}{sc}");
-        double rev = s.rev, varc = s.var; long qty = s.qty;
-        double fixedCost = await db.ExecuteScalarAsync<double>($@"SELECT COALESCE(SUM(""金额""),0)::float8 FROM fact_expense WHERE {ew}{ec} AND ""一级科目"" IN ('制造费用','管理费用','销售费用')");
+        double rev = s.rev, salesVar = s.var; long qty = s.qty;
+        var costSplit = await db.QuerySingleAsync<CvpCostSplit>($@"
+            SELECT
+                COALESCE(SUM(CASE WHEN ds.""费用类别"" IN ('固定成本','固定费用') THEN e.""金额"" ELSE 0 END),0)::float8 FixedCost,
+                COALESCE(SUM(CASE WHEN ds.""费用类别"" IN ('变动成本','变动费用') THEN e.""金额"" ELSE 0 END),0)::float8 VariableExpense
+            FROM fact_expense e
+            LEFT JOIN dim_expense_structure ds
+              ON e.""一级科目"" = ds.""一级科目"" AND e.""二级科目"" = ds.""二级科目""
+            WHERE {expenseWhere}");
+        double fixedCost = costSplit.FixedCost, variableExpense = costSplit.VariableExpense, varc = salesVar + variableExpense;
         double contrib = rev - varc, cmR = rev == 0 ? 0 : contrib / rev;
         double beRev = cmR == 0 ? 0 : fixedCost / cmR;
         double price = qty == 0 ? 0 : rev / qty, uVar = qty == 0 ? 0 : varc / qty, uCm = price - uVar;
@@ -630,10 +1018,15 @@ app.MapGet("/api/cvp", async (string? period, string? company) =>
         var skus = (await db.QueryAsync<SkuRow>($@"SELECT ""SKU2"" Sku2, SUM(""数量"")::bigint Qty,
             SUM(""销售价格"")::float8 Rev, SUM(""直接材料""+""委外加工""+""包装人工""+""机加人工"")::float8 Var
             FROM fact_sales WHERE {sw}{sc} GROUP BY ""SKU2"" ORDER BY Rev DESC LIMIT 12"))
-            .Select(r => new { sku2 = r.Sku2, qty = r.Qty, rev = r.Rev, varCost = r.Var, cm = r.Rev - r.Var, cmRatio = r.Rev == 0 ? 0 : (r.Rev - r.Var) / r.Rev });
+            .Select(r =>
+            {
+                var allocatedVarExpense = rev == 0 ? 0 : variableExpense * r.Rev / rev;
+                var skuVar = r.Var + allocatedVarExpense;
+                return new { sku2 = r.Sku2, qty = r.Qty, rev = r.Rev, varCost = skuVar, cm = r.Rev - skuVar, cmRatio = r.Rev == 0 ? 0 : (r.Rev - skuVar) / r.Rev };
+            });
         return Results.Ok(new
         {
-            period, revenue = rev, varCost = varc, fixedCost, qty, contribution = contrib, cmRatio = cmR,
+            period, revenue = rev, varCost = varc, salesVariableCost = salesVar, variableExpense, fixedCost, qty, contribution = contrib, cmRatio = cmR,
             breakevenRev = beRev, breakevenQty = beQty,
             safetyMargin = rev == 0 ? 0 : (rev - beRev) / rev,
             unitPrice = price, unitVar = uVar, unitCm = uCm,
@@ -732,10 +1125,329 @@ app.MapGet("/api/production", async (string? period) =>
     catch (Exception ex) { return Results.Problem(ex.ToString()); }
 });
 
-// ============ 大模型配置 ============
-app.MapGet("/api/llm", async () => { using var db = Db(); return Results.Ok(await db.QueryAsync("SELECT id, provider, model, base_url, CASE WHEN api_key='' THEN '' ELSE '****' END api_key_masked, is_default, is_analyst, is_designer, enabled, status, temperature, max_tokens, top_p, thinking FROM llm_config ORDER BY id")); });
-app.MapPost("/api/llm", async (LlmDto d) =>
+// ============ 委外付款 ============
+app.MapGet("/api/outsourcing-payment", async (string? period, bool? includeDetails) =>
 {
+    try
+    {
+        period = NormPeriod(period);
+        using var db = Db();
+        var ow = Where(period, "验收/退货日").Replace("\"验收/退货日\"", "o.\"验收/退货日\"");
+
+        var rows = (await db.QueryAsync($@"
+            WITH cost AS (
+                SELECT ""元件品号"", MAX(""合计"")::float8 unit_cost
+                FROM fact_semi_finished_cost
+                GROUP BY ""元件品号""
+            ),
+            unit_weights AS (
+                SELECT ""品名"", MAX(""重量"")::float8 AS unit_weight
+                FROM dim_outsourcing_weight
+                GROUP BY ""品名""
+            ),
+            process_names AS (
+                SELECT DISTINCT ON (""工艺编号"")
+                    ""工艺编号"",
+                    ""项目名称""
+                FROM dim_outsourcing_price
+                WHERE NULLIF(""项目名称"", '') IS NOT NULL
+                ORDER BY ""工艺编号"", to_date(""生效日期"", 'YYYY-MM-DD') DESC
+            ),
+            priced AS (
+                SELECT
+                    {YmExpr("验收/退货日").Replace("\"验收/退货日\"", "o.\"验收/退货日\"")} AS ym,
+                    o.""委外供应商"" AS supplier_code,
+                    COALESCE(NULLIF(o.""供应商简称"", ''), o.""委外供应商"") AS supplier_name,
+                    o.""工艺""::text AS process_code,
+                    COALESCE(pn.""项目名称"", p.""项目名称"", o.""工艺""::text) AS process_name,
+                    COALESCE(p.""单价"", o.""委外单价"", 0)::float8 AS effective_price,
+                    o.""委外单价""::float8 AS document_price,
+                    COALESCE(o.""计价数量"", 0)::float8 AS bill_qty,
+                    COALESCE(o.""验收/退货数量"", 0)::float8 AS receipt_qty,
+                    COALESCE(o.""原币金额合计"", 0)::float8 AS original_amount_with_tax,
+                    COALESCE(w.unit_weight, 0)::float8 AS unit_weight,
+                    COALESCE(o.""报废数量"", 0)::float8 AS scrap_qty,
+                    COALESCE(c.unit_cost, 0)::float8 AS scrap_unit_cost,
+                    CASE WHEN o.""异动别""='退货' THEN -1 ELSE 1 END AS sign
+                FROM fact_outsourcing_receipt o
+                LEFT JOIN LATERAL (
+                    SELECT p.""项目名称"", p.""单价"", p.""生效日期""
+                    FROM dim_outsourcing_price p
+                    WHERE p.""工艺编号"" = o.""工艺""
+                      AND p.""委外供应商"" = o.""委外供应商""
+                      AND to_date(p.""生效日期"", 'YYYY-MM-DD') <= to_date(o.""验收/退货日"", 'YYYY-MM-DD')
+                    ORDER BY to_date(p.""生效日期"", 'YYYY-MM-DD') DESC
+                    LIMIT 1
+                ) p ON true
+                LEFT JOIN process_names pn ON pn.""工艺编号"" = o.""工艺""
+                LEFT JOIN unit_weights w ON w.""品名"" = o.""品名""
+                LEFT JOIN cost c ON o.""品号"" = c.""元件品号""
+                WHERE {ow}
+            )
+            SELECT
+                ym,
+                supplier_code AS ""supplierCode"",
+                supplier_name AS ""supplierName"",
+                process_code AS ""processCode"",
+                process_name AS ""processName"",
+                COALESCE(SUM(sign * bill_qty),0)::float8 AS ""billQty"",
+                COALESCE(SUM(sign * receipt_qty),0)::float8 AS ""receiptQty"",
+                COALESCE(SUM(sign * unit_weight * receipt_qty),0)::float8 AS ""chargeWeight"",
+                COALESCE(SUM(scrap_qty),0)::float8 AS ""scrapQty"",
+                COALESCE(SUM(sign * unit_weight * effective_price * receipt_qty),0)::float8 AS ""payable"",
+                COALESCE(SUM(sign * original_amount_with_tax),0)::float8 AS ""originalAmountWithTax"",
+                COALESCE(SUM(scrap_qty * scrap_unit_cost),0)::float8 AS ""deduct"",
+                COALESCE(SUM(sign * unit_weight * effective_price * receipt_qty) - SUM(scrap_qty * scrap_unit_cost),0)::float8 AS ""netPayable"",
+                COALESCE(AVG(NULLIF(effective_price,0)),0)::float8 AS ""avgEffectivePrice"",
+                COALESCE(AVG(NULLIF(document_price,0)),0)::float8 AS ""avgDocumentPrice"",
+                COUNT(*)::int AS ""rowCount""
+            FROM priced
+            GROUP BY ym, supplier_code, supplier_name, process_code, process_name
+            ORDER BY ym DESC, ""payable"" DESC, supplier_name, process_name")).ToList();
+
+        var unmatchedPrices = (await db.QueryAsync($@"
+            WITH process_names AS (
+                SELECT DISTINCT ON (""工艺编号"")
+                    ""工艺编号"",
+                    ""项目名称""
+                FROM dim_outsourcing_price
+                WHERE NULLIF(""项目名称"", '') IS NOT NULL
+                ORDER BY ""工艺编号"", to_date(""生效日期"", 'YYYY-MM-DD') DESC
+            ),
+            unit_weights AS (
+                SELECT ""品名"", MAX(""重量"")::float8 AS unit_weight
+                FROM dim_outsourcing_weight
+                GROUP BY ""品名""
+            ),
+            unmatched AS (
+                SELECT
+                    {YmExpr("验收/退货日").Replace("\"验收/退货日\"", "o.\"验收/退货日\"")} AS ym,
+                    o.""品号"" AS sku_code,
+                    COALESCE(NULLIF(o.""品名"", ''), o.""品号"") AS sku_name,
+                    COALESCE(NULLIF(o.""规格"", ''), '') AS spec,
+                    o.""委外供应商"" AS supplier_code,
+                    COALESCE(NULLIF(o.""供应商简称"", ''), o.""委外供应商"") AS supplier_name,
+                    o.""工艺""::text AS process_code,
+                    COALESCE(pn.""项目名称"", o.""工艺""::text) AS process_name,
+                    o.""验收/退货日"" AS receipt_date,
+                    COALESCE(o.""计价数量"", 0)::float8 AS bill_qty,
+                    COALESCE(o.""验收/退货数量"", 0)::float8 AS receipt_qty,
+                    COALESCE(w.unit_weight, 0)::float8 AS unit_weight,
+                    CASE WHEN w.unit_weight IS NULL THEN 1 ELSE 0 END AS missing_weight,
+                    COALESCE(o.""委外单价"", 0)::float8 AS document_price,
+                    CASE WHEN o.""异动别""='退货' THEN -1 ELSE 1 END AS sign,
+                    COALESCE(catalog.catalog_count, 0) AS catalog_count,
+                    catalog.next_effective_date
+                FROM fact_outsourcing_receipt o
+                LEFT JOIN LATERAL (
+                    SELECT p.""单价""
+                    FROM dim_outsourcing_price p
+                    WHERE p.""工艺编号"" = o.""工艺""
+                      AND p.""委外供应商"" = o.""委外供应商""
+                      AND to_date(p.""生效日期"", 'YYYY-MM-DD') <= to_date(o.""验收/退货日"", 'YYYY-MM-DD')
+                    ORDER BY to_date(p.""生效日期"", 'YYYY-MM-DD') DESC
+                    LIMIT 1
+                ) p ON true
+                LEFT JOIN LATERAL (
+                    SELECT
+                        COUNT(*)::int AS catalog_count,
+                        MIN(to_date(cp.""生效日期"", 'YYYY-MM-DD')) FILTER (
+                            WHERE to_date(cp.""生效日期"", 'YYYY-MM-DD') > to_date(o.""验收/退货日"", 'YYYY-MM-DD')
+                        ) AS next_effective_date
+                    FROM dim_outsourcing_price cp
+                    WHERE cp.""工艺编号"" = o.""工艺""
+                      AND cp.""委外供应商"" = o.""委外供应商""
+                ) catalog ON true
+                LEFT JOIN process_names pn ON pn.""工艺编号"" = o.""工艺""
+                LEFT JOIN unit_weights w ON w.""品名"" = o.""品名""
+                WHERE {ow}
+                  AND (p.""单价"" IS NULL OR w.unit_weight IS NULL)
+            )
+            SELECT
+                ym,
+                sku_code AS ""skuCode"",
+                sku_name AS ""skuName"",
+                spec AS ""spec"",
+                supplier_code AS ""supplierCode"",
+                supplier_name AS ""supplierName"",
+                process_code AS ""processCode"",
+                process_name AS ""processName"",
+                COALESCE(SUM(sign * bill_qty),0)::float8 AS ""billQty"",
+                COALESCE(SUM(sign * receipt_qty),0)::float8 AS ""receiptQty"",
+                COALESCE(AVG(NULLIF(unit_weight,0)),0)::float8 AS ""unitWeight"",
+                COALESCE(SUM(sign * unit_weight * receipt_qty),0)::float8 AS ""chargeWeight"",
+                COALESCE(AVG(NULLIF(document_price,0)),0)::float8 AS ""avgDocumentPrice"",
+                COALESCE(SUM(sign * unit_weight * document_price * receipt_qty),0)::float8 AS ""documentAmount"",
+                COUNT(*)::int AS ""rowCount"",
+                MIN(receipt_date) AS ""minReceiptDate"",
+                MAX(receipt_date) AS ""maxReceiptDate"",
+                CASE
+                    WHEN MAX(missing_weight) = 1 AND MAX(catalog_count) = 0 THEN '缺少SKU单位重量；价格表缺少该供应商工艺'
+                    WHEN MAX(missing_weight) = 1 AND MIN(next_effective_date) IS NOT NULL THEN '缺少SKU单位重量；价格生效日晚于验收日'
+                    WHEN MAX(missing_weight) = 1 THEN '缺少SKU单位重量'
+                    WHEN MAX(catalog_count) = 0 THEN '价格表缺少该供应商工艺'
+                    WHEN MIN(next_effective_date) IS NOT NULL THEN '价格生效日晚于验收日'
+                    ELSE '缺少验收日前有效价'
+                END AS ""reason""
+            FROM unmatched
+            GROUP BY ym, sku_code, sku_name, spec, supplier_code, supplier_name, process_code, process_name
+            ORDER BY ym DESC, ""documentAmount"" DESC, supplier_name, process_name, sku_code
+            LIMIT 200")).ToList();
+
+        var supplierSkuDetails = includeDetails == true ? (await db.QueryAsync($@"
+            WITH process_names AS (
+                SELECT DISTINCT ON (""工艺编号"")
+                    ""工艺编号"",
+                    ""项目名称""
+                FROM dim_outsourcing_price
+                WHERE NULLIF(""项目名称"", '') IS NOT NULL
+                ORDER BY ""工艺编号"", to_date(""生效日期"", 'YYYY-MM-DD') DESC
+            ),
+            unit_weights AS (
+                SELECT ""品名"", MAX(""重量"")::float8 AS unit_weight
+                FROM dim_outsourcing_weight
+                GROUP BY ""品名""
+            ),
+            priced AS (
+                SELECT
+                    {YmExpr("验收/退货日").Replace("\"验收/退货日\"", "o.\"验收/退货日\"")} AS ym,
+                    o.""品号"" AS sku_code,
+                    COALESCE(NULLIF(o.""品名"", ''), o.""品号"") AS sku_name,
+                    COALESCE(NULLIF(o.""规格"", ''), '') AS spec,
+                    o.""委外供应商"" AS supplier_code,
+                    COALESCE(NULLIF(o.""供应商简称"", ''), o.""委外供应商"") AS supplier_name,
+                    o.""工艺""::text AS process_code,
+                    COALESCE(pn.""项目名称"", p.""项目名称"", o.""工艺""::text) AS process_name,
+                    o.""验收/退货日"" AS receipt_date,
+                    o.""进货/退货单号"" AS document_no,
+                    o.""工单单号"" AS work_order_no,
+                    o.""异动别"" AS movement_type,
+                    COALESCE(o.""计价数量"", 0)::float8 AS bill_qty,
+                    COALESCE(o.""验收/退货数量"", 0)::float8 AS receipt_qty,
+                    COALESCE(o.""原币金额合计"", 0)::float8 AS original_amount_with_tax,
+                    COALESCE(w.unit_weight, 0)::float8 AS unit_weight,
+                    COALESCE(p.""单价"", o.""委外单价"", 0)::float8 AS effective_price,
+                    COALESCE(o.""委外单价"", 0)::float8 AS document_price,
+                    p.""生效日期"" AS matched_effective_date,
+                    CASE WHEN p.""单价"" IS NULL THEN '单据价兜底' ELSE '价格表有效价' END AS price_source,
+                    CASE WHEN o.""异动别""='退货' THEN -1 ELSE 1 END AS sign
+                FROM fact_outsourcing_receipt o
+                LEFT JOIN LATERAL (
+                    SELECT p.""项目名称"", p.""单价"", p.""生效日期""
+                    FROM dim_outsourcing_price p
+                    WHERE p.""工艺编号"" = o.""工艺""
+                      AND p.""委外供应商"" = o.""委外供应商""
+                      AND to_date(p.""生效日期"", 'YYYY-MM-DD') <= to_date(o.""验收/退货日"", 'YYYY-MM-DD')
+                    ORDER BY to_date(p.""生效日期"", 'YYYY-MM-DD') DESC
+                    LIMIT 1
+                ) p ON true
+                LEFT JOIN process_names pn ON pn.""工艺编号"" = o.""工艺""
+                LEFT JOIN unit_weights w ON w.""品名"" = o.""品名""
+                WHERE {ow}
+            )
+            SELECT
+                ym,
+                supplier_code AS ""supplierCode"",
+                supplier_name AS ""supplierName"",
+                process_code AS ""processCode"",
+                process_name AS ""processName"",
+                sku_code AS ""skuCode"",
+                sku_name AS ""skuName"",
+                spec AS ""spec"",
+                receipt_date AS ""receiptDate"",
+                document_no AS ""documentNo"",
+                work_order_no AS ""workOrderNo"",
+                movement_type AS ""movementType"",
+                unit_weight AS ""unitWeight"",
+                effective_price AS ""effectivePrice"",
+                document_price AS ""documentPrice"",
+                matched_effective_date AS ""matchedEffectiveDate"",
+                price_source AS ""priceSource"",
+                (sign * bill_qty)::float8 AS ""billQty"",
+                (sign * receipt_qty)::float8 AS ""receiptQty"",
+                (sign * unit_weight * receipt_qty)::float8 AS ""chargeWeight"",
+                (sign * unit_weight * effective_price * receipt_qty)::float8 AS ""payable"",
+                (sign * original_amount_with_tax)::float8 AS ""originalAmountWithTax"",
+                1::int AS ""rowCount""
+            FROM priced
+            ORDER BY ym DESC, supplier_name, process_name, sku_code, to_date(receipt_date, 'YYYY-MM-DD'), document_no")).ToList() : new List<dynamic>();
+
+        var monthly = rows
+            .GroupBy(r => (string)r.ym)
+            .Select(g => new
+            {
+                ym = g.Key,
+                payable = g.Sum(x => (double)x.payable),
+                deduct = g.Sum(x => (double)x.deduct),
+                netPayable = g.Sum(x => (double)x.netPayable),
+                scrapQty = g.Sum(x => (double)x.scrapQty)
+            })
+            .OrderBy(x => x.ym)
+            .ToList();
+
+        var bySupplier = rows
+            .GroupBy(r => new { code = (string)r.supplierCode, name = (string)r.supplierName })
+            .Select(g => new
+            {
+                supplierCode = g.Key.code,
+                supplierName = g.Key.name,
+                payable = g.Sum(x => (double)x.payable),
+                originalAmountWithTax = g.Sum(x => (double)x.originalAmountWithTax),
+                deduct = g.Sum(x => (double)x.deduct),
+                netPayable = g.Sum(x => (double)x.netPayable)
+            })
+            .OrderByDescending(x => x.payable)
+            .Take(10)
+            .ToList();
+
+        var byProcess = rows
+            .GroupBy(r => new { code = (string)r.processCode, name = (string)r.processName })
+            .Select(g => new
+            {
+                processCode = g.Key.code,
+                processName = g.Key.name,
+                payable = g.Sum(x => (double)x.payable),
+                deduct = g.Sum(x => (double)x.deduct),
+                netPayable = g.Sum(x => (double)x.netPayable)
+            })
+            .OrderByDescending(x => x.payable)
+            .ToList();
+
+        var totalPayable = rows.Sum(r => (double)r.payable);
+        var totalDeduct = rows.Sum(r => (double)r.deduct);
+        var totalNet = rows.Sum(r => (double)r.netPayable);
+        var totalScrap = rows.Sum(r => (double)r.scrapQty);
+        var totalReceipt = rows.Sum(r => Math.Abs((double)r.receiptQty));
+
+        return Results.Ok(new
+        {
+            period,
+            payable = totalPayable,
+            deduct = totalDeduct,
+            netPayable = totalNet,
+            scrapQty = totalScrap,
+            scrapRate = totalReceipt == 0 ? 0 : totalScrap / totalReceipt,
+            rows,
+            monthly,
+            bySupplier,
+            byProcess,
+            unmatchedPrices,
+            supplierSkuDetails
+        });
+    }
+    catch (Exception ex) { return Results.Problem(ex.ToString()); }
+});
+
+// ============ 大模型配置 ============
+app.MapGet("/api/llm", async (HttpContext ctx) =>
+{
+    if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "仅财务总监可管理模型" }, statusCode: 403);
+    using var db = Db();
+    return Results.Ok(await db.QueryAsync("SELECT id, provider, model, base_url, CASE WHEN api_key='' THEN '' ELSE '****' END api_key_masked, is_default, is_analyst, is_designer, enabled, status, temperature, max_tokens, top_p, thinking FROM llm_config ORDER BY id"));
+});
+app.MapPost("/api/llm", async (HttpContext ctx, LlmDto d) =>
+{
+    if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "仅财务总监可管理模型" }, statusCode: 403);
     using var db = Db();
     var th = d.Thinking == "enabled" || d.Thinking == "disabled" ? d.Thinking : "auto";
     var p = new { d.Id, d.Provider, d.Model, d.BaseUrl, d.ApiKey, d.Temperature, d.MaxTokens, d.TopP, Thinking = th };
@@ -743,20 +1455,22 @@ app.MapPost("/api/llm", async (LlmDto d) =>
     else await db.ExecuteAsync("INSERT INTO llm_config(provider,model,base_url,api_key,temperature,max_tokens,top_p,thinking) VALUES(@Provider,@Model,@BaseUrl,@ApiKey,@Temperature,@MaxTokens,@TopP,@Thinking)", p);
     return Results.Ok(new { ok = true });
 });
-app.MapPost("/api/llm/{id}/default", async (int id) => { using var db = Db(); await db.ExecuteAsync("UPDATE llm_config SET is_default=(id=@id), enabled=CASE WHEN id=@id THEN true ELSE enabled END", new { id }); return Results.Ok(new { ok = true }); });
+app.MapPost("/api/llm/{id}/default", async (HttpContext ctx, int id) => { if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "无权操作" }, statusCode: 403); using var db = Db(); await db.ExecuteAsync("UPDATE llm_config SET is_default=(id=@id), enabled=CASE WHEN id=@id THEN true ELSE enabled END", new { id }); return Results.Ok(new { ok = true }); });
 // 指派角色模型：role=analyst(分析A) / designer(设计B)，独占设置并自动启用
-app.MapPost("/api/llm/{id}/role", async (int id, RoleDto d) =>
+app.MapPost("/api/llm/{id}/role", async (HttpContext ctx, int id, RoleDto d) =>
 {
+    if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "无权操作" }, statusCode: 403);
     var col = d.Role == "designer" ? "is_designer" : d.Role == "analyst" ? "is_analyst" : null;
     if (col == null) return Results.BadRequest(new { ok = false, message = "role 必须为 analyst 或 designer" });
     using var db = Db();
     await db.ExecuteAsync($"UPDATE llm_config SET {col}=(id=@id), enabled=CASE WHEN id=@id THEN true ELSE enabled END", new { id });
     return Results.Ok(new { ok = true });
 });
-app.MapPost("/api/llm/{id}/enabled", async (int id, EnabledDto d) => { using var db = Db(); await db.ExecuteAsync("UPDATE llm_config SET enabled=@v WHERE id=@id", new { id, v = d.Value }); return Results.Ok(new { ok = true }); });
-app.MapDelete("/api/llm/{id}", async (int id) => { using var db = Db(); await db.ExecuteAsync("DELETE FROM llm_config WHERE id=@id", new { id }); return Results.Ok(new { ok = true }); });
-app.MapPost("/api/llm/{id}/test", async (int id) =>
+app.MapPost("/api/llm/{id}/enabled", async (HttpContext ctx, int id, EnabledDto d) => { if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "无权操作" }, statusCode: 403); using var db = Db(); await db.ExecuteAsync("UPDATE llm_config SET enabled=@v WHERE id=@id", new { id, v = d.Value }); return Results.Ok(new { ok = true }); });
+app.MapDelete("/api/llm/{id}", async (HttpContext ctx, int id) => { if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "无权操作" }, statusCode: 403); using var db = Db(); await db.ExecuteAsync("DELETE FROM llm_config WHERE id=@id", new { id }); return Results.Ok(new { ok = true }); });
+app.MapPost("/api/llm/{id}/test", async (HttpContext ctx, int id) =>
 {
+    if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "无权操作" }, statusCode: 403);
     using var db = Db();
     var c = await db.QueryFirstOrDefaultAsync("SELECT base_url, api_key, model FROM llm_config WHERE id=@id", new { id });
     if (c == null) return Results.NotFound(new { ok = false, message = "模型不存在" });
@@ -910,7 +1624,7 @@ var TableCn = new Dictionary<string, string>
     ["fact_payroll"] = "薪资明细", ["fact_expense"] = "期间费用", ["fact_cash_flow"] = "资金流水", ["fact_inventory_aging"] = "存货库龄",
     ["fact_raw_material_inventory"] = "原材料进销存", ["fact_semi_finished_inventory"] = "半成品进销存", ["fact_finished_goods_inventory"] = "成品进销存",
     ["dim_date"] = "日期维度", ["dim_company"] = "事业部", ["dim_warehouse"] = "仓库", ["dim_inventory_category"] = "存货类别",
-    ["dim_product"] = "成品SKU", ["dim_standard_hours"] = "半成品单位工时", ["dim_outsourcing_price"] = "委外工艺单价", ["dim_outsourcing_weight"] = "委外子件重量",
+    ["dim_product"] = "成品SKU", ["dim_standard_hours"] = "半成品单位工时", ["dim_outsourcing_price"] = "委外工艺单价", ["dim_outsourcing_weight"] = "委外子件重量", ["dim_expense_structure"] = "费用结构",
     ["app_budget"] = "预算", ["app_user"] = "账号", ["llm_config"] = "大模型配置", ["ai_report"] = "AI报告",
 };
 async Task<string> ToolListTables()
@@ -991,6 +1705,16 @@ Dictionary<string, object?> OaiExtra(dynamic c)
     if (c.top_p != null) d["top_p"] = (double)c.top_p;
     if (c.max_tokens != null) d["max_tokens"] = (int)c.max_tokens;
     AddThinking(d, (string)(c.thinking ?? "auto"), (string)c.base_url, (string)c.model);
+    return d;
+}
+Dictionary<string, object?> DesignOaiExtra(dynamic c)
+{
+    var d = OaiExtra(c);
+    var thinking = (string)(c.thinking ?? "auto");
+    var url = ((string)c.base_url ?? "").ToLowerInvariant();
+    var model = ((string)c.model ?? "").ToLowerInvariant();
+    if (thinking == "auto" && (url.Contains("moonshot") || model.Contains("kimi")))
+        d["thinking"] = new Dictionary<string, object?> { ["type"] = "disabled" };
     return d;
 }
 
@@ -1230,8 +1954,8 @@ async Task<string> BuildContext(NpgsqlConnection db, string period, string compa
     double os = (double)cost.outsourcing, ctot = (double)cost.total;
     var sb = new StringBuilder();
     sb.AppendLine($"期间：{(period == "all" ? "全部" : period)}；公司/事业部：{(company == "all" ? "全部" : company)}（生产/库存口径不含公司维度）");
-    sb.AppendLine($"销售收入 {rev / 1e4:F1}万；销量 {qty:N0}件；销售成本 {ctot / 1e4:F1}万(直接材料{(double)cost.material / 1e4:F1}/委外加工{os / 1e4:F1}/机加人工{(double)cost.machining / 1e4:F1}/包装人工{(double)cost.packaging / 1e4:F1})；委外占成本 {(ctot == 0 ? 0 : os / ctot):P1}。");
-    sb.AppendLine($"毛利 {gp / 1e4:F1}万，毛利率 {gm:P1}；期间费用 {exp["total"] / 1e4:F1}万(制造{exp["制造费用"] / 1e4:F1}/管理{exp["管理费用"] / 1e4:F1}/销售{exp["销售费用"] / 1e4:F1})；营业利润 {op / 1e4:F1}万，营业利润率 {opm:P1}。");
+    sb.AppendLine($"销售收入 {rev / 1e4:F1}万；销量 {qty:N0}件；营业成本 {ctot / 1e4:F1}万(直接材料{(double)cost.material / 1e4:F1}/委外加工{os / 1e4:F1}/机加人工{(double)cost.machining / 1e4:F1}/包装人工{(double)cost.packaging / 1e4:F1}/制造费用{(double)cost.manufacturing / 1e4:F1})；委外占成本 {(ctot == 0 ? 0 : os / ctot):P1}。");
+    sb.AppendLine($"毛利 {gp / 1e4:F1}万，毛利率 {gm:P1}；期间费用 {exp["total"] / 1e4:F1}万(管理{exp["管理费用"] / 1e4:F1}/销售{exp["销售费用"] / 1e4:F1})；营业利润 {op / 1e4:F1}万，营业利润率 {opm:P1}。");
     var sw = Where(period, "订单时间"); var sc = CompanyAnd(company);
     var plTop = (await db.QueryAsync<NameVal>($@"SELECT COALESCE(NULLIF(""产品类别"",''),'未分类') Name, COALESCE(SUM(""销售价格""),0)::float8 Value FROM fact_sales WHERE {sw}{sc} GROUP BY ""产品类别"" ORDER BY Value DESC LIMIT 4")).ToList();
     if (plTop.Count > 0) sb.AppendLine("产品线Top：" + string.Join("，", plTop.Select(x => $"{x.Name} {x.Value / 1e4:F0}万")));
@@ -1429,7 +2153,7 @@ app.MapPost("/api/ai/design", async (HttpContext httpCtx, DesignDto d) =>
         }
         else             // OpenAI 兼容：原生流式，可注入 thinking/enable_thinking/think 等真实字段
         {
-            var extra = OaiExtra(dz);
+            var extra = DesignOaiExtra(dz);
             if (!extra.ContainsKey("max_tokens")) extra["max_tokens"] = 8192;   // 研报输出较长，给足额度
             var rawMsgs = new List<Dictionary<string, object?>> {
                 new() { ["role"] = "system", ["content"] = skill },
@@ -1507,19 +2231,19 @@ static string Trunc(string? s, int n) => string.IsNullOrEmpty(s) ? "" : (s.Lengt
 static string RuleAnalysis(string period, double rev, double op, double gm, double opm, dynamic cost, Dictionary<string, double> exp)
 {
     string verdict = op >= 0 ? $"实现盈利 {op / 1e4:F1} 万（利润率 {opm:P1}）" : $"出现亏损 {op / 1e4:F1} 万（利润率 {opm:P1}）";
-    double machine = cost.machining, mat = cost.material, ostot = cost.outsourcing;
+    double machine = cost.machining, mat = cost.material, ostot = cost.outsourcing, mfg = cost.manufacturing;
     return $@"【结论先行】{period} 销售收入 {rev / 1e4:F1} 万，{verdict}。
 
 【量化归因】
-· 销售成本合计 {(double)cost.total / 1e4:F1} 万，其中直接材料 {mat / 1e4:F1} 万为大头、机加人工 {machine / 1e4:F1} 万、委外加工 {ostot / 1e4:F1} 万。
-· 毛利率 {gm:P1}；期间费用 {exp["total"] / 1e4:F1} 万（制造费用 {exp["制造费用"] / 1e4:F1} 万占比最高）。
-· 营业利润 = 毛利 − 期间费用 = {op / 1e4:F1} 万。{(exp["total"] > rev * gm ? "期间费用已超过毛利，是亏损/利润承压主因。" : "期间费用控制在毛利之内。")}
+· 营业成本合计 {(double)cost.total / 1e4:F1} 万，其中直接材料 {mat / 1e4:F1} 万、制造费用 {mfg / 1e4:F1} 万、机加人工 {machine / 1e4:F1} 万、委外加工 {ostot / 1e4:F1} 万。
+· 毛利率 {gm:P1}；期间费用 {exp["total"] / 1e4:F1} 万（管理费用 {exp["管理费用"] / 1e4:F1} 万、销售费用 {exp["销售费用"] / 1e4:F1} 万）。
+· 营业利润 = 毛利 − 管理/销售期间费用 = {op / 1e4:F1} 万。{(exp["total"] > rev * gm ? "管理/销售期间费用已超过毛利，是亏损/利润承压主因。" : "管理/销售期间费用控制在毛利之内。")}
 
 【对标判断】代工厂无定价权、毛利薄，{(gm < 0.2 ? "毛利率偏低，需向成本与效率要利润" : "毛利率尚可，关注成本差异")}；建议对标本厂标准成本与上期环比。
 
 【建议】
 1. 核查机加人工/委外是否超标准成本，定位超支 SKU；
-2. 期间费用（尤其制造费用）按月归属是否合理，避免折旧/房租集中入账失真；
+2. 核查制造费用归集到营业成本后的毛利波动，避免折旧/房租集中入账失真；
 3. 处理呆滞库存，释放占用资金。";
 }
 
@@ -1557,9 +2281,15 @@ app.MapPost("/api/auth/login", async (LoginDto d) =>
 });
 
 // ============ 账号设置 ============
-app.MapGet("/api/users", async () => { using var db = Db(); return Results.Ok(await db.QueryAsync("SELECT id,username,display_name,role,modules,data_scope,status FROM app_user ORDER BY id")); });
-app.MapPost("/api/users", async (UserDto d) =>
+app.MapGet("/api/users", async (HttpContext ctx) =>
 {
+    if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "仅财务总监可管理账号" }, statusCode: 403);
+    using var db = Db();
+    return Results.Ok(await db.QueryAsync("SELECT id,username,display_name,role,modules,data_scope,status FROM app_user ORDER BY id"));
+});
+app.MapPost("/api/users", async (HttpContext ctx, UserDto d) =>
+{
+    if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "仅财务总监可管理账号" }, statusCode: 403);
     using var db = Db();
     if (d.Id > 0) await db.ExecuteAsync("UPDATE app_user SET display_name=@DisplayName,role=@Role,modules=@Modules,data_scope=@DataScope,status=@Status WHERE id=@Id", d);
     else await db.ExecuteAsync("INSERT INTO app_user(username,display_name,role,modules,data_scope,status) VALUES(@Username,@DisplayName,@Role,@Modules,@DataScope,COALESCE(NULLIF(@Status,''),'启用'))", d);
@@ -1573,12 +2303,19 @@ app.Run();
 
 record ExpRow(string Cat, double Amt);
 record ExpDetailRow(string Cat, string SubCat, double Amt);
+record MetricTarget(string Code, string Name, double Target, string Direction, double MaxScore);
 record NameVal(string Name, double Value);
 record InvRow(string Type, double B30, double B3090, double B90180, double B180360, double B360);
 record StaleRow(string Code, string Name, string Wh, string Type, double Q30, double Q3090, double Q90180, double Q180360, double Q360, double B30, double B3090, double B90180, double B180360, double B360, double Qty, double Amt);
 record SkuRow(string Sku2, long Qty, double Rev, double Var);
 record TrendRow(string Ym, double StdH, double ActH);
 record DiffRow(string Sku2, double Actual, double Standard);
+record CashSummary(double Income, double Payment, double Net, double ExTax, double OperatingNet, long Rows);
+record CashTrendRow(string Ym, double Income, double Payment, double Net);
+record CashBreakdownRow(string Name, double Income, double Payment, double Net, long RowCount);
+record CashItemRow(string Name, string Category, double Income, double Payment, double Net, long RowCount);
+record CashDetailRow(string Month, string Company, string Category, string Item, string Counterparty, string Summary, double Income, double Payment, double Net);
+record CvpCostSplit(double FixedCost, double VariableExpense);
 record LlmDto(int Id, string Provider, string Model, string BaseUrl, string ApiKey, double? Temperature, int? MaxTokens, double? TopP, string? Thinking);
 record EnabledDto(bool Value);
 record RoleDto(string Role);

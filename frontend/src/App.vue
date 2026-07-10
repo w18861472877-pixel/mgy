@@ -16,6 +16,7 @@ const OutsourcingPayment = defineAsyncComponent(() => import('./views/Outsourcin
 const Production = defineAsyncComponent(() => import('./views/Production.vue'))
 const ReportCenter = defineAsyncComponent(() => import('./views/ReportCenter.vue'))
 const Overview = defineAsyncComponent(() => import('./views/OverviewMetrics.vue'))
+const SkuProfitability = defineAsyncComponent(() => import('./views/SkuProfitability.vue'))
 
 const user = ref(getStoredUser())
 const menuOpen = ref(false)
@@ -38,6 +39,7 @@ const groups = [
       { key: 'cashflow', permission: 'overview', icon: '≋', name: '现金流量', comp: CashFlow, period: true },
       { key: 'inv', permission: 'inv', icon: '◫', name: '库存分析', comp: Inventory, period: true, dim: 'warehouse' },
       { key: 'cvp', permission: 'cvp', icon: '△', name: '本量利分析', comp: Cvp, period: true },
+      { key: 'sku-profitability', permission: 'overview', icon: '◇', name: 'SKU 盈利', comp: SkuProfitability, period: true },
       { key: 'prod', permission: 'prod', icon: '▣', name: '生产成本', comp: Production, period: true },
       { key: 'outsourcing-payment', permission: 'prod', icon: '￥', name: '委外付款', comp: OutsourcingPayment, period: true },
       { key: 'ai', permission: 'ai', icon: '✦', name: 'AI 分析', comp: Ai, period: true },
@@ -100,7 +102,7 @@ function openAccountSettings() {
 
 function selectItem(item) {
   active.value = item.key
-  if (item.key === 'cashflow') period.value = 'all'
+  if (item.key === 'cashflow' || item.key === 'sku-profitability') period.value = 'all'
 }
 
 function changeUnit() {

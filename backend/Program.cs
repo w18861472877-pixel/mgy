@@ -1037,6 +1037,218 @@ app.MapGet("/api/cvp", async (string? period, string? company) =>
     catch (Exception ex) { return Results.Problem(ex.ToString()); }
 });
 
+// ============ SKU 盈利分析 ============
+// 管理口径：销售直接成本取销售表四项成本；制造费用按直接成本占比分摊；
+// 管理/销售费用按收入占比分摊。既保留直接贡献，也展示分摊后的经营利润。
+app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
+{
+    try
+    {
+        period = NormPeriod(period);
+        var company2 = NormCompany(company);
+        using var db = Db();
+        var sw = Where(period, "订单时间");
+        var ew = Where(period, "月份");
+        var sc = CompanyAnd(company2);
+        var ec = CompanyAnd(company2);
+
+        var baseRows = (await db.QueryAsync<SkuProfitBase>($@"
+            WITH product AS (
+                SELECT
+                    ""SKU2"",
+                    MAX(NULLIF(NULLIF(TRIM(""中文名""),''),'#REF!')) AS product_name,
+                    MAX(NULLIF(NULLIF(TRIM(""产品类别""),''),'#REF!')) AS product_category
+                FROM dim_product
+                GROUP BY ""SKU2""
+            ), standard AS (
+                SELECT ""SKU2"", MAX(""单位成本"")::float8 AS standard_unit_cost
+                FROM fact_standard_cost
+                GROUP BY ""SKU2""
+            ), sales AS (
+                SELECT
+                    COALESCE(NULLIF(""SKU2"",''), NULLIF(""SKU"",''), '未编码') AS sku,
+                    MAX(NULLIF(NULLIF(TRIM(""产品类别""),''),'#REF!')) AS category,
+                    SUM(COALESCE(""数量"",0))::float8 AS qty,
+                    SUM(COALESCE(""销售价格"",0))::float8 AS revenue,
+                    SUM(COALESCE(""原单价"",0) * COALESCE(""数量"",0))::float8 AS original_revenue,
+                    SUM(COALESCE(""直接材料"",0))::float8 AS material,
+                    SUM(COALESCE(""委外加工"",0))::float8 AS outsourcing,
+                    SUM(COALESCE(""机加人工"",0))::float8 AS machining,
+                    SUM(COALESCE(""包装人工"",0))::float8 AS packaging,
+                    MIN(COALESCE(""销售单价"",0))::float8 AS min_price,
+                    MAX(COALESCE(""销售单价"",0))::float8 AS max_price,
+                    COUNT(*)::bigint AS row_count,
+                    COUNT(DISTINCT {YmExpr("订单时间")})::int AS active_months
+                FROM fact_sales
+                WHERE {sw}{sc}
+                GROUP BY COALESCE(NULLIF(""SKU2"",''), NULLIF(""SKU"",''), '未编码')
+            )
+            SELECT
+                s.sku AS Sku,
+                COALESCE(p.product_name, s.sku) AS Name,
+                COALESCE(s.category, p.product_category, '未分类') AS Category,
+                s.qty AS Qty,
+                s.revenue AS Revenue,
+                s.original_revenue AS OriginalRevenue,
+                s.material AS Material,
+                s.outsourcing AS Outsourcing,
+                s.machining AS Machining,
+                s.packaging AS Packaging,
+                s.min_price AS MinPrice,
+                s.max_price AS MaxPrice,
+                st.standard_unit_cost AS StandardUnitCost,
+                s.row_count AS RowCount,
+                s.active_months AS ActiveMonths
+            FROM sales s
+            LEFT JOIN product p ON p.""SKU2"" = s.sku
+            LEFT JOIN standard st ON st.""SKU2"" = s.sku
+            ORDER BY s.revenue DESC")).ToList();
+
+        var expense = await db.QuerySingleAsync<SkuProfitExpense>($@"
+            SELECT
+                COALESCE(SUM(CASE WHEN ""一级科目""='制造费用' THEN ""金额"" ELSE 0 END),0)::float8 Manufacturing,
+                COALESCE(SUM(CASE WHEN ""一级科目"" IN ('管理费用','销售费用') THEN ""金额"" ELSE 0 END),0)::float8 PeriodExpense
+            FROM fact_expense
+            WHERE {ew}{ec}");
+
+        var totalRevenue = baseRows.Sum(x => x.Revenue);
+        var totalQty = baseRows.Sum(x => x.Qty);
+        var totalDirectCost = baseRows.Sum(x => x.Material + x.Outsourcing + x.Machining + x.Packaging);
+
+        var rows = baseRows.Select(x =>
+        {
+            var directCost = x.Material + x.Outsourcing + x.Machining + x.Packaging;
+            var revenueShare = totalRevenue == 0 ? 0 : x.Revenue / totalRevenue;
+            var costShare = totalDirectCost == 0 ? revenueShare : directCost / totalDirectCost;
+            var allocatedManufacturing = expense.Manufacturing * costShare;
+            var allocatedPeriodExpense = expense.PeriodExpense * revenueShare;
+            var directContribution = x.Revenue - directCost;
+            var grossProfit = directContribution - allocatedManufacturing;
+            var operatingProfit = grossProfit - allocatedPeriodExpense;
+            var unitRevenue = x.Qty == 0 ? 0 : x.Revenue / x.Qty;
+            var unitDirectCost = x.Qty == 0 ? 0 : directCost / x.Qty;
+            var standardVariance = x.StandardUnitCost.HasValue ? unitDirectCost - x.StandardUnitCost.Value : (double?)null;
+            return new
+            {
+                sku = x.Sku,
+                name = x.Name,
+                category = x.Category,
+                qty = x.Qty,
+                revenue = x.Revenue,
+                originalRevenue = x.OriginalRevenue,
+                discountImpact = x.OriginalRevenue - x.Revenue,
+                directCost,
+                material = x.Material,
+                outsourcing = x.Outsourcing,
+                machining = x.Machining,
+                packaging = x.Packaging,
+                allocatedManufacturing,
+                allocatedPeriodExpense,
+                directContribution,
+                directMargin = x.Revenue == 0 ? 0 : directContribution / x.Revenue,
+                grossProfit,
+                grossMargin = x.Revenue == 0 ? 0 : grossProfit / x.Revenue,
+                operatingProfit,
+                operatingMargin = x.Revenue == 0 ? 0 : operatingProfit / x.Revenue,
+                unitRevenue,
+                unitDirectCost,
+                standardUnitCost = x.StandardUnitCost,
+                standardVariance,
+                standardVarianceRate = !x.StandardUnitCost.HasValue || x.StandardUnitCost.Value == 0 ? (double?)null : standardVariance / x.StandardUnitCost.Value,
+                minPrice = x.MinPrice,
+                maxPrice = x.MaxPrice,
+                rowCount = x.RowCount,
+                activeMonths = x.ActiveMonths,
+                status = operatingProfit < 0 ? "亏损" : (x.Revenue == 0 || operatingProfit / x.Revenue < 0.05 ? "低利润" : "盈利")
+            };
+        }).OrderByDescending(x => x.operatingProfit).ToList();
+
+        var monthlySales = (await db.QueryAsync<SkuProfitMonthlyBase>($@"
+            SELECT
+                {YmExpr("订单时间")} AS Ym,
+                SUM(COALESCE(""销售价格"",0))::float8 AS Revenue,
+                SUM(COALESCE(""数量"",0))::float8 AS Qty,
+                SUM(COALESCE(""直接材料"",0)+COALESCE(""委外加工"",0)+COALESCE(""机加人工"",0)+COALESCE(""包装人工"",0))::float8 AS DirectCost,
+                COUNT(DISTINCT COALESCE(NULLIF(""SKU2"",''), NULLIF(""SKU"",'')))::int AS SkuCount
+            FROM fact_sales
+            WHERE {sw}{sc}
+            GROUP BY {YmExpr("订单时间")}
+            HAVING {YmExpr("订单时间")} ~ '^\d{{4}}-\d{{2}}$'
+            ORDER BY Ym")).ToList();
+        var monthlyExpenses = (await db.QueryAsync<SkuProfitMonthlyExpense>($@"
+            SELECT
+                {YmExpr("月份")} AS Ym,
+                COALESCE(SUM(CASE WHEN ""一级科目""='制造费用' THEN ""金额"" ELSE 0 END),0)::float8 AS Manufacturing,
+                COALESCE(SUM(CASE WHEN ""一级科目"" IN ('管理费用','销售费用') THEN ""金额"" ELSE 0 END),0)::float8 AS PeriodExpense
+            FROM fact_expense
+            WHERE {ew}{ec}
+            GROUP BY {YmExpr("月份")}")).ToDictionary(x => x.Ym, StringComparer.OrdinalIgnoreCase);
+        var trend = monthlySales.Select(x =>
+        {
+            monthlyExpenses.TryGetValue(x.Ym, out var e);
+            var manufacturing = e?.Manufacturing ?? 0;
+            var periodExpense = e?.PeriodExpense ?? 0;
+            var operatingProfit = x.Revenue - x.DirectCost - manufacturing - periodExpense;
+            return new
+            {
+                ym = x.Ym,
+                revenue = x.Revenue,
+                qty = x.Qty,
+                directCost = x.DirectCost,
+                manufacturing,
+                periodExpense,
+                operatingProfit,
+                operatingMargin = x.Revenue == 0 ? 0 : operatingProfit / x.Revenue,
+                skuCount = x.SkuCount
+            };
+        }).ToList();
+
+        var allocatedManufacturingTotal = rows.Sum(x => x.allocatedManufacturing);
+        var allocatedPeriodExpenseTotal = rows.Sum(x => x.allocatedPeriodExpense);
+        var totalDirectContribution = totalRevenue - totalDirectCost;
+        var totalGrossProfit = rows.Sum(x => x.grossProfit);
+        var totalOperatingProfit = rows.Sum(x => x.operatingProfit);
+        var positiveProfit = rows.Where(x => x.operatingProfit > 0).Sum(x => x.operatingProfit);
+        var top10Positive = rows.Where(x => x.operatingProfit > 0).Take(10).Sum(x => x.operatingProfit);
+        return Results.Ok(new
+        {
+            period,
+            company = company2,
+            allocation = new
+            {
+                manufacturing = "制造费用按SKU直接成本占比分摊",
+                periodExpense = "管理费用、销售费用按SKU收入占比分摊"
+            },
+            summary = new
+            {
+                skuCount = rows.Count,
+                profitableSkuCount = rows.Count(x => x.operatingProfit >= 0),
+                lossSkuCount = rows.Count(x => x.operatingProfit < 0),
+                revenue = totalRevenue,
+                qty = totalQty,
+                directCost = totalDirectCost,
+                directContribution = totalDirectContribution,
+                directMargin = totalRevenue == 0 ? 0 : totalDirectContribution / totalRevenue,
+                manufacturing = allocatedManufacturingTotal,
+                sourceManufacturing = expense.Manufacturing,
+                unallocatedManufacturing = expense.Manufacturing - allocatedManufacturingTotal,
+                grossProfit = totalGrossProfit,
+                grossMargin = totalRevenue == 0 ? 0 : totalGrossProfit / totalRevenue,
+                periodExpense = allocatedPeriodExpenseTotal,
+                sourcePeriodExpense = expense.PeriodExpense,
+                unallocatedPeriodExpense = expense.PeriodExpense - allocatedPeriodExpenseTotal,
+                operatingProfit = totalOperatingProfit,
+                operatingMargin = totalRevenue == 0 ? 0 : totalOperatingProfit / totalRevenue,
+                lossAmount = -rows.Where(x => x.operatingProfit < 0).Sum(x => x.operatingProfit),
+                top10ProfitConcentration = positiveProfit == 0 ? 0 : top10Positive / positiveProfit
+            },
+            rows,
+            trend
+        });
+    }
+    catch (Exception ex) { return Results.Problem(ex.ToString()); }
+});
+
 // ============ 生产成本分析 ============
 app.MapGet("/api/production", async (string? period) =>
 {
@@ -2308,6 +2520,10 @@ record NameVal(string Name, double Value);
 record InvRow(string Type, double B30, double B3090, double B90180, double B180360, double B360);
 record StaleRow(string Code, string Name, string Wh, string Type, double Q30, double Q3090, double Q90180, double Q180360, double Q360, double B30, double B3090, double B90180, double B180360, double B360, double Qty, double Amt);
 record SkuRow(string Sku2, long Qty, double Rev, double Var);
+record SkuProfitBase(string Sku, string Name, string Category, double Qty, double Revenue, double OriginalRevenue, double Material, double Outsourcing, double Machining, double Packaging, double MinPrice, double MaxPrice, double? StandardUnitCost, long RowCount, int ActiveMonths);
+record SkuProfitExpense(double Manufacturing, double PeriodExpense);
+record SkuProfitMonthlyBase(string Ym, double Revenue, double Qty, double DirectCost, int SkuCount);
+record SkuProfitMonthlyExpense(string Ym, double Manufacturing, double PeriodExpense);
 record TrendRow(string Ym, double StdH, double ActH);
 record DiffRow(string Sku2, double Actual, double Standard);
 record CashSummary(double Income, double Payment, double Net, double ExTax, double OperatingNet, long Rows);

@@ -46,6 +46,7 @@ export const importDetailTable = (table, file, overwrite = true) => {
 export const getWarehouses = () => api.get('/inventory/warehouses').then(r => r.data)
 export const getInventory = (period, wh) => api.get('/inventory2', { params: { period, wh } }).then(r => r.data)
 export const getCvp = (period, company) => api.get('/cvp', { params: { period, company } }).then(r => r.data)
+export const getSkuProfitability = (period, company) => api.get('/sku-profitability', { params: { period, company } }).then(r => r.data)
 export const getProduction = (period) => api.get('/production', { params: { period } }).then(r => r.data)
 export const getOutsourcingPayment = (period, includeDetails = false) =>
   api.get('/outsourcing-payment', { params: { period, includeDetails } }).then(r => r.data)

@@ -56,13 +56,12 @@ async function send(text) {
   const question = (text ?? q.value).trim(); if (!question || busy.value) return
   msgs.value.push({ role: 'u', text: question }); q.value = ''; busy.value = true
   // 取数组里的响应式代理（直接改原始对象不会触发更新）
-  const a = msgs.value[msgs.value.push({ role: 'a', text: '', model: '', question, streaming: true, tools: [], reasoning: '', showReason: true, subs: [] }) - 1]
+  const a = msgs.value[msgs.value.push({ role: 'a', text: '', model: '', question, streaming: true, tools: [], subs: [] }) - 1]
   await scroll()
   try {
     await aiStream(question, props.period, props.company, convId.value, {
       onMeta: (m) => { a.model = m.model; if (m.conversationId) convId.value = m.conversationId },
       onInsights: (report) => { a.insights = report; insightReport.value = report },
-      onReasoning: (r) => { a.reasoning += r; scroll() },
       onSubagents: (tasks) => { a.subs = tasks.map(t => ({ task: t, done: false })); scroll() },
       onSubDone: (i) => { if (a.subs[i]) a.subs[i].done = true },
       onTool: (t) => { a.tools.push(t); scroll() },
@@ -72,7 +71,7 @@ async function send(text) {
   } catch (e) {
     a.text = (a.text || '') + '\n分析失败：' + (e?.message || e)
   } finally {
-    a.streaming = false; if (a.reasoning) a.showReason = false; busy.value = false
+    a.streaming = false; busy.value = false
     canvasMsg.value = a            // 回复完成 → 在右侧画布渲染
     await scroll(); await loadConvs()
   }
@@ -170,13 +169,6 @@ watch(() => [props.period, props.company], loadInsights)
     <section class="chatbox">
       <div class="msgs" ref="msgsEl">
         <div v-for="(m, i) in msgs" :key="i" class="m" :class="[m.role, { pick: m.role === 'a' && m.question }]" @click="pickCanvas(m)">
-          <div v-if="m.reasoning" class="think" @click.stop>
-            <div class="think-h" @click="m.showReason = !m.showReason">
-              <span>💭 思考过程{{ m.streaming ? '（推理中…）' : '' }}</span>
-              <span class="think-c">{{ m.showReason ? '收起 ▲' : '展开 ▼' }}</span>
-            </div>
-            <div v-show="m.showReason" class="think-b">{{ m.reasoning }}</div>
-          </div>
           <div v-if="m.subs && m.subs.length" class="subs">
             <div class="subs-h">🤖 子代理协作（{{ m.subs.filter(s => s.done).length }}/{{ m.subs.length }} 完成）</div>
             <div v-for="(s, si) in m.subs" :key="si" class="sub-i">

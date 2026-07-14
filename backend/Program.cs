@@ -1,8 +1,9 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Security.Cryptography;
 using System.ClientModel;
-using System.Security.Principal;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.AI;
 using OpenAI;
 using Anthropic.SDK;
@@ -14,13 +15,27 @@ using Npgsql;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls("http://localhost:5080");
-builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod()));
+var allowedOrigins = builder.Configuration.GetSection("Security:AllowedOrigins").Get<string[]>()
+    ?? ["http://127.0.0.1:5173", "http://localhost:5173"];
+builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.WithOrigins(allowedOrigins).AllowAnyHeader().AllowAnyMethod().AllowCredentials()));
+builder.Services.AddAiAbuseProtection(builder.Configuration);
+var protectionKeyDirectory = builder.Configuration["Security:DataProtection:KeyDirectory"]
+    ?? Path.Combine(builder.Environment.ContentRootPath, "security-keys");
+var dataProtection = builder.Services.AddDataProtection()
+    .SetApplicationName("FinanceAnalysisSystem")
+    .PersistKeysToFileSystem(new DirectoryInfo(protectionKeyDirectory));
+if (OperatingSystem.IsWindows()) dataProtection.ProtectKeysWithDpapi();
+builder.Services.AddSingleton<ModelKeyProtector>();
 
 var connStr = builder.Configuration.GetConnectionString("Pg")
     ?? "Host=127.0.0.1;Port=5433;Database=postgres;Username=postgres;Password=postgres";
 var slowRequestMs = builder.Configuration.GetValue("Monitoring:SlowRequestMs", 800);
 var slowSqlMs = builder.Configuration.GetValue("Monitoring:SlowSqlMs", 500);
 var maxMonitorEvents = builder.Configuration.GetValue("Monitoring:MaxMemoryEvents", 2000);
+var sessionHours = Math.Clamp(builder.Configuration.GetValue("Security:SessionHours", 12), 1, 168);
+var secureCookies = builder.Configuration.GetValue("Security:Cookies:Secure", false);
+var knownDefaultPasswords = builder.Configuration.GetSection("Security:PasswordPolicy:KnownDefaults").Get<string[]>() ?? ["123456"];
+var minimumPasswordLength = Math.Clamp(builder.Configuration.GetValue("Security:PasswordPolicy:MinimumLength", 12), 10, 128);
 var systemMonitor = new SystemMonitor(Path.Combine(builder.Environment.ContentRootPath, "logs"), slowRequestMs, slowSqlMs, maxMonitorEvents);
 builder.Services.AddSingleton(systemMonitor);
 builder.Services.AddHostedService(sp => new SqlMonitorWorker(connStr, sp.GetRequiredService<SystemMonitor>()));
@@ -38,6 +53,10 @@ builder.Services.AddHostedService(sp => new DatabaseBackupWorker(
     sp.GetRequiredService<DatabaseBackupService>(), sp.GetRequiredService<SystemMonitor>()));
 var aiInsightService = new AiInsightService(connStr);
 builder.Services.AddSingleton(aiInsightService);
+var aiAbuseGuard = new AiAbuseGuard(connStr, builder.Configuration);
+builder.Services.AddSingleton(aiAbuseGuard);
+var dataScopeGuard = new DataScopeGuard(connStr, builder.Configuration);
+builder.Services.AddSingleton(dataScopeGuard);
 // 技能(Skill)目录：业务知识(SKILL.md + reference/*.md)存于此，运行时按需读取，改规则无需重新编译
 var skillDir = builder.Configuration["Skill:Path"] ?? @"d:\mgy\mfg-cost-data";
 // 设计技能(slide-skill)：B(设计)角色专用，运行时按需读取，仅注入给设计AI，不给分析AI
@@ -45,41 +64,18 @@ var designSkillFile = builder.Configuration["Design:SkillFile"] ?? @"d:\mgy\slid
 Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
 var app = builder.Build();
+var modelKeyProtector = app.Services.GetRequiredService<ModelKeyProtector>();
 app.UseCors();
 app.UseSystemExceptionHandling(systemMonitor);
-
-// 轻量鉴权：从请求头 X-User / X-Role 读取当前用户（前端 localStorage 注入）。
-// 未登录请求保持匿名；“财务总监”兼容预算引擎内部使用的 admin 角色。
-app.Use(async (ctx, next) =>
-{
-    static string? DecodeHeader(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return null;
-        try { return Uri.UnescapeDataString(value); }
-        catch (UriFormatException) { return value; }
-    }
-
-    var user = DecodeHeader(ctx.Request.Headers["X-User"].FirstOrDefault());
-    var role = DecodeHeader(ctx.Request.Headers["X-Role"].FirstOrDefault());
-    if (!string.IsNullOrEmpty(user))
-    {
-        var identity = new GenericIdentity(user);
-        var roles = role == "财务总监"
-            ? new[] { role, "admin" }
-            : string.IsNullOrWhiteSpace(role) ? Array.Empty<string>() : new[] { role };
-        ctx.User = new GenericPrincipal(identity, roles);
-    }
-    else
-    {
-        ctx.User = new GenericPrincipal(new GenericIdentity(""), Array.Empty<string>());
-    }
-    await next();
-});
+app.UseServerSessionAuthentication(connStr);
+dataScopeGuard.UseMiddleware(app);
+aiAbuseGuard.UseMiddleware(app);
+app.UseRateLimiter();
 app.UseRequestMonitoring(systemMonitor);
 NpgsqlConnection Db() => new(connStr);
 var httpRaw = new HttpClient { Timeout = Timeout.InfiniteTimeSpan }; // 原生流式：超时由请求取消令牌控制
 
-// 启动迁移：llm_config.enabled（卡片「启用」开关）、app_user.password（登录，默认 123456）
+// 启动迁移：模型配置、服务端会话、密码哈希与 AI 会话所有权
 using (var initDb = Db())
     try
     {
@@ -103,15 +99,97 @@ using (var initDb = Db())
         await initDb.ExecuteAsync("ALTER TABLE llm_config ADD COLUMN IF NOT EXISTS max_tokens integer");
         await initDb.ExecuteAsync("ALTER TABLE llm_config ADD COLUMN IF NOT EXISTS top_p double precision");
         await initDb.ExecuteAsync("ALTER TABLE llm_config ADD COLUMN IF NOT EXISTS thinking text NOT NULL DEFAULT 'auto'");
+        var migratedModelKeys = await modelKeyProtector.MigratePlaintextKeysAsync(initDb);
+        if (migratedModelKeys > 0) Console.WriteLine($"[startup migration] protected {migratedModelKeys} model provider key(s)");
         await initDb.ExecuteAsync("ALTER TABLE app_user ADD COLUMN IF NOT EXISTS password text NOT NULL DEFAULT '123456'");
+        var passwordRows = await initDb.QueryAsync<PasswordMigrationRow>("SELECT id AS Id, password AS Password FROM app_user");
+        foreach (var row in passwordRows.Where(row => !SecurityGuard.IsPasswordHash(row.Password)))
+            await initDb.ExecuteAsync("UPDATE app_user SET password=@password WHERE id=@id",
+                new { id = row.Id, password = SecurityGuard.HashPassword(row.Password ?? "123456") });
+        await initDb.ExecuteAsync("ALTER TABLE app_user ALTER COLUMN password DROP DEFAULT");
+        await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS app_session(
+            token_hash char(64) PRIMARY KEY,
+            user_id int NOT NULL REFERENCES app_user(id) ON DELETE CASCADE,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            expires_at timestamptz NOT NULL,
+            revoked_at timestamptz)");
+        await initDb.ExecuteAsync("ALTER TABLE app_session ADD COLUMN IF NOT EXISTS csrf_hash text NOT NULL DEFAULT ''");
+        await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_app_session_user_expiry ON app_session(user_id, expires_at DESC)");
+        await initDb.ExecuteAsync("DELETE FROM app_session WHERE expires_at<=now() OR revoked_at IS NOT NULL");
         // AI 历史对话：会话表(含滚动摘要) + 消息表(全量保留，evicted 标记是否已挤出窗口)
         await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS ai_conversation(
             id serial PRIMARY KEY, title text DEFAULT '新对话', summary text DEFAULT '',
             created_at timestamp DEFAULT now(), updated_at timestamp DEFAULT now())");
+        await initDb.ExecuteAsync("ALTER TABLE ai_conversation ADD COLUMN IF NOT EXISTS owner_user_id int REFERENCES app_user(id)");
+        await initDb.ExecuteAsync("ALTER TABLE ai_conversation ADD COLUMN IF NOT EXISTS data_scope text NOT NULL DEFAULT ''");
+        await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_ai_conversation_owner_time ON ai_conversation(owner_user_id, updated_at DESC)");
         await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS ai_message(
             id serial PRIMARY KEY, conversation_id int, role text, content text,
             evicted boolean DEFAULT false, created_at timestamp DEFAULT now())");
         await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_ai_message_conv ON ai_message(conversation_id, id)");
+        await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS ai_report(
+            id serial PRIMARY KEY, title text, question text, content text, kind text,
+            created_at timestamp DEFAULT now())");
+        await initDb.ExecuteAsync("ALTER TABLE ai_report ADD COLUMN IF NOT EXISTS owner_user_id int REFERENCES app_user(id)");
+        await initDb.ExecuteAsync("ALTER TABLE ai_report ADD COLUMN IF NOT EXISTS data_scope text NOT NULL DEFAULT ''");
+        await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_ai_report_owner_time ON ai_report(owner_user_id, created_at DESC)");
+        await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS ai_usage_daily(
+            user_id int NOT NULL REFERENCES app_user(id) ON DELETE CASCADE,
+            usage_date date NOT NULL,
+            request_count int NOT NULL DEFAULT 0,
+            input_chars bigint NOT NULL DEFAULT 0,
+            output_chars bigint NOT NULL DEFAULT 0,
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY(user_id,usage_date))");
+        await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS ai_security_event(
+            id bigserial PRIMARY KEY,
+            occurred_at timestamptz NOT NULL DEFAULT now(),
+            request_id text NOT NULL,
+            user_id int NOT NULL REFERENCES app_user(id) ON DELETE CASCADE,
+            session_hash text NOT NULL DEFAULT '',
+            ip_hash char(64) NOT NULL,
+            user_agent_hash char(64) NOT NULL,
+            endpoint text NOT NULL,
+            method text NOT NULL,
+            prompt_hmac char(64) NOT NULL,
+            template_hmac char(64) NOT NULL,
+            input_chars int NOT NULL DEFAULT 0,
+            output_chars bigint NOT NULL DEFAULT 0,
+            velocity_signal smallint NOT NULL DEFAULT 0,
+            coverage_signal smallint NOT NULL DEFAULT 0,
+            similarity_signal smallint NOT NULL DEFAULT 0,
+            automation_signal smallint NOT NULL DEFAULT 0,
+            extraction_signal smallint NOT NULL DEFAULT 0,
+            risk_score smallint NOT NULL DEFAULT 0,
+            reason_codes text[] NOT NULL DEFAULT '{}',
+            decision text NOT NULL DEFAULT 'allow',
+            status_code int,
+            duration_ms bigint)");
+        await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_ai_security_user_time ON ai_security_event(user_id,occurred_at DESC)");
+        await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_ai_security_decision_time ON ai_security_event(decision,occurred_at DESC)");
+        await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS data_scope_security_event(
+            id bigserial PRIMARY KEY,
+            occurred_at timestamptz NOT NULL DEFAULT now(),
+            user_id int NOT NULL REFERENCES app_user(id) ON DELETE CASCADE,
+            data_scope text NOT NULL,
+            endpoint text NOT NULL,
+            method text NOT NULL,
+            reason_code text NOT NULL)");
+        await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_data_scope_security_time ON data_scope_security_event(user_id,occurred_at DESC)");
+        await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS app_data_import_log(
+            id bigserial PRIMARY KEY,
+            table_name text NOT NULL,
+            file_name text NOT NULL,
+            file_sha256 text NOT NULL,
+            import_mode text NOT NULL,
+            previous_rows bigint NOT NULL DEFAULT 0,
+            imported_rows bigint NOT NULL DEFAULT 0,
+            final_rows bigint NOT NULL DEFAULT 0,
+            imported_by text NOT NULL DEFAULT '',
+            backup_file text NOT NULL DEFAULT '',
+            imported_at timestamptz NOT NULL DEFAULT now())");
+        await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_data_import_log_table_time ON app_data_import_log(table_name, imported_at DESC)");
+        await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_data_import_log_hash ON app_data_import_log(table_name, file_sha256)");
         // ── 预算引擎 4 表 ──
         await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS budget_template(
             id serial PRIMARY KEY, name text NOT NULL, scope text NOT NULL DEFAULT 'expense',
@@ -249,6 +327,71 @@ static List<string> ParseCsvLine(string line)
     result.Add(cell.ToString());
     return result;
 }
+static async Task<long> SimulateCsvImportAsync(NpgsqlConnection db, string table, IReadOnlyList<string> columns,
+    string csvText, string mode, CancellationToken cancellationToken)
+{
+    await using var tx = await db.BeginTransactionAsync(cancellationToken);
+    var existingRows = await db.ExecuteScalarAsync<long>(new CommandDefinition(
+        $"SELECT COUNT(*) FROM {QuoteIdent(table)}", transaction: tx, cancellationToken: cancellationToken));
+    if (mode == "replace")
+        await db.ExecuteAsync(new CommandDefinition($"TRUNCATE TABLE {QuoteIdent(table)}", transaction: tx, cancellationToken: cancellationToken));
+    var quotedColumns = string.Join(",", columns.Select(QuoteIdent));
+    await using (var writer = await db.BeginTextImportAsync(
+        $"COPY {QuoteIdent(table)} ({quotedColumns}) FROM STDIN WITH (FORMAT csv, HEADER true, NULL '')", cancellationToken))
+    {
+        await writer.WriteAsync(csvText.AsMemory(), cancellationToken);
+    }
+    var finalRows = await db.ExecuteScalarAsync<long>(new CommandDefinition(
+        $"SELECT COUNT(*) FROM {QuoteIdent(table)}", transaction: tx, cancellationToken: cancellationToken));
+    await tx.RollbackAsync(cancellationToken);
+    return mode == "append" ? Math.Max(0, finalRows - existingRows) : finalRows;
+}
+static async Task<ImportBackupInfo> CreateImportBackupAsync(NpgsqlConnection db, NpgsqlTransaction tx,
+    string table, IReadOnlyList<string> columns, string backupDirectory, string sourceFile, string user,
+    long rowCount, CancellationToken cancellationToken)
+{
+    Directory.CreateDirectory(backupDirectory);
+    var safeTable = Regex.Replace(table, @"[^A-Za-z0-9_.-]", "_");
+    var createdAt = DateTime.Now;
+    var fileName = $"{safeTable}_{createdAt:yyyyMMdd_HHmmss_fff}.csv";
+    var finalPath = Path.Combine(backupDirectory, fileName);
+    var temporaryPath = finalPath + ".tmp";
+    try
+    {
+        var quotedColumns = string.Join(",", columns.Select(QuoteIdent));
+        using (var reader = await db.BeginTextExportAsync(
+            $"COPY {QuoteIdent(table)} ({quotedColumns}) TO STDOUT WITH (FORMAT csv, HEADER true)", cancellationToken))
+        await using (var writer = new StreamWriter(temporaryPath, false, new UTF8Encoding(true)))
+        {
+            var buffer = new char[81920];
+            int read;
+            while ((read = await reader.ReadAsync(buffer.AsMemory(), cancellationToken)) > 0)
+                await writer.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+        }
+        File.Move(temporaryPath, finalPath, true);
+        await using var stream = File.OpenRead(finalPath);
+        var sha256 = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken)).ToLowerInvariant();
+        var info = new ImportBackupInfo(fileName, Path.Combine("import-backups", fileName).Replace('\\', '/'),
+            rowCount, sha256, createdAt);
+        var metadata = new { table, sourceFile, user, rowCount, sha256, createdAt, backupFile = fileName };
+        await File.WriteAllTextAsync(finalPath + ".json", JsonSerializer.Serialize(metadata, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true }), cancellationToken);
+
+        var snapshots = Directory.EnumerateFiles(backupDirectory, safeTable + "_*.csv", SearchOption.TopDirectoryOnly)
+            .OrderByDescending(File.GetLastWriteTimeUtc).ToList();
+        foreach (var old in snapshots.Skip(10))
+        {
+            try { File.Delete(old); } catch { }
+            try { File.Delete(old + ".json"); } catch { }
+        }
+        return info;
+    }
+    catch
+    {
+        try { if (File.Exists(temporaryPath)) File.Delete(temporaryPath); } catch { }
+        try { if (File.Exists(finalPath)) File.Delete(finalPath); } catch { }
+        throw;
+    }
+}
 static string TableCnName(string table) => table switch
 {
     "fact_sales" => "销售明细",
@@ -312,7 +455,12 @@ app.MapGet("/api/detail/tables", async () =>
             t.table_name AS name,
             COALESCE(obj_description(c.oid, 'pg_class'), '') AS comment,
             GREATEST(COALESCE(s.n_live_tup, 0), COALESCE(c.reltuples, 0))::bigint AS row_count,
-            COUNT(cols.column_name)::int AS column_count
+            COUNT(cols.column_name)::int AS column_count,
+            to_char(il.imported_at AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD HH24:MI:SS') AS latest_import_at,
+            il.file_name AS latest_import_file,
+            il.import_mode AS latest_import_mode,
+            il.imported_rows AS latest_import_rows,
+            il.imported_by AS latest_import_by
         FROM information_schema.tables t
         JOIN pg_namespace n ON n.nspname = t.table_schema
         JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name
@@ -320,10 +468,18 @@ app.MapGet("/api/detail/tables", async () =>
         LEFT JOIN information_schema.columns cols
             ON cols.table_schema = t.table_schema
            AND cols.table_name = t.table_name
+        LEFT JOIN LATERAL (
+            SELECT imported_at, file_name, import_mode, imported_rows, imported_by
+            FROM app_data_import_log
+            WHERE table_name=t.table_name
+            ORDER BY imported_at DESC, id DESC
+            LIMIT 1
+        ) il ON true
         WHERE t.table_schema = 'public'
           AND t.table_type = 'BASE TABLE'
           AND (t.table_name LIKE 'fact\_%' ESCAPE '\' OR t.table_name LIKE 'dim\_%' ESCAPE '\')
-        GROUP BY t.table_name, c.oid, s.n_live_tup, c.reltuples
+        GROUP BY t.table_name, c.oid, s.n_live_tup, c.reltuples,
+                 il.imported_at, il.file_name, il.import_mode, il.imported_rows, il.imported_by
         ORDER BY
             CASE
                 WHEN t.table_name LIKE 'fact_%' THEN 1
@@ -347,7 +503,12 @@ app.MapGet("/api/detail/tables", async () =>
             comment = (string?)r.comment ?? "",
             rowCount = (long)r.row_count,
             columnCount = (int)r.column_count,
-            category = TableCategory(name)
+            category = TableCategory(name),
+            latestImportAt = (string?)r.latest_import_at,
+            latestImportFile = (string?)r.latest_import_file,
+            latestImportMode = (string?)r.latest_import_mode,
+            latestImportRows = r.latest_import_rows == null ? (long?)null : (long)r.latest_import_rows,
+            latestImportBy = (string?)r.latest_import_by
         };
     });
 
@@ -405,15 +566,17 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
     try
     {
         if (!ctx.User.IsInRole("admin") && !ctx.User.IsInRole("成本会计"))
-            return Results.Json(new { message = "无权覆盖导入数据" }, statusCode: 403);
+            return Results.Json(new { message = "无权导入数据" }, statusCode: 403);
         var form = await ctx.Request.ReadFormAsync();
         var table = form["table"].FirstOrDefault()?.Trim();
-        var overwrite = string.Equals(form["overwrite"].FirstOrDefault(), "true", StringComparison.OrdinalIgnoreCase);
+        var mode = form["mode"].FirstOrDefault()?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(mode) && string.Equals(form["overwrite"].FirstOrDefault(), "true", StringComparison.OrdinalIgnoreCase)) mode = "replace";
+        var confirmed = string.Equals(form["confirm"].FirstOrDefault(), "true", StringComparison.OrdinalIgnoreCase);
         var file = form.Files.GetFile("file");
 
         if (string.IsNullOrWhiteSpace(table)) return Results.BadRequest(new { message = "请选择目标数据表" });
         if (!IsDetailDataTable(table)) return Results.BadRequest(new { message = "仅允许导入事实表和维度表" });
-        if (!overwrite) return Results.BadRequest(new { message = "请确认覆盖导入" });
+        if (mode is not ("replace" or "append")) return Results.BadRequest(new { message = "导入模式必须为覆盖或追加" });
         if (file == null || file.Length == 0) return Results.BadRequest(new { message = "请选择要导入的 CSV 文件" });
         if (!file.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
             return Results.BadRequest(new { message = "当前仅支持 CSV 文件导入" });
@@ -444,6 +607,7 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
             fileBytes = ms.ToArray();
         }
         var csvText = DecodeCsvBytes(fileBytes);
+        var fileSha256 = Convert.ToHexString(SHA256.HashData(fileBytes)).ToLowerInvariant();
         if (string.IsNullOrWhiteSpace(csvText)) return Results.BadRequest(new { message = "CSV 文件内容为空" });
 
         var firstLineEnd = csvText.IndexOfAny(new[] { '\r', '\n' });
@@ -462,26 +626,94 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
             });
         }
 
-        await using var tx = await db.BeginTransactionAsync();
-        await db.ExecuteAsync($"TRUNCATE TABLE {QuoteIdent(table)}", transaction: tx);
+        var duplicate = await db.QueryFirstOrDefaultAsync<ImportDuplicateRow>(@"
+            SELECT file_name AS FileName,
+                   to_char(imported_at AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD HH24:MI:SS') AS ImportedAt,
+                   imported_by AS ImportedBy
+            FROM app_data_import_log
+            WHERE table_name=@table AND file_sha256=@fileSha256
+            ORDER BY imported_at DESC, id DESC LIMIT 1", new { table, fileSha256 });
+
+        var cancellationToken = ctx.RequestAborted;
+        var existingRows = await db.ExecuteScalarAsync<long>(new CommandDefinition(
+            $"SELECT COUNT(*) FROM {QuoteIdent(table)}", cancellationToken: cancellationToken));
+        if (!confirmed)
+        {
+            var importedRows = await SimulateCsvImportAsync(db, table, columns, csvText, mode, cancellationToken);
+            return Results.Ok(new
+            {
+                ok = true,
+                validated = true,
+                requiresConfirmation = true,
+                table,
+                cnName = TableCnName(table),
+                fileName = file.FileName,
+                mode,
+                existingRows,
+                importedRows,
+                finalRows = mode == "replace" ? importedRows : existingRows + importedRows,
+                columns = columns.Count,
+                duplicateFile = duplicate != null,
+                previousImport = duplicate,
+                message = duplicate != null
+                    ? $"检测到相同内容曾于 {duplicate.ImportedAt} 导入（文件：{duplicate.FileName}）"
+                    : mode == "replace"
+                    ? $"校验通过；确认后将用 {importedRows:N0} 条数据覆盖现有 {existingRows:N0} 条数据"
+                    : $"校验通过；确认后将在现有 {existingRows:N0} 条数据后追加 {importedRows:N0} 条数据"
+            });
+        }
+
+        await using var tx = await db.BeginTransactionAsync(cancellationToken);
+        await db.ExecuteAsync(new CommandDefinition($"LOCK TABLE {QuoteIdent(table)} IN ACCESS EXCLUSIVE MODE", transaction: tx, cancellationToken: cancellationToken));
+        existingRows = await db.ExecuteScalarAsync<long>(new CommandDefinition(
+            $"SELECT COUNT(*) FROM {QuoteIdent(table)}", transaction: tx, cancellationToken: cancellationToken));
+        var backupDirectory = Path.Combine(builder.Environment.ContentRootPath, "import-backups");
+        var backup = await CreateImportBackupAsync(db, tx, table, columns, backupDirectory, file.FileName,
+            ctx.User.Identity?.Name ?? "", existingRows, cancellationToken);
+        if (mode == "replace")
+            await db.ExecuteAsync(new CommandDefinition($"TRUNCATE TABLE {QuoteIdent(table)}", transaction: tx, cancellationToken: cancellationToken));
         var quotedColumns = string.Join(",", columns.Select(QuoteIdent));
         await using (var writer = await db.BeginTextImportAsync(
-            $"COPY {QuoteIdent(table)} ({quotedColumns}) FROM STDIN WITH (FORMAT csv, HEADER true, NULL '')"))
+            $"COPY {QuoteIdent(table)} ({quotedColumns}) FROM STDIN WITH (FORMAT csv, HEADER true, NULL '')", cancellationToken))
         {
-            await writer.WriteAsync(csvText);
+            await writer.WriteAsync(csvText.AsMemory(), cancellationToken);
         }
-        await tx.CommitAsync();
+        var rowCount = await db.ExecuteScalarAsync<long>(new CommandDefinition(
+            $"SELECT COUNT(*) FROM {QuoteIdent(table)}", transaction: tx, cancellationToken: cancellationToken));
+        var importedCount = mode == "replace" ? rowCount : Math.Max(0, rowCount - existingRows);
+        await db.ExecuteAsync(new CommandDefinition(@"
+            INSERT INTO app_data_import_log(
+                table_name,file_name,file_sha256,import_mode,previous_rows,imported_rows,final_rows,imported_by,backup_file)
+            VALUES(@table,@fileName,@fileSha256,@mode,@existingRows,@importedCount,@rowCount,@importedBy,@backupFile)",
+            new
+            {
+                table,
+                fileName = file.FileName,
+                fileSha256,
+                mode,
+                existingRows,
+                importedCount,
+                rowCount,
+                importedBy = ctx.User.Identity?.Name ?? "",
+                backupFile = backup.RelativePath
+            }, transaction: tx, cancellationToken: cancellationToken));
+        await tx.CommitAsync(cancellationToken);
 
-        var rowCount = await db.ExecuteScalarAsync<long>($"SELECT COUNT(*) FROM {QuoteIdent(table)}");
         return Results.Ok(new
         {
             ok = true,
+            validated = true,
+            requiresConfirmation = false,
             table,
             cnName = TableCnName(table),
             fileName = file.FileName,
+            mode,
+            existingRows,
+            importedRows = importedCount,
             rows = rowCount,
             columns = columns.Count,
-            importedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+            importedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+            backup
         });
     }
     catch (PostgresException ex)
@@ -1414,13 +1646,17 @@ app.MapGet("/api/production", async (string? period) =>
 });
 
 // ============ 委外付款 ============
-app.MapGet("/api/outsourcing-payment", async (string? period, bool? includeDetails) =>
+app.MapGet("/api/outsourcing-payment", async (HttpContext httpCtx, string? period, bool? includeDetails) =>
 {
     try
     {
         period = NormPeriod(period);
         using var db = Db();
-        var ow = Where(period, "验收/退货日").Replace("\"验收/退货日\"", "o.\"验收/退货日\"");
+        var scopePolicy = DataScopeGuard.Current(httpCtx);
+        var sitePrefix = scopePolicy.Kind == DataScopeKind.Site ? scopePolicy.Value + "%" : null;
+        var siteAnd = sitePrefix == null ? "" : " AND o.\"仓库名称\" LIKE @sitePrefix";
+        var scopeParams = new { sitePrefix };
+        var ow = Where(period, "验收/退货日").Replace("\"验收/退货日\"", "o.\"验收/退货日\"") + siteAnd;
 
         var rows = (await db.QueryAsync($@"
             WITH cost AS (
@@ -1491,7 +1727,7 @@ app.MapGet("/api/outsourcing-payment", async (string? period, bool? includeDetai
                 COUNT(*)::int AS ""rowCount""
             FROM priced
             GROUP BY ym, supplier_code, supplier_name, process_code, process_name
-            ORDER BY ym DESC, ""payable"" DESC, supplier_name, process_name")).ToList();
+            ORDER BY ym DESC, ""payable"" DESC, supplier_name, process_name", scopeParams)).ToList();
 
         var unmatchedPrices = (await db.QueryAsync($@"
             WITH process_names AS (
@@ -1580,7 +1816,7 @@ app.MapGet("/api/outsourcing-payment", async (string? period, bool? includeDetai
             FROM unmatched
             GROUP BY ym, sku_code, sku_name, spec, supplier_code, supplier_name, process_code, process_name
             ORDER BY ym DESC, ""documentAmount"" DESC, supplier_name, process_name, sku_code
-            LIMIT 200")).ToList();
+            LIMIT 200", scopeParams)).ToList();
 
         var supplierSkuDetails = includeDetails == true ? (await db.QueryAsync($@"
             WITH process_names AS (
@@ -1658,7 +1894,7 @@ app.MapGet("/api/outsourcing-payment", async (string? period, bool? includeDetai
                 (sign * original_amount_with_tax)::float8 AS ""originalAmountWithTax"",
                 1::int AS ""rowCount""
             FROM priced
-            ORDER BY ym DESC, supplier_name, process_name, sku_code, to_date(receipt_date, 'YYYY-MM-DD'), document_no")).ToList() : new List<dynamic>();
+            ORDER BY ym DESC, supplier_name, process_name, sku_code, to_date(receipt_date, 'YYYY-MM-DD'), document_no", scopeParams)).ToList() : new List<dynamic>();
 
         var monthly = rows
             .GroupBy(r => (string)r.ym)
@@ -1738,7 +1974,8 @@ app.MapPost("/api/llm", async (HttpContext ctx, LlmDto d) =>
     if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "仅财务总监可管理模型" }, statusCode: 403);
     using var db = Db();
     var th = d.Thinking == "enabled" || d.Thinking == "disabled" ? d.Thinking : "auto";
-    var p = new { d.Id, d.Provider, d.Model, d.BaseUrl, d.ApiKey, d.Temperature, d.MaxTokens, d.TopP, Thinking = th };
+    var encryptedApiKey = modelKeyProtector.Protect(d.ApiKey);
+    var p = new { d.Id, d.Provider, d.Model, d.BaseUrl, ApiKey = encryptedApiKey, d.Temperature, d.MaxTokens, d.TopP, Thinking = th };
     if (d.Id > 0) await db.ExecuteAsync("UPDATE llm_config SET provider=@Provider,model=@Model,base_url=@BaseUrl,api_key=CASE WHEN @ApiKey='' THEN api_key ELSE @ApiKey END,temperature=@Temperature,max_tokens=@MaxTokens,top_p=@TopP,thinking=@Thinking,status='未测试' WHERE id=@Id", p);
     else await db.ExecuteAsync("INSERT INTO llm_config(provider,model,base_url,api_key,temperature,max_tokens,top_p,thinking) VALUES(@Provider,@Model,@BaseUrl,@ApiKey,@Temperature,@MaxTokens,@TopP,@Thinking)", p);
     return Results.Ok(new { ok = true });
@@ -1766,13 +2003,18 @@ app.MapPost("/api/llm/{id}/test", async (HttpContext ctx, int id) =>
     { await db.ExecuteAsync("UPDATE llm_config SET status='未配置Key' WHERE id=@id", new { id }); return Results.Ok(new { ok = false, status = "未配置Key", message = "请先填写 API Key" }); }
     try
     {
-        using var client = BuildChatClient((string)c.base_url, (string)c.api_key, (string)c.model);
+        var apiKey = modelKeyProtector.Unprotect((string)c.api_key);
+        using var client = BuildChatClient((string)c.base_url, apiKey, (string)c.model);
         var r = await client.GetResponseAsync(new List<ChatMessage> { new(ChatRole.User, "请只回复两个字：正常") }, new ChatOptions { ModelId = (string)c.model, MaxOutputTokens = 32 });
         await db.ExecuteAsync("UPDATE llm_config SET status='正常' WHERE id=@id", new { id });
         return Results.Ok(new { ok = true, status = "正常", message = "连通正常", reply = Trunc(r.Text, 80) });
     }
     catch (Exception ex)
-    { await db.ExecuteAsync("UPDATE llm_config SET status='连接失败' WHERE id=@id", new { id }); return Results.Ok(new { ok = false, status = "连接失败", message = ex.Message }); }
+    {
+        Console.Error.WriteLine($"[llm-test] provider connection failed for config {id}: {ex.GetType().Name}");
+        await db.ExecuteAsync("UPDATE llm_config SET status='连接失败' WHERE id=@id", new { id });
+        return Results.Ok(new { ok = false, status = "连接失败", message = "模型连接测试失败，请检查地址、模型名和密钥。" });
+    }
 });
 
 // ============ AI 分析 ============
@@ -1848,22 +2090,28 @@ List<ChatMessage> BuildMsgsH(string summaryNote, List<ChatMessage> turns, string
     return list;
 }
 
-// 确保会话存在（无则按首个问题建标题）
-async Task<int> EnsureConversation(NpgsqlConnection db, int convId, string question)
+// 确保会话属于当前用户（新会话按首个问题建标题）
+async Task<int?> EnsureConversation(NpgsqlConnection db, int convId, string question, int ownerUserId, string dataScope, bool isAdmin)
 {
-    if (convId > 0 && await db.ExecuteScalarAsync<int?>("SELECT id FROM ai_conversation WHERE id=@convId", new { convId }) != null)
-        return convId;
+    if (convId > 0)
+        return await db.ExecuteScalarAsync<int?>(
+            "SELECT id FROM ai_conversation WHERE id=@convId AND owner_user_id=@ownerUserId AND (@isAdmin OR data_scope=@dataScope)",
+            new { convId, ownerUserId, dataScope, isAdmin });
     string title = Regex.Replace(question ?? "", @"\s+", " ").Trim();
     title = title.Length == 0 ? "新对话" : (title.Length > 30 ? title.Substring(0, 30) : title);
-    return await db.ExecuteScalarAsync<int>("INSERT INTO ai_conversation(title) VALUES(@title) RETURNING id", new { title });
+    return await db.ExecuteScalarAsync<int>(
+        "INSERT INTO ai_conversation(title,owner_user_id,data_scope) VALUES(@title,@ownerUserId,@dataScope) RETURNING id",
+        new { title, ownerUserId, dataScope });
 }
 
 // 窗口上下文管理：从最新往回累计 ≤80000 字符；超额老轮挤出、压成 ≤200 字并入摘要（成本恒定、不硬忘）
-async Task<(string summaryNote, List<ChatMessage> turns)> BuildHistory(NpgsqlConnection db, int convId)
+async Task<(string summaryNote, List<ChatMessage> turns)> BuildHistory(NpgsqlConnection db, int convId, int ownerUserId)
 {
     const int BUDGET = 80000, DIGEST = 200;
     if (convId <= 0) return ("", new List<ChatMessage>());
-    var conv = await db.QueryFirstOrDefaultAsync("SELECT summary FROM ai_conversation WHERE id=@convId", new { convId });
+    var conv = await db.QueryFirstOrDefaultAsync(
+        "SELECT summary FROM ai_conversation WHERE id=@convId AND owner_user_id=@ownerUserId",
+        new { convId, ownerUserId });
     if (conv == null) return ("", new List<ChatMessage>());
     string summary = (string)(conv.summary ?? "");
     var msgs = (await db.QueryAsync("SELECT id, role, content FROM ai_message WHERE conversation_id=@convId AND evicted=false ORDER BY id", new { convId })).ToList();
@@ -2106,7 +2354,7 @@ async Task<string> RunSubagent(string baseUrl, string apiKey, string model, stri
     return fc;
 }
 
-// 原生流式 Agent(OpenAI 兼容)：实时透出 reasoning(思考) 与 content(答案)，手动跑工具循环；支持派发子代理；返回最终答案文本
+// 原生流式 Agent(OpenAI 兼容)：仅向客户端发送最终答案与安全的工具状态，不透出模型推理过程
 async Task<string> StreamOpenAiAgent(string baseUrl, string apiKey, string model, List<Dictionary<string, object?>> msgs, string sharedCtx, Dictionary<string, object?> extra, Func<object, Task> send, CancellationToken ct)
 {
     const int MAX_ROUNDS = 24;
@@ -2114,7 +2362,7 @@ async Task<string> StreamOpenAiAgent(string baseUrl, string apiKey, string model
         new { type = "function", function = new { name = "dispatch_subagents", description = "复杂且可拆分为多个独立子分析的大任务时，一次派出最多8个子代理并行执行；每个子代理拥有完整数据库工具、独立取数并返回结论，最后由你汇总。简单问题请自己查、不要滥用。", parameters = new { type = "object", properties = new { tasks = new { type = "array", items = new { type = "string" }, description = "子任务描述列表(1-8条，每条独立、自包含)" } }, required = new[] { "tasks" } } } }
     ).ToArray();
 
-    // 发一次流式请求：实时透出 reasoning/content，累积工具调用；withTools=false 时强制收尾不再调工具
+    // 发一次流式请求：累积工具调用并发送最终答案；withTools=false 时强制收尾不再调工具
     async Task<(string content, SortedDictionary<int, (string id, string name, StringBuilder args)> tcs)> Once(bool withTools)
     {
         var payload = new Dictionary<string, object?> { ["model"] = model, ["stream"] = true, ["messages"] = msgs };
@@ -2144,8 +2392,6 @@ async Task<string> StreamOpenAiAgent(string baseUrl, string apiKey, string model
                 delta = d.Clone();
             }
             catch { continue; }
-            if ((delta.TryGetProperty("reasoning_content", out var rc) || delta.TryGetProperty("reasoning", out rc)) && rc.ValueKind == JsonValueKind.String)
-            { var s = rc.GetString(); if (!string.IsNullOrEmpty(s)) await send(new { reasoning = s }); }
             if (delta.TryGetProperty("content", out var cc) && cc.ValueKind == JsonValueKind.String)
             { var s = cc.GetString(); if (!string.IsNullOrEmpty(s)) { content.Append(s); await send(new { delta = s }); } }
             if (withTools && delta.TryGetProperty("tool_calls", out var arr) && arr.ValueKind == JsonValueKind.Array)
@@ -2293,8 +2539,19 @@ string RuleFromOv(string period, Dictionary<string, object> ov)
 async Task<dynamic?> PickModel(NpgsqlConnection db, string role)
 {
     string col = role == "designer" ? "is_designer" : "is_analyst";
-    return await db.QueryFirstOrDefaultAsync($"SELECT * FROM llm_config WHERE {col}=true AND api_key<>'' LIMIT 1")
+    var row = await db.QueryFirstOrDefaultAsync($"SELECT * FROM llm_config WHERE {col}=true AND api_key<>'' LIMIT 1")
         ?? await db.QueryFirstOrDefaultAsync("SELECT * FROM llm_config WHERE is_default=true AND api_key<>'' LIMIT 1");
+    if (row == null) return null;
+    return new
+    {
+        base_url = (string)row.base_url,
+        api_key = modelKeyProtector.Unprotect((string)row.api_key),
+        model = (string)row.model,
+        temperature = row.temperature == null ? (double?)null : Convert.ToDouble(row.temperature),
+        max_tokens = row.max_tokens == null ? (int?)null : Convert.ToInt32(row.max_tokens),
+        top_p = row.top_p == null ? (double?)null : Convert.ToDouble(row.top_p),
+        thinking = (string?)row.thinking ?? "auto"
+    };
 }
 
 // 加载设计技能(slide-skill)正文：作为设计(B)角色的系统提示词，运行时读取、改文件即生效
@@ -2308,16 +2565,19 @@ string LoadDesignSkill()
     catch (Exception ex) { return "（设计技能读取失败，按通用规则设计）错误：" + ex.Message; }
 }
 
-app.MapPost("/api/ai/analyze", async (AskDto ask) =>
+app.MapPost("/api/ai/analyze", async (HttpContext httpCtx, AskDto ask) =>
 {
     try
     {
+        var ownerUserId = SecurityGuard.GetUserId(httpCtx.User);
         using var db = Db();
         var (period, ov, ctx) = await PrepAi(db, ask.Period, ask.Company);
         var insightReport = await aiInsightService.GenerateAsync(period, NormCompany(ask.Company));
         var analysisContext = ctx + "\n\n" + aiInsightService.ToPromptContext(insightReport);
-        int convId = await EnsureConversation(db, ask.ConvId ?? 0, ask.Question);
-        var (summaryNote, turns) = await BuildHistory(db, convId);
+        var convId = await EnsureConversation(db, ask.ConvId ?? 0, ask.Question, ownerUserId,
+            SecurityGuard.GetDataScope(httpCtx.User), httpCtx.User.IsInRole("admin"));
+        if (convId == null) return Results.NotFound(new { message = "会话不存在" });
+        var (summaryNote, turns) = await BuildHistory(db, convId.Value, ownerUserId);
         var def = await PickModel(db, "analyst");
         string answer, model;
         if (def != null)
@@ -2332,8 +2592,8 @@ app.MapPost("/api/ai/analyze", async (AskDto ask) =>
             catch (Exception ex) { answer = "调用大模型失败，已回退到规则分析。\n\n" + RuleFromOv(period, ov) + "\n\n(错误: " + ex.Message + ")"; }
         }
         else { model = "内置规则引擎(未配置大模型Key)"; answer = RuleFromOv(period, ov); }
-        await StoreTurn(db, convId, ask.Question, answer);
-        return Results.Ok(new { period, model, context = ctx, answer, conversationId = convId, insights = insightReport });
+        await StoreTurn(db, convId.Value, ask.Question, answer);
+        return Results.Ok(new { period, model, answer, conversationId = convId.Value, insights = insightReport });
     }
     catch (Exception ex) { return Results.Problem(ex.ToString()); }
 });
@@ -2345,8 +2605,11 @@ app.MapPost("/api/ai/stream", async (HttpContext httpCtx, AskDto ask) =>
     var (period, ov, ctx) = await PrepAi(db, ask.Period, ask.Company);
     var insightReport = await aiInsightService.GenerateAsync(period, NormCompany(ask.Company), httpCtx.RequestAborted);
     var analysisContext = ctx + "\n\n" + aiInsightService.ToPromptContext(insightReport);
-    int convId = await EnsureConversation(db, ask.ConvId ?? 0, ask.Question);
-    var (summaryNote, turns) = await BuildHistory(db, convId);
+    var ownerUserId = SecurityGuard.GetUserId(httpCtx.User);
+    var convId = await EnsureConversation(db, ask.ConvId ?? 0, ask.Question, ownerUserId,
+        SecurityGuard.GetDataScope(httpCtx.User), httpCtx.User.IsInRole("admin"));
+    if (convId == null) { httpCtx.Response.StatusCode = StatusCodes.Status404NotFound; return; }
+    var (summaryNote, turns) = await BuildHistory(db, convId.Value, ownerUserId);
     var resp0 = httpCtx.Response;
     resp0.ContentType = "text/event-stream; charset=utf-8";
     resp0.Headers["Cache-Control"] = "no-cache";
@@ -2355,14 +2618,14 @@ app.MapPost("/api/ai/stream", async (HttpContext httpCtx, AskDto ask) =>
 
     var def = await PickModel(db, "analyst");
     string model = def == null ? "内置规则引擎(未配置大模型Key)" : (string)def.provider + "/" + (string)def.model;
-    await Send(new { meta = new { period, model, context = ctx, conversationId = convId } });
+    await Send(new { meta = new { period, model, conversationId = convId.Value } });
     await Send(new { insights = insightReport });
 
     if (def == null)
     {
         var ans = RuleFromOv(period, ov);
         await Send(new { delta = ans });
-        await StoreTurn(db, convId, ask.Question, ans);
+        await StoreTurn(db, convId.Value, ask.Question, ans);
         await Send(new { done = true }); return;
     }
     bool anthropic = ((string)def.base_url ?? "").Contains("anthropic", StringComparison.OrdinalIgnoreCase);
@@ -2379,20 +2642,20 @@ app.MapPost("/api/ai/stream", async (HttpContext httpCtx, AskDto ask) =>
                 if (!string.IsNullOrEmpty(upd.Text)) { full.Append(upd.Text); await Send(new { delta = upd.Text }); }
             }
         }
-        else   // OpenAI 兼容(DeepSeek/通义/GLM/Ollama)：原生流式，透出 reasoning 思考过程
+        else   // OpenAI 兼容(DeepSeek/通义/GLM/Ollama)：原生流式，只向浏览器发送最终答案
         {
             var ans = await StreamOpenAiAgent((string)def.base_url, (string)def.api_key, (string)def.model,
                 RawMsgs(summaryNote, turns, ask.Question, analysisContext), analysisContext, OaiExtra(def), Send, httpCtx.RequestAborted);
             full.Append(ans);
         }
-        await StoreTurn(db, convId, ask.Question, full.Length > 0 ? full.ToString() : "(空)");
+        await StoreTurn(db, convId.Value, ask.Question, full.Length > 0 ? full.ToString() : "(空)");
         await Send(new { done = true });
     }
-    catch (OperationCanceledException) { if (full.Length > 0) await StoreTurn(db, convId, ask.Question, full.ToString()); }
+    catch (OperationCanceledException) { if (full.Length > 0) await StoreTurn(db, convId.Value, ask.Question, full.ToString()); }
     catch (Exception ex)
     {
         var fb = "调用大模型失败，已回退规则分析。\n\n" + RuleFromOv(period, ov) + "\n\n(错误: " + ex.Message + ")";
-        try { await Send(new { delta = fb }); await StoreTurn(db, convId, ask.Question, fb); await Send(new { done = true }); } catch { }
+        try { await Send(new { delta = fb }); await StoreTurn(db, convId.Value, ask.Question, fb); await Send(new { done = true }); } catch { }
     }
 });
 
@@ -2486,26 +2749,44 @@ app.MapPost("/api/ai/design", async (HttpContext httpCtx, DesignDto d) =>
 });
 
 // ============ AI 历史对话 ============
-app.MapGet("/api/ai/conversations", async () =>
+app.MapGet("/api/ai/conversations", async (HttpContext ctx) =>
 {
+    var ownerUserId = SecurityGuard.GetUserId(ctx.User);
+    var dataScope = SecurityGuard.GetDataScope(ctx.User);
+    var isAdmin = ctx.User.IsInRole("admin");
     using var db = Db();
     return Results.Ok(await db.QueryAsync(@"SELECT c.id, c.title, to_char(c.updated_at,'MM-DD HH24:MI') updated_at,
         (SELECT count(*) FROM ai_message m WHERE m.conversation_id=c.id) msg_count
-        FROM ai_conversation c ORDER BY c.updated_at DESC"));
+        FROM ai_conversation c WHERE c.owner_user_id=@ownerUserId AND (@isAdmin OR c.data_scope=@dataScope)
+        ORDER BY c.updated_at DESC", new { ownerUserId, dataScope, isAdmin }));
 });
-app.MapGet("/api/ai/conversations/{id}", async (int id) =>
+app.MapGet("/api/ai/conversations/{id}", async (HttpContext ctx, int id) =>
 {
+    var ownerUserId = SecurityGuard.GetUserId(ctx.User);
+    var dataScope = SecurityGuard.GetDataScope(ctx.User);
+    var isAdmin = ctx.User.IsInRole("admin");
     using var db = Db();
-    var conv = await db.QueryFirstOrDefaultAsync("SELECT id, title FROM ai_conversation WHERE id=@id", new { id });
+    var conv = await db.QueryFirstOrDefaultAsync(
+        "SELECT id, title FROM ai_conversation WHERE id=@id AND owner_user_id=@ownerUserId AND (@isAdmin OR data_scope=@dataScope)",
+        new { id, ownerUserId, dataScope, isAdmin });
     if (conv == null) return Results.NotFound(new { message = "会话不存在" });
     var msgs = await db.QueryAsync("SELECT role, content FROM ai_message WHERE conversation_id=@id ORDER BY id", new { id });
     return Results.Ok(new { id = (int)conv.id, title = (string)conv.title, messages = msgs });
 });
-app.MapDelete("/api/ai/conversations/{id}", async (int id) =>
+app.MapDelete("/api/ai/conversations/{id}", async (HttpContext ctx, int id) =>
 {
+    var ownerUserId = SecurityGuard.GetUserId(ctx.User);
+    var dataScope = SecurityGuard.GetDataScope(ctx.User);
+    var isAdmin = ctx.User.IsInRole("admin");
     using var db = Db();
-    await db.ExecuteAsync("DELETE FROM ai_message WHERE conversation_id=@id", new { id });
-    await db.ExecuteAsync("DELETE FROM ai_conversation WHERE id=@id", new { id });
+    await using var tx = await db.BeginTransactionAsync();
+    var owned = await db.ExecuteScalarAsync<int?>(
+        "SELECT id FROM ai_conversation WHERE id=@id AND owner_user_id=@ownerUserId AND (@isAdmin OR data_scope=@dataScope)",
+        new { id, ownerUserId, dataScope, isAdmin }, tx);
+    if (owned == null) return Results.NotFound(new { message = "会话不存在" });
+    await db.ExecuteAsync("DELETE FROM ai_message WHERE conversation_id=@id", new { id }, tx);
+    await db.ExecuteAsync("DELETE FROM ai_conversation WHERE id=@id AND owner_user_id=@ownerUserId", new { id, ownerUserId }, tx);
+    await tx.CommitAsync();
     return Results.Ok(new { ok = true });
 });
 
@@ -2541,10 +2822,40 @@ static string RuleAnalysis(string period, double rev, double op, double gm, doub
 3. 处理呆滞库存，释放占用资金。";
 }
 
-// ============ 报告中心 ============
-app.MapGet("/api/reports", async () => { using var db = Db(); return Results.Ok(await db.QueryAsync("SELECT id,title,question,content,kind,to_char(created_at,'YYYY-MM-DD HH24:MI') created_at FROM ai_report ORDER BY id DESC")); });
-app.MapPost("/api/reports", async (ReportDto d) => { using var db = Db(); var id = await db.ExecuteScalarAsync<int>("INSERT INTO ai_report(title,question,content,kind) VALUES(@Title,@Question,@Content,COALESCE(NULLIF(@Kind,''),'AI结论')) RETURNING id", d); return Results.Ok(new { ok = true, id }); });
-app.MapDelete("/api/reports/{id}", async (int id) => { using var db = Db(); await db.ExecuteAsync("DELETE FROM ai_report WHERE id=@id", new { id }); return Results.Ok(new { ok = true }); });
+// ============ 报告中心（按当前用户隔离） ============
+app.MapGet("/api/reports", async (HttpContext ctx) =>
+{
+    var ownerUserId = SecurityGuard.GetUserId(ctx.User);
+    var dataScope = SecurityGuard.GetDataScope(ctx.User);
+    var isAdmin = ctx.User.IsInRole("admin");
+    using var db = Db();
+    return Results.Ok(await db.QueryAsync(@"
+        SELECT id,title,question,content,kind,to_char(created_at,'YYYY-MM-DD HH24:MI') created_at
+        FROM ai_report WHERE owner_user_id=@ownerUserId AND (@isAdmin OR data_scope=@dataScope)
+        ORDER BY id DESC", new { ownerUserId, dataScope, isAdmin }));
+});
+app.MapPost("/api/reports", async (HttpContext ctx, ReportDto d) =>
+{
+    var ownerUserId = SecurityGuard.GetUserId(ctx.User);
+    var dataScope = SecurityGuard.GetDataScope(ctx.User);
+    using var db = Db();
+    var id = await db.ExecuteScalarAsync<int>(@"
+        INSERT INTO ai_report(title,question,content,kind,owner_user_id,data_scope)
+        VALUES(@Title,@Question,@Content,COALESCE(NULLIF(@Kind,''),'AI结论'),@ownerUserId,@dataScope) RETURNING id",
+        new { d.Title, d.Question, d.Content, d.Kind, ownerUserId, dataScope });
+    return Results.Ok(new { ok = true, id });
+});
+app.MapDelete("/api/reports/{id}", async (HttpContext ctx, int id) =>
+{
+    var ownerUserId = SecurityGuard.GetUserId(ctx.User);
+    var dataScope = SecurityGuard.GetDataScope(ctx.User);
+    var isAdmin = ctx.User.IsInRole("admin");
+    using var db = Db();
+    var deleted = await db.ExecuteAsync(
+        "DELETE FROM ai_report WHERE id=@id AND owner_user_id=@ownerUserId AND (@isAdmin OR data_scope=@dataScope)",
+        new { id, ownerUserId, dataScope, isAdmin });
+    return deleted == 0 ? Results.NotFound(new { message = "报告不存在" }) : Results.Ok(new { ok = true });
+});
 
 // ============ 预算管理 ============
 app.MapGet("/api/budget", async (string? period) => { using var db = Db(); return Results.Ok(await db.QueryAsync("SELECT id,company,account_l1,account_l2,period,amount,version,status,submitter FROM app_budget WHERE (@p='' OR period=@p) ORDER BY id", new { p = period ?? "" })); });
@@ -2558,20 +2869,133 @@ app.MapPost("/api/budget", async (BudgetDto d) =>
 app.MapPost("/api/budget/{id}/status", async (int id, StatusDto d) => { using var db = Db(); await db.ExecuteAsync("UPDATE app_budget SET status=@s WHERE id=@id", new { id, s = d.Status }); return Results.Ok(new { ok = true }); });
 
 // ============ 登录 / 账号切换 ============
-app.MapGet("/api/auth/accounts", async () =>
+app.MapGet("/api/auth/accounts", async (HttpContext ctx) =>
 {
+    if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "仅财务总监可查看账号" }, statusCode: 403);
     using var db = Db();
     return Results.Ok(await db.QueryAsync("SELECT id,username,display_name,role FROM app_user WHERE status='启用' ORDER BY id"));
 });
-app.MapPost("/api/auth/login", async (LoginDto d) =>
+app.MapPost("/api/auth/login", async (HttpContext ctx, LoginDto d) =>
 {
     using var db = Db();
-    var u = await db.QueryFirstOrDefaultAsync(
-        "SELECT id,username,display_name,role,modules,data_scope,status FROM app_user WHERE username=@Username AND password=@Password",
-        new { d.Username, d.Password });
-    if (u == null) return Results.Json(new { ok = false, message = "用户名或密码错误" }, statusCode: 401);
-    if ((string)u.status != "启用") return Results.Json(new { ok = false, message = "该账号已停用，请联系管理员" }, statusCode: 403);
-    return Results.Ok(new { ok = true, user = u });
+    var u = await db.QueryFirstOrDefaultAsync<LoginUserRow>(@"
+        SELECT id AS Id, username AS Username, COALESCE(display_name,username) AS DisplayName,
+               COALESCE(role,'') AS Role, COALESCE(modules,'') AS Modules,
+               COALESCE(data_scope,'') AS DataScope, status AS Status, password AS Password
+        FROM app_user WHERE username=@Username", new { d.Username });
+    if (u == null || !SecurityGuard.VerifyPassword(d.Password, u.Password, out var needsUpgrade))
+        return Results.Json(new { ok = false, message = "用户名或密码错误" }, statusCode: 401);
+    if (u.Status != "启用") return Results.Json(new { ok = false, message = "该账号已停用，请联系管理员" }, statusCode: 403);
+
+    if (needsUpgrade)
+        await db.ExecuteAsync("UPDATE app_user SET password=@password WHERE id=@id",
+            new { id = u.Id, password = SecurityGuard.HashPassword(d.Password) });
+
+    var token = SecurityGuard.CreateSessionToken();
+    var tokenHash = SecurityGuard.HashToken(token);
+    var csrfToken = SecurityGuard.CreateSessionToken();
+    var csrfHash = SecurityGuard.HashToken(csrfToken);
+    var expiresAt = DateTime.UtcNow.AddHours(sessionHours);
+    await db.ExecuteAsync(@"
+        INSERT INTO app_session(token_hash,user_id,expires_at,csrf_hash) VALUES(@tokenHash,@userId,@expiresAt,@csrfHash)
+        ON CONFLICT(token_hash) DO NOTHING", new { tokenHash, userId = u.Id, expiresAt, csrfHash });
+    await db.ExecuteAsync(@"
+        DELETE FROM app_session
+        WHERE user_id=@userId AND token_hash<>@tokenHash
+          AND (expires_at<=now() OR created_at<now()-interval '30 days')", new { userId = u.Id, tokenHash });
+
+    SecurityGuard.SetSessionCookies(ctx.Response, token, csrfToken, expiresAt, secureCookies || ctx.Request.IsHttps);
+    return Results.Ok(new
+    {
+        ok = true,
+        expiresAt,
+        user = new
+        {
+            id = u.Id,
+            username = u.Username,
+            display_name = u.DisplayName,
+            role = u.Role,
+            modules = u.Modules,
+            data_scope = u.DataScope,
+            status = u.Status
+        }
+    });
+});
+app.MapPost("/api/auth/logout", async (HttpContext ctx) =>
+{
+    if (ctx.Items[SecurityGuard.SessionTokenHashItem] is string tokenHash)
+    {
+        using var db = Db();
+        await db.ExecuteAsync("UPDATE app_session SET revoked_at=now() WHERE token_hash=@tokenHash", new { tokenHash });
+    }
+    SecurityGuard.ClearSessionCookies(ctx.Response);
+    return Results.Ok(new { ok = true });
+});
+
+app.MapPost("/api/auth/change-password", async (HttpContext ctx, ChangePasswordDto d) =>
+{
+    if (string.IsNullOrEmpty(d.NewPassword)
+        || d.NewPassword.Length < minimumPasswordLength
+        || knownDefaultPasswords.Contains(d.NewPassword))
+        return Results.BadRequest(new
+        {
+            ok = false,
+            code = "PASSWORD_POLICY",
+            message = $"新密码至少需要 {minimumPasswordLength} 个字符，且不能使用已知默认密码"
+        });
+
+    var userId = SecurityGuard.GetUserId(ctx.User);
+    using var db = Db();
+    var stored = await db.ExecuteScalarAsync<string?>("SELECT password FROM app_user WHERE id=@userId", new { userId });
+    if (!SecurityGuard.VerifyPassword(d.CurrentPassword, stored, out _))
+        return Results.Json(new { ok = false, code = "CURRENT_PASSWORD_INVALID", message = "当前密码不正确" }, statusCode: 400);
+
+    await using var tx = await db.BeginTransactionAsync();
+    await db.ExecuteAsync("UPDATE app_user SET password=@password WHERE id=@userId",
+        new { userId, password = SecurityGuard.HashPassword(d.NewPassword) }, tx);
+    await db.ExecuteAsync("UPDATE app_session SET revoked_at=now() WHERE user_id=@userId AND revoked_at IS NULL",
+        new { userId }, tx);
+    await tx.CommitAsync();
+    SecurityGuard.ClearSessionCookies(ctx.Response);
+    return Results.Ok(new { ok = true, reauthenticationRequired = true });
+});
+
+app.MapGet("/api/security/ai-summary", async (HttpContext ctx, CancellationToken cancellationToken) =>
+{
+    if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "仅财务总监可查看 AI 安全审计" }, statusCode: 403);
+    return Results.Ok(await aiAbuseGuard.GetSummaryAsync(cancellationToken));
+});
+
+app.MapGet("/api/security/readiness", async (HttpContext ctx) =>
+{
+    if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "仅财务总监可查看安全就绪状态" }, statusCode: 403);
+    using var db = Db();
+    var modelKeys = await db.QuerySingleAsync(@"
+        SELECT count(*) FILTER (WHERE api_key<>'')::int total,
+               count(*) FILTER (WHERE api_key<>'' AND api_key NOT LIKE 'enc:v1:%')::int plaintext
+        FROM llm_config");
+    var passwordRows = await db.QueryAsync<PasswordAuditRow>("SELECT id AS Id,password AS Password FROM app_user WHERE status='启用'");
+    var defaultPasswordAccounts = passwordRows.Count(row => knownDefaultPasswords.Any(candidate =>
+        SecurityGuard.VerifyPassword(candidate, row.Password, out _)));
+    var originsUseHttps = allowedOrigins.Length > 0 && allowedOrigins.All(origin =>
+        Uri.TryCreate(origin, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && !uri.IsLoopback);
+    var auditHmacPersistent = !string.IsNullOrWhiteSpace(builder.Configuration["Security:AuditHmacKey"]);
+    var keyRingReady = Directory.Exists(protectionKeyDirectory) && OperatingSystem.IsWindows();
+    var readyForUntrustedUsers = Convert.ToInt32(modelKeys.plaintext) == 0
+        && defaultPasswordAccounts == 0
+        && secureCookies
+        && originsUseHttps
+        && auditHmacPersistent
+        && keyRingReady;
+    return Results.Ok(new
+    {
+        readyForUntrustedUsers,
+        modelKeys = new { configured = Convert.ToInt32(modelKeys.total), plaintext = Convert.ToInt32(modelKeys.plaintext), protectedAtRest = Convert.ToInt32(modelKeys.plaintext) == 0 },
+        passwords = new { knownDefaultAccounts = defaultPasswordAccounts, minimumLength = minimumPasswordLength },
+        transport = new { secureCookies, originsUseHttps },
+        telemetry = new { auditHmacPersistent },
+        keyProtection = new { persistentKeyRing = Directory.Exists(protectionKeyDirectory), protectedByWindowsDpapi = OperatingSystem.IsWindows() }
+    });
 });
 
 // ============ 账号设置 ============
@@ -2585,8 +3009,29 @@ app.MapPost("/api/users", async (HttpContext ctx, UserDto d) =>
 {
     if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "仅财务总监可管理账号" }, statusCode: 403);
     using var db = Db();
-    if (d.Id > 0) await db.ExecuteAsync("UPDATE app_user SET display_name=@DisplayName,role=@Role,modules=@Modules,data_scope=@DataScope,status=@Status WHERE id=@Id", d);
-    else await db.ExecuteAsync("INSERT INTO app_user(username,display_name,role,modules,data_scope,status) VALUES(@Username,@DisplayName,@Role,@Modules,@DataScope,COALESCE(NULLIF(@Status,''),'启用'))", d);
+    if (d.Id > 0)
+    {
+        if (!string.IsNullOrEmpty(d.Password) && (d.Password.Length < minimumPasswordLength || knownDefaultPasswords.Contains(d.Password)))
+            return Results.BadRequest(new { message = $"新密码至少需要 {minimumPasswordLength} 个字符，且不能使用已知默认密码" });
+        await db.ExecuteAsync("UPDATE app_user SET display_name=@DisplayName,role=@Role,modules=@Modules,data_scope=@DataScope,status=@Status WHERE id=@Id", d);
+        if (!string.IsNullOrEmpty(d.Password))
+        {
+            await db.ExecuteAsync("UPDATE app_user SET password=@password WHERE id=@id",
+                new { id = d.Id, password = SecurityGuard.HashPassword(d.Password) });
+            await db.ExecuteAsync("UPDATE app_session SET revoked_at=now() WHERE user_id=@id", new { id = d.Id });
+        }
+        else if (d.Status != "启用")
+            await db.ExecuteAsync("UPDATE app_session SET revoked_at=now() WHERE user_id=@id", new { id = d.Id });
+    }
+    else
+    {
+        if (string.IsNullOrEmpty(d.Password) || d.Password.Length < minimumPasswordLength || knownDefaultPasswords.Contains(d.Password))
+            return Results.BadRequest(new { message = $"创建账号时密码至少需要 {minimumPasswordLength} 个字符，且不能使用已知默认密码" });
+        await db.ExecuteAsync(@"
+            INSERT INTO app_user(username,display_name,role,modules,data_scope,status,password)
+            VALUES(@Username,@DisplayName,@Role,@Modules,@DataScope,COALESCE(NULLIF(@Status,''),'启用'),@password)",
+            new { d.Username, d.DisplayName, d.Role, d.Modules, d.DataScope, d.Status, password = SecurityGuard.HashPassword(d.Password) });
+    }
     return Results.Ok(new { ok = true });
 });
 
@@ -2600,6 +3045,11 @@ app.MapAiInsightEndpoints(aiInsightService);
 app.Run();
 
 record ExpRow(string Cat, double Amt);
+record ImportBackupInfo(string FileName, string RelativePath, long Rows, string Sha256, DateTime CreatedAt);
+record ImportDuplicateRow(string FileName, string ImportedAt, string ImportedBy);
+record PasswordMigrationRow(int Id, string? Password);
+record LoginUserRow(int Id, string Username, string DisplayName, string Role, string Modules, string DataScope, string Status, string Password);
+record PasswordAuditRow(int Id, string Password);
 record ExpDetailRow(string Cat, string SubCat, double Amt);
 record MetricTarget(string Code, string Name, double Target, string Direction, double MaxScore);
 record NameVal(string Name, double Value);
@@ -2623,8 +3073,9 @@ record EnabledDto(bool Value);
 record RoleDto(string Role);
 record DesignDto(string Question, string Analysis, bool? Refine, string? Instruction, string? CurrentHtml);
 record LoginDto(string Username, string Password);
+record ChangePasswordDto(string CurrentPassword, string NewPassword);
 record AskDto(string Question, string? Period, string? Company, int? ConvId);
 record ReportDto(string Title, string Question, string Content, string Kind);
 record BudgetDto(int Id, string Company, string AccountL1, string AccountL2, string Period, double Amount, string Submitter);
 record StatusDto(string Status);
-record UserDto(int Id, string Username, string DisplayName, string Role, string Modules, string DataScope, string Status);
+record UserDto(int Id, string Username, string DisplayName, string Role, string Modules, string DataScope, string Status, string? Password);

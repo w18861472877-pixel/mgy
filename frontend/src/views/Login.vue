@@ -1,36 +1,28 @@
 <script setup>
-import { ref, onMounted } from 'vue'
-import { getAccounts, login } from '../api'
+import { ref } from 'vue'
+import { login } from '../api'
 
 const emit = defineEmits(['login'])
 const props = defineProps({ preselect: { type: String, default: '' } })
 
-const accounts = ref([])
 const username = ref('')
-const password = ref('123456')
+const password = ref('')
 const busy = ref(false)
 const err = ref('')
-const ROLE = { '财务总监': 'b', '成本会计': 'b', '车间主管': 'o', '只读': 'm' }
-
-function pick(a) { username.value = a.username; err.value = '' }
 
 async function submit() {
   if (!username.value) { err.value = '请选择或填写账号'; return }
   busy.value = true; err.value = ''
   try {
     const r = await login(username.value, password.value)
-    if (r.ok) emit('login', r.user)
+    if (r.ok) emit('login', r)
     else err.value = r.message || '登录失败'
   } catch (e) {
     err.value = e?.response?.data?.message || ('登录失败：' + e.message)
   } finally { busy.value = false }
 }
 
-onMounted(async () => {
-  try { accounts.value = await getAccounts() } catch { /* ignore */ }
-  if (props.preselect) username.value = props.preselect
-  else if (accounts.value.length) username.value = accounts.value[0].username
-})
+if (props.preselect) username.value = props.preselect
 </script>
 
 <template>
@@ -38,24 +30,12 @@ onMounted(async () => {
     <div class="login-card">
       <div class="login-brand"><span class="dot"></span>蘑菇云·经营分析<small>汽车外饰件代工厂</small></div>
       <h2 class="login-title">登录</h2>
-      <div class="login-sub">选择账号并输入密码登录（演示默认密码 123456）</div>
+      <div class="login-sub">请输入用户名和密码；账号角色由服务器会话验证。</div>
 
-      <div class="acct-list">
-        <div v-for="a in accounts" :key="a.id" class="acct" :class="{ on: username === a.username }" @click="pick(a)">
-          <div class="ava">{{ (a.display_name || '?')[0] }}</div>
-          <div style="flex:1;min-width:0">
-            <b>{{ a.display_name }}</b>
-            <div class="muted" style="font-size:12px">@{{ a.username }}</div>
-          </div>
-          <span class="tag" :class="ROLE[a.role] || 'm'">{{ a.role }}</span>
-        </div>
-        <div v-if="!accounts.length" class="muted" style="font-size:13px;padding:8px">未取到账号列表，可直接输入用户名登录。</div>
-      </div>
-
-      <div class="field" style="margin-top:14px"><label>用户名</label>
+      <div class="field" style="margin-top:18px"><label>用户名</label>
         <input v-model="username" placeholder="如 wang" @keyup.enter="submit" /></div>
       <div class="field"><label>密码</label>
-        <input v-model="password" type="password" placeholder="默认 123456" @keyup.enter="submit" /></div>
+        <input v-model="password" type="password" autocomplete="current-password" placeholder="请输入密码" @keyup.enter="submit" /></div>
 
       <div v-if="err" class="login-err">{{ err }}</div>
       <button class="btn p" style="width:100%;margin-top:8px;padding:11px" :disabled="busy" @click="submit">

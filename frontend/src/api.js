@@ -1,6 +1,7 @@
 import axios from 'axios'
 
-export const api = axios.create({ baseURL: '/api', timeout: 30000 })
+export const api = axios.create({ baseURL: '/api', timeout: 30000, withCredentials: true })
+localStorage.removeItem('sessionToken') // 清理第一阶段遗留的 JS 可读会话令牌
 
 export function getStoredUser() {
   try {
@@ -14,20 +15,38 @@ export function getStoredUser() {
   }
 }
 
-function authHeaders() {
-  const user = getStoredUser()
-  return user
-    ? {
-        'X-User': encodeURIComponent(user.username || 'admin'),
-        'X-Role': encodeURIComponent(user.role || 'admin')
-      }
-    : {}
+export function storeSession(user) {
+  localStorage.setItem('user', JSON.stringify(user))
 }
 
-// 每次请求自动注入当前用户信息（X-User / X-Role），后端据此鉴权
+export function clearStoredSession() {
+  localStorage.removeItem('user')
+}
+
+function readCookie(name) {
+  const prefix = `${encodeURIComponent(name)}=`
+  const item = document.cookie.split(';').map(v => v.trim()).find(v => v.startsWith(prefix))
+  return item ? decodeURIComponent(item.slice(prefix.length)) : ''
+}
+
+function csrfHeaders(method = 'GET') {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(String(method).toUpperCase())) return {}
+  const token = readCookie('finance_csrf')
+  return token ? { 'X-CSRF-Token': token } : {}
+}
+
+// 会话令牌仅存在 HttpOnly Cookie；JavaScript 只回送非认证用途的 CSRF 令牌。
 api.interceptors.request.use(config => {
-  Object.assign(config.headers, authHeaders())
+  Object.assign(config.headers, csrfHeaders(config.method))
   return config
+})
+
+api.interceptors.response.use(response => response, error => {
+  if (error?.response?.status === 401 && !String(error?.config?.url || '').includes('/auth/login')) {
+    clearStoredSession()
+    window.dispatchEvent(new Event('auth-expired'))
+  }
+  return Promise.reject(error)
 })
 
 export const getPeriods = () => api.get('/overview/periods').then(r => r.data)
@@ -36,10 +55,11 @@ export const getOverview = (period, company) => api.get('/overview', { params: {
 export const getDetailTables = () => api.get('/detail/tables').then(r => r.data)
 export const getDetailPreview = (table, page = 1, pageSize = 100) =>
   api.get('/detail/preview', { params: { table, page, pageSize } }).then(r => r.data)
-export const importDetailTable = (table, file, overwrite = true) => {
+export const importDetailTable = (table, file, mode = 'replace', confirm = false) => {
   const form = new FormData()
   form.append('table', table)
-  form.append('overwrite', String(overwrite))
+  form.append('mode', mode)
+  form.append('confirm', String(confirm))
   form.append('file', file)
   return api.post('/detail/import', form, { timeout: 180000 }).then(r => r.data)
 }
@@ -109,6 +129,9 @@ export const saveUser = (d) => api.post('/users', d).then(r => r.data)
 
 export const getAccounts = () => api.get('/auth/accounts').then(r => r.data)
 export const login = (username, password) => api.post('/auth/login', { username, password }).then(r => r.data)
+export const logout = () => api.post('/auth/logout').then(r => r.data)
+export const changePassword = (currentPassword, newPassword) =>
+  api.post('/auth/change-password', { currentPassword, newPassword }).then(r => r.data)
 
 export const getLlms = () => api.get('/llm').then(r => r.data)
 export const setLlmDefault = (id) => api.post(`/llm/${id}/default`).then(r => r.data)
@@ -121,13 +144,18 @@ export const setLlmRole = (id, role) => api.post(`/llm/${id}/role`, { role }).th
 // 流式 AI 分析（SSE）：回调 onMeta({period,model,context}) 与 onDelta(textPiece)
 export const getAiInsights = (period, company) => api.get('/ai/insights', { params: { period, company } }).then(r => r.data)
 
-export async function aiStream(question, period, company, convId, { onMeta, onInsights, onDelta, onTool, onReasoning, onSubagents, onSubDone, signal } = {}) {
+export async function aiStream(question, period, company, convId, { onMeta, onInsights, onDelta, onTool, onSubagents, onSubDone, signal } = {}) {
   const resp = await fetch('/api/ai/stream', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    headers: { 'Content-Type': 'application/json', ...csrfHeaders('POST') },
+    credentials: 'same-origin',
     body: JSON.stringify({ question, period, company, convId }),
     signal
   })
+  if (resp.status === 401) {
+    clearStoredSession()
+    window.dispatchEvent(new Event('auth-expired'))
+  }
   if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status)
   const reader = resp.body.getReader()
   const dec = new TextDecoder()
@@ -146,7 +174,6 @@ export async function aiStream(question, period, company, convId, { onMeta, onIn
       let obj; try { obj = JSON.parse(payload) } catch { continue }
       if (obj.meta && onMeta) onMeta(obj.meta)
       if (obj.insights && onInsights) onInsights(obj.insights)
-      if (obj.reasoning && onReasoning) onReasoning(obj.reasoning)
       if (obj.subagents && onSubagents) onSubagents(obj.subagents)
       if (obj.subDone !== undefined && onSubDone) onSubDone(obj.subDone)
       if (obj.tool && onTool) onTool(obj.tool)
@@ -160,10 +187,15 @@ export async function aiStream(question, period, company, convId, { onMeta, onIn
 export async function aiDesign(payload, { onMeta, onDelta, onError, signal } = {}) {
   const resp = await fetch('/api/ai/design', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    headers: { 'Content-Type': 'application/json', ...csrfHeaders('POST') },
+    credentials: 'same-origin',
     body: JSON.stringify(payload),
     signal
   })
+  if (resp.status === 401) {
+    clearStoredSession()
+    window.dispatchEvent(new Event('auth-expired'))
+  }
   if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status)
   const reader = resp.body.getReader()
   const dec = new TextDecoder()

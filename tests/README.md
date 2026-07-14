@@ -18,5 +18,6 @@ powershell -ExecutionPolicy Bypass -File .\tests\run-tests.ps1 -SkipBuild
 - `FINANCE_FRONTEND_URL`
 - `FINANCE_TEST_USER`
 - `FINANCE_TEST_PASSWORD`
+- `FINANCE_COMPANY_TEST_PASSWORD`（公司范围测试账号 `li`，默认 `1234567890`）
 
 测试全程只读，不会新增、修改或删除业务数据。数据库备份测试只读取状态；实际恢复演练需由财务总监在“数据库备份”页面手动触发。

@@ -1,6 +1,6 @@
 <script setup>
-import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
-import { getCompanies, getPeriods, getStoredUser, getWarehouses } from './api'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
+import { changePassword, clearStoredSession, getCompanies, getPeriods, getStoredUser, getWarehouses, logout, storeSession } from './api'
 import Ai from './views/Ai.vue'
 import Login from './views/Login.vue'
 const Accounts = defineAsyncComponent(() => import('./views/Accounts.vue'))
@@ -23,6 +23,10 @@ const DatabaseBackup = defineAsyncComponent(() => import('./views/DatabaseBackup
 
 const user = ref(getStoredUser())
 const menuOpen = ref(false)
+const passwordDialog = ref(false)
+const passwordSaving = ref(false)
+const passwordError = ref('')
+const passwordForm = ref({ current: '', next: '', confirm: '' })
 const periods = ref([])
 const companies = ref([])
 const warehouses = ref([])
@@ -75,8 +79,19 @@ function canAccess(permission) {
   return modules === 'ALL' || modules.split(',').map((item) => item.trim()).includes(permission)
 }
 
+function scopeAllows(item) {
+  const scope = (user.value?.data_scope || '').trim()
+  if (user.value?.modules === 'ALL' || (scope.includes('全部厂区') && scope.includes('全部事业部'))) return true
+  if (scope === '仅查看汇总') return item.key === 'overview'
+  if (companies.value.includes(scope)) {
+    return ['overview', 'cashflow', 'cvp', 'sku-profitability', 'budget-compose', 'budget-fill', 'budget-approve', 'report'].includes(item.key)
+  }
+  if (scope.endsWith('厂区')) return ['outsourcing-payment', 'report'].includes(item.key)
+  return false
+}
+
 const visibleGroups = computed(() => groups
-  .map((group) => ({ ...group, items: group.items.filter((item) => canAccess(item.permission || item.key)) }))
+  .map((group) => ({ ...group, items: group.items.filter((item) => canAccess(item.permission || item.key) && scopeAllows(item)) }))
   .filter((group) => group.items.length))
 const allItems = computed(() => visibleGroups.value.flatMap((group) => group.items))
 const active = ref(new URLSearchParams(location.search).get('m') || 'overview')
@@ -86,16 +101,45 @@ const cur = computed(() => allItems.value.find((item) => item.key === active.val
 const years = computed(() => [...new Set(periods.value.map((item) => item.slice(0, 4)))].sort().reverse())
 const avatar = computed(() => (user.value?.display_name || '?')[0])
 
-function onLogin(loginUser) {
-  user.value = loginUser
-  localStorage.setItem('user', JSON.stringify(loginUser))
+async function onLogin(session) {
+  storeSession(session.user)
+  user.value = session.user
   menuOpen.value = false
+  await loadLookups()
 }
 
-function signOut() {
+function clearSession() {
   menuOpen.value = false
   user.value = null
-  localStorage.removeItem('user')
+  clearStoredSession()
+}
+
+async function signOut() {
+  try { await logout() } catch { /* session may already be expired */ }
+  clearSession()
+}
+
+function openPasswordDialog() {
+  menuOpen.value = false
+  passwordError.value = ''
+  passwordForm.value = { current: '', next: '', confirm: '' }
+  passwordDialog.value = true
+}
+
+async function submitPasswordChange() {
+  passwordError.value = ''
+  if (passwordForm.value.next.length < 12) { passwordError.value = '新密码至少需要 12 个字符'; return }
+  if (passwordForm.value.next !== passwordForm.value.confirm) { passwordError.value = '两次输入的新密码不一致'; return }
+  passwordSaving.value = true
+  try {
+    await changePassword(passwordForm.value.current, passwordForm.value.next)
+    passwordDialog.value = false
+    clearSession()
+  } catch (error) {
+    passwordError.value = error?.response?.data?.message || '密码修改失败'
+  } finally {
+    passwordSaving.value = false
+  }
 }
 
 function toggleGroup(title) {
@@ -128,7 +172,8 @@ function changeUnit() {
   localStorage.setItem('amountUnit', unit.value)
 }
 
-onMounted(async () => {
+async function loadLookups() {
+  ready.value = false
   try {
     periods.value = await getPeriods()
     if (periods.value.length) period.value = periods.value[0]
@@ -139,6 +184,9 @@ onMounted(async () => {
 
   try {
     companies.value = await getCompanies()
+    const scopedCompany = user.value?.data_scope || ''
+    if (companies.value.includes(scopedCompany)) company.value = scopedCompany
+    else if (company.value !== 'all' && !companies.value.includes(company.value)) company.value = 'all'
   } catch {
     companies.value = []
   }
@@ -150,7 +198,14 @@ onMounted(async () => {
   }
 
   ready.value = true
+}
+
+onMounted(async () => {
+  window.addEventListener('auth-expired', clearSession)
+  if (user.value) await loadLookups()
+  else ready.value = true
 })
+onBeforeUnmount(() => window.removeEventListener('auth-expired', clearSession))
 </script>
 
 <template>
@@ -277,8 +332,27 @@ onMounted(async () => {
           </div>
         </div>
         <div v-if="canAccess('acct')" class="umenu-item" @click="openAccountSettings">账号设置</div>
+        <div class="umenu-item" @click="openPasswordDialog">修改密码</div>
         <div class="umenu-item danger" @click="signOut">退出登录</div>
       </div>
     </template>
+
+    <div v-if="passwordDialog" class="password-modal-back" @click.self="passwordDialog = false">
+      <div class="password-modal">
+        <div class="between">
+          <h3>修改密码</h3>
+          <button class="btn o sm" @click="passwordDialog = false">关闭</button>
+        </div>
+        <div class="password-fields">
+          <label>当前密码<input v-model="passwordForm.current" type="password" autocomplete="current-password" /></label>
+          <label>新密码<input v-model="passwordForm.next" type="password" autocomplete="new-password" placeholder="至少 12 个字符" /></label>
+          <label>确认新密码<input v-model="passwordForm.confirm" type="password" autocomplete="new-password" /></label>
+        </div>
+        <div v-if="passwordError" class="password-error">{{ passwordError }}</div>
+        <button class="btn p" style="width:100%;margin-top:14px" :disabled="passwordSaving" @click="submitPasswordChange">
+          {{ passwordSaving ? '提交中…' : '修改并重新登录' }}
+        </button>
+      </div>
+    </div>
   </div>
 </template>

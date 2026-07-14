@@ -1,0 +1,4 @@
+interface:
+  display_name: "Anti-Distillation Guard"
+  short_description: "Audit and harden AI endpoints against systematic extraction"
+  default_prompt: "Use $anti-distillation-guard to audit this system and produce a prioritized hardening plan."

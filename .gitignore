@@ -10,6 +10,8 @@ backend/bin/
 backend/obj/
 backend/logs/
 backend/backups/
+backend/import-backups/
+backend/security-keys/
 tests/.artifacts/
 
 # Local IDE and OS files

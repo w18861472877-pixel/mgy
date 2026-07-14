@@ -10,14 +10,16 @@ const MODS = [['overview', '概览'], ['inv', '库存'], ['cvp', '本量利'], [
 function has(u, k) { return u.modules === 'ALL' || (u.modules || '').split(',').includes(k) }
 
 const showForm = ref(false)
-const blank = () => ({ id: 0, username: '', displayName: '', role: '成本会计', modules: 'overview,inv,cvp,prod', dataScope: '机加生产部', status: '启用' })
+const blank = () => ({ id: 0, username: '', displayName: '', role: '成本会计', modules: 'overview,inv,cvp,prod', dataScope: '机加生产部', status: '启用', password: '' })
 const form = ref(blank())
 
 async function load() { users.value = await getUsers() }
 function add() { form.value = blank(); showForm.value = true }
-function edit(u) { form.value = { id: u.id, username: u.username, displayName: u.display_name, role: u.role, modules: u.modules, dataScope: u.data_scope, status: u.status }; showForm.value = true }
+function edit(u) { form.value = { id: u.id, username: u.username, displayName: u.display_name, role: u.role, modules: u.modules, dataScope: u.data_scope, status: u.status, password: '' }; showForm.value = true }
 async function save() {
   if (!form.value.username || !form.value.displayName) { alert('请填写用户名和姓名'); return }
+  if (!form.value.id && form.value.password.length < 12) { alert('创建账号时密码至少需要 12 个字符'); return }
+  if (form.value.id && form.value.password && form.value.password.length < 12) { alert('新密码至少需要 12 个字符'); return }
   await saveUser(form.value); showForm.value = false; await load()
 }
 function toggleMod(k) {
@@ -58,6 +60,7 @@ onMounted(load)
       <div class="field"><label>数据权限</label><input v-model="form.dataScope" placeholder="如 机加生产部 / 丹阳厂区" /></div>
       <div class="field"><label>状态</label><select v-model="form.status"><option>启用</option><option>停用</option></select></div>
       <div class="field"><label>可见模块</label><input v-model="form.modules" placeholder="ALL 或 overview,inv,..." /></div>
+      <div class="field"><label>{{ form.id ? '重置密码（留空不修改）' : '初始密码' }}</label><input v-model="form.password" type="password" autocomplete="new-password" placeholder="至少 12 个字符，不能使用默认密码" /></div>
     </div>
     <div class="field"><label>快捷勾选模块（modules=ALL 时忽略）</label>
       <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">

@@ -24,12 +24,18 @@ const pnl = computed(() => {
   const c = d.cost
   const e = d.expense
   return [
-    { label: '销售收入', v: d.revenue }, { label: '　直接材料', v: c.material },
+    { label: '营业收入', v: d.revenue }, { label: '　直接材料', v: c.material },
     { label: '　委外加工', v: c.outsourcing }, { label: '　机加人工', v: c.machining },
-    { label: '　包装人工', v: c.packaging }, { label: '销售成本合计', v: c.total, tot: true },
-    { label: '毛利', v: d.grossProfit, tot: true }, { label: '　制造费用', v: e['制造费用'] },
+    { label: '　包装人工', v: c.packaging }, { label: '　制造费用', v: c.manufacturing },
+    { label: '营业成本', v: c.total, tot: true }, { label: '毛利', v: d.grossProfit, tot: true },
+    { label: '　营业税金及附加', v: e['营业税金及附加'] },
     { label: '　管理费用', v: e['管理费用'] }, { label: '　销售费用', v: e['销售费用'] },
+    { label: '　财务费用', v: e['财务费用'] },
     { label: '营业利润', v: d.operatingProfit, tot: true },
+    { label: '　资产减值损失', v: e['资产减值损失'] },
+    { label: '　营业外收入', v: e['营业外收入'] },
+    { label: '　营业外支出', v: e['营业外支出'] },
+    { label: '净利润', v: d.netProfit, tot: true },
   ]
 })
 function donut(el, inst, list, colors) {
@@ -66,7 +72,7 @@ watch(() => [props.period, props.company], load)
       <div class="kpi"><div class="lab">营业利润</div><div class="val">{{ fmtWan(data.operatingProfit) }}<small>万</small></div>
         <span class="chip" :class="data.operatingProfit >= 0 ? 'u' : 'd'">{{ data.operatingProfit >= 0 ? '▲ 盈利' : '▼ 亏损' }} {{ fmtPct(data.operatingMargin) }}</span></div>
       <div class="kpi"><div class="lab">综合毛利率</div><div class="val">{{ fmtPct(data.grossMargin) }}</div><div class="bar"><i :style="{ width: Math.min(100, data.grossMargin * 100) + '%' }"></i></div></div>
-      <div class="kpi"><div class="lab">委外成本占比</div><div class="val">{{ fmtPct(data.outsourcingRatio) }}</div><div class="sub">委外加工 / 销售成本</div></div>
+      <div class="kpi"><div class="lab">委外占收入</div><div class="val">{{ fmtPct(data.outsourcingRatio) }}</div><div class="sub">委外加工 / 营业收入</div></div>
       <div class="kpi"><div class="lab">机加生产效率</div><div class="val muted">查看「生产成本」</div><span class="chip m">见生产模块</span></div>
     </div>
     <div class="row c12">

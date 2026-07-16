@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 
 import { changePassword, clearStoredSession, getCompanies, getPeriods, getStoredUser, getWarehouses, logout, storeSession } from './api'
 import Ai from './views/Ai.vue'
 import Login from './views/Login.vue'
+import ReportCenter from './views/ReportCenter.vue'
 const Accounts = defineAsyncComponent(() => import('./views/Accounts.vue'))
 const BudgetApprove = defineAsyncComponent(() => import('./views/BudgetApprove.vue'))
 const BudgetCompose = defineAsyncComponent(() => import('./views/BudgetCompose.vue'))
@@ -14,7 +15,6 @@ const Inventory = defineAsyncComponent(() => import('./views/Inventory.vue'))
 const LlmConfig = defineAsyncComponent(() => import('./views/LlmConfig.vue'))
 const OutsourcingPayment = defineAsyncComponent(() => import('./views/OutsourcingPayment.vue'))
 const Production = defineAsyncComponent(() => import('./views/Production.vue'))
-const ReportCenter = defineAsyncComponent(() => import('./views/ReportCenter.vue'))
 const Overview = defineAsyncComponent(() => import('./views/OverviewMetrics.vue'))
 const SkuProfitability = defineAsyncComponent(() => import('./views/SkuProfitability.vue'))
 const DataQuality = defineAsyncComponent(() => import('./views/DataQuality.vue'))
@@ -30,7 +30,40 @@ const passwordForm = ref({ current: '', next: '', confirm: '' })
 const periods = ref([])
 const companies = ref([])
 const warehouses = ref([])
-const period = ref('all')
+const selectedYears = ref([])
+const selectedMonths = ref([])
+const yearMenuOpen = ref(false)
+const monthMenuOpen = ref(false)
+const months = Array.from({ length: 12 }, (_, index) => String(index + 1).padStart(2, '0'))
+const period = computed({
+  get() {
+    if (!selectedYears.value.length || !selectedMonths.value.length) return 'none'
+    if (selectedYears.value.length === years.value.length && selectedMonths.value.length === months.length) return 'all'
+    return selectedYears.value.flatMap((year) => selectedMonths.value.map((month) => `${year}-${month}`)).join(',')
+  },
+  set(value) {
+    if (!value || value === 'all') {
+      selectedYears.value = [...years.value]
+      selectedMonths.value = [...months]
+      return
+    }
+    if (value === 'none') {
+      selectedYears.value = []
+      selectedMonths.value = []
+      return
+    }
+    const requested = String(value).split(',').map((item) => item.trim()).filter(Boolean)
+    const requestedYears = [...new Set(requested.map((item) => item.slice(0, 4)).filter((item) => /^\d{4}$/.test(item)))]
+    const orderedYears = years.value.filter((item) => requestedYears.includes(item))
+    selectedYears.value = orderedYears
+    const requestedMonths = [...new Set(requested
+      .filter((item) => /^\d{4}-\d{2}$/.test(item))
+      .map((item) => item.slice(5))
+      .filter((item) => months.includes(item)))]
+    const orderedMonths = months.filter((item) => requestedMonths.includes(item))
+    selectedMonths.value = orderedMonths.length ? orderedMonths : [...months]
+  }
+})
 const company = ref('all')
 const warehouse = ref('all')
 const storedUnit = localStorage.getItem('amountUnit')
@@ -99,7 +132,71 @@ const open = ref(Object.fromEntries(groups.map((group) => [group.title, true])))
 
 const cur = computed(() => allItems.value.find((item) => item.key === active.value) || allItems.value[0] || groups[0].items[0])
 const years = computed(() => [...new Set(periods.value.map((item) => item.slice(0, 4)))].sort().reverse())
+const allYearsSelected = computed(() => years.value.length > 0 && selectedYears.value.length === years.value.length)
+const allMonthsSelected = computed(() => selectedMonths.value.length === months.length)
+const yearSelectionLabel = computed(() => {
+  if (!selectedYears.value.length) return '未选年份'
+  if (allYearsSelected.value) return '全部年份'
+  return selectedYears.value.join('、')
+})
+const monthSelectionLabel = computed(() => {
+  if (!selectedMonths.value.length) return '未选月份'
+  if (allMonthsSelected.value) return '全部月份'
+  if (selectedMonths.value.length <= 3) return selectedMonths.value.map((item) => `${item}月`).join('、')
+  return `已选 ${selectedMonths.value.length} 个月`
+})
 const avatar = computed(() => (user.value?.display_name || '?')[0])
+
+function isYearSelected(year) {
+  return selectedYears.value.includes(year)
+}
+
+function selectAllYears() {
+  selectedYears.value = allYearsSelected.value ? [] : [...years.value]
+}
+
+function selectAllMonths() {
+  selectedMonths.value = allMonthsSelected.value ? [] : [...months]
+}
+
+function closeDateMenus() {
+  yearMenuOpen.value = false
+  monthMenuOpen.value = false
+}
+
+function toggleYearMenu() {
+  monthMenuOpen.value = false
+  yearMenuOpen.value = !yearMenuOpen.value
+}
+
+function toggleMonthMenu() {
+  yearMenuOpen.value = false
+  monthMenuOpen.value = !monthMenuOpen.value
+}
+
+function toggleYear(year) {
+  const next = new Set(selectedYears.value)
+  if (next.has(year)) next.delete(year)
+  else next.add(year)
+  selectedYears.value = years.value.filter((item) => next.has(item))
+}
+
+function isMonthSelected(month) {
+  return selectedMonths.value.includes(month)
+}
+
+function toggleMonth(month) {
+  const next = new Set(selectedMonths.value)
+  if (next.has(month)) next.delete(month)
+  else next.add(month)
+  selectedMonths.value = months.filter((item) => next.has(item))
+}
+
+function validPeriodSelection(value) {
+  if (value === 'all' || value === 'none') return true
+  const values = String(value || '').split(',').filter(Boolean)
+  return values.length > 0 && values.every((item) => /^\d{4}(-\d{2})?$/.test(item))
+}
 
 async function onLogin(session) {
   storeSession(session.user)
@@ -160,7 +257,7 @@ function selectItem(item) {
 function navigateFromInsight(target) {
   const item = allItems.value.find((candidate) => candidate.key === target?.module)
   if (!item) return
-  if (target.period && (target.period === 'all' || /^\d{4}(-\d{2})?$/.test(target.period))) period.value = target.period
+  if (target.period && validPeriodSelection(target.period)) period.value = target.period
   if (target.company) company.value = target.company
   if (target.params?.warehouse) warehouse.value = target.params.warehouse
   drill.value = { module: item.key, ...(target.params || {}), nonce: Date.now() }
@@ -202,10 +299,14 @@ async function loadLookups() {
 
 onMounted(async () => {
   window.addEventListener('auth-expired', clearSession)
+  window.addEventListener('click', closeDateMenus)
   if (user.value) await loadLookups()
   else ready.value = true
 })
-onBeforeUnmount(() => window.removeEventListener('auth-expired', clearSession))
+onBeforeUnmount(() => {
+  window.removeEventListener('auth-expired', clearSession)
+  window.removeEventListener('click', closeDateMenus)
+})
 </script>
 
 <template>
@@ -241,7 +342,7 @@ onBeforeUnmount(() => window.removeEventListener('auth-expired', clearSession))
         </div>
       </nav>
 
-      <div class="foot foot-light">v0.4.0 · 已接 PG 5433</div>
+      <div class="foot foot-light">v0.6.0 · 已接 PG 5433</div>
     </aside>
 
     <div class="main main-light">
@@ -264,16 +365,58 @@ onBeforeUnmount(() => window.removeEventListener('auth-expired', clearSession))
 
           <template v-if="cur.period">
             <div class="toolbar-field">
-              <label>期间</label>
-              <select v-model="period" class="sel shell-sel">
-                <option value="all">全部</option>
-                <optgroup label="按年">
-                  <option v-for="year in years" :key="year" :value="year">{{ year }} 年</option>
-                </optgroup>
-                <optgroup label="按月">
-                  <option v-for="item in periods" :key="item" :value="item">{{ item }}</option>
-                </optgroup>
-              </select>
+              <label>年份</label>
+              <div class="year-multi" @click.stop>
+                <button
+                  type="button"
+                  class="year-trigger shell-sel"
+                  :class="{ open: yearMenuOpen }"
+                  :aria-expanded="yearMenuOpen"
+                  @click="toggleYearMenu"
+                >
+                  <span>{{ yearSelectionLabel }}</span>
+                  <i>⌄</i>
+                </button>
+                <div v-if="yearMenuOpen" class="year-menu">
+                  <button type="button" class="year-option" :class="{ on: allYearsSelected }" @click="selectAllYears">
+                    <span class="slice-check" :class="{ checked: allYearsSelected }">{{ allYearsSelected ? '✓' : '' }}</span>
+                    <b>全部年份</b>
+                  </button>
+                  <button v-for="year in years" :key="year" type="button" class="year-option" :class="{ on: isYearSelected(year) }" @click="toggleYear(year)">
+                    <span class="slice-check" :class="{ checked: isYearSelected(year) }">{{ isYearSelected(year) ? '✓' : '' }}</span>
+                    <b>{{ year }} 年</b>
+                    <small>可多选</small>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="toolbar-field">
+              <label>月份</label>
+              <div class="month-multi" @click.stop>
+                <button
+                  type="button"
+                  class="month-trigger shell-sel"
+                  :class="{ open: monthMenuOpen }"
+                  :aria-expanded="monthMenuOpen"
+                  @click="toggleMonthMenu"
+                >
+                  <span>{{ monthSelectionLabel }}</span>
+                  <i>⌄</i>
+                </button>
+                <div v-if="monthMenuOpen" class="month-menu">
+                  <button type="button" class="month-option month-option-all" :class="{ on: allMonthsSelected }" @click="selectAllMonths">
+                    <span class="slice-check" :class="{ checked: allMonthsSelected }">{{ allMonthsSelected ? '✓' : '' }}</span>
+                    <b>全部月份</b>
+                  </button>
+                  <div class="month-options-grid">
+                    <button v-for="month in months" :key="month" type="button" class="month-option" :class="{ on: isMonthSelected(month) }" @click="toggleMonth(month)">
+                      <span class="slice-check" :class="{ checked: isMonthSelected(month) }">{{ isMonthSelected(month) ? '✓' : '' }}</span>
+                      <b>{{ month }} 月</b>
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
 
             <div class="toolbar-field">
@@ -303,9 +446,10 @@ onBeforeUnmount(() => window.removeEventListener('auth-expired', clearSession))
       </header>
 
       <div class="wrap wrap-light">
-        <keep-alive include="Ai">
+        <keep-alive include="Ai,ReportCenter">
           <component
             :is="cur.comp"
+            :key="cur.key"
             v-if="ready"
             :period="period"
             :company="company"

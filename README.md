@@ -2,7 +2,7 @@
 
 > 安全基线（2026-07-14）：已启用 HttpOnly/SameSite 会话 Cookie、CSRF、服务端模块与 `data_scope` 鉴权、AI 会话与报告隔离、限流/日额度、持久化 HMAC 的 AI 风险审计，以及由 Windows DPAPI 密钥环保护的模型 API Key 静态加密。密钥环已迁移到受 ACL 保护的 `C:\ProgramData\FinanceApi\security-keys` 并在同级 `backups` 目录留有校验备份。缺少可验证组织维度的数据源对受限账号采用安全拒绝；部署到 HTTPS 环境时必须设置 `Security:Cookies:Secure=true`。
 
-汽车外饰件代工厂经营分析系统。当前版本 **v0.5.0**，18 个功能模块已接入真实 PostgreSQL 数据。
+汽车外饰件代工厂经营分析系统。当前版本 **v0.6.0**，18 个功能模块已接入真实 PostgreSQL 数据。
 
 ## 技术栈
 - 前端：Vue 3 + Vite + ECharts（`frontend/`，端口 5173）

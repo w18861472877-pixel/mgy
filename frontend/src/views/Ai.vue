@@ -1,5 +1,5 @@
 <script setup>
-import { ref, nextTick, computed, onActivated, onMounted, watch } from 'vue'
+import { ref, nextTick, computed, onActivated, onBeforeUnmount, onMounted, watch } from 'vue'
 import { aiStream, aiDesign, saveReport, getConversations, getConversation, delConversation, getAiInsights } from '../api'
 import { renderMd } from '../md'
 import SlideDeck from './SlideDeck.vue'
@@ -10,7 +10,8 @@ const props = defineProps({ period: { type: String, default: 'all' }, company: {
 const emit = defineEmits(['navigate'])
 const GREETING = () => ({ role: 'a', text: '你好，我是经营分析助手。我会基于 PG 实时数据帮你做归因、对标、给建议。可多轮追问，历史对话会保留。', model: '' })
 const msgs = ref([GREETING()])
-const q = ref(''); const busy = ref(false); const msgsEl = ref(null)
+const q = ref(''); const busy = ref(false); const stopping = ref(false); const msgsEl = ref(null); const qEl = ref(null)
+let streamController = null
 const convId = ref(null)            // 当前会话 id（null=新对话，首次发送后由后端分配）
 const conversations = ref([])       // 历史会话列表
 const canvasMsg = ref(null)         // 当前在右侧「画布」渲染的助手消息
@@ -21,6 +22,11 @@ const insightLoading = ref(false)
 const insightError = ref('')
 
 const canvasHtml = computed(() => canvasMsg.value ? renderMd(canvasMsg.value.text) : '')
+const periodLabel = computed(() => {
+  if (props.period === 'all') return '全部'
+  const values = props.period.split(',').filter(Boolean).sort()
+  return values.length <= 2 ? values.join('、') : `已选 ${values.length} 个月`
+})
 const visibleInsights = computed(() => canvasMsg.value?.insights?.items?.length
   ? canvasMsg.value.insights.items
   : (insightReport.value?.items || []))
@@ -52,9 +58,24 @@ async function removeConv(c) {
   await loadConvs()
 }
 
+function stopAnalysis() {
+  if (!busy.value || !streamController || stopping.value) return
+  stopping.value = true
+  streamController.abort()
+}
+
+async function retryQuestion(m) {
+  if (busy.value) return
+  q.value = m.question || ''
+  await nextTick()
+  qEl.value?.focus()
+}
+
 async function send(text) {
   const question = (text ?? q.value).trim(); if (!question || busy.value) return
-  msgs.value.push({ role: 'u', text: question }); q.value = ''; busy.value = true
+  const controller = new AbortController()
+  streamController = controller
+  msgs.value.push({ role: 'u', text: question }); q.value = ''; busy.value = true; stopping.value = false
   // 取数组里的响应式代理（直接改原始对象不会触发更新）
   const a = msgs.value[msgs.value.push({ role: 'a', text: '', model: '', question, streaming: true, tools: [], subs: [] }) - 1]
   await scroll()
@@ -65,13 +86,20 @@ async function send(text) {
       onSubagents: (tasks) => { a.subs = tasks.map(t => ({ task: t, done: false })); scroll() },
       onSubDone: (i) => { if (a.subs[i]) a.subs[i].done = true },
       onTool: (t) => { a.tools.push(t); scroll() },
-      onDelta: (d) => { a.text += d; scroll() }
+      onDelta: (d) => { a.text += d; scroll() },
+      signal: controller.signal
     })
     if (!a.text) a.text = '(模型未返回内容)'
   } catch (e) {
-    a.text = (a.text || '') + '\n分析失败：' + (e?.message || e)
+    if (controller.signal.aborted || e?.name === 'AbortError') {
+      a.stopped = true
+      if (!a.text) a.text = '已停止本次分析，可重新提问。'
+    } else {
+      a.text = (a.text || '') + '\n分析失败：' + (e?.message || e)
+    }
   } finally {
-    a.streaming = false; busy.value = false
+    if (streamController === controller) streamController = null
+    a.streaming = false; busy.value = false; stopping.value = false
     canvasMsg.value = a            // 回复完成 → 在右侧画布渲染
     await scroll(); await loadConvs()
   }
@@ -140,6 +168,7 @@ onMounted(async () => {
   await loadConvs()
   if (conversations.value.length) await openConv(conversations.value[0]) // 自动续上最近一次会话
 })
+onBeforeUnmount(() => streamController?.abort())
 watch(() => [props.period, props.company], loadInsights)
 </script>
 
@@ -179,18 +208,21 @@ watch(() => [props.period, props.company], loadInsights)
           <div v-if="m.tools && m.tools.length" class="toolbar-ai">🔧 数据探索：{{ toolSummary(m.tools) }}</div>
           {{ m.text }}<span v-if="m.streaming" class="cursor">▌</span>
           <div v-if="m.role === 'a' && m.question && !m.streaming" class="m-foot" @click.stop>
-            <span class="tag m">{{ m.model || '模型' }}</span>
+            <span class="tag m">{{ m.stopped ? '已停止' : (m.model || '模型') }}</span>
             <span class="muted" style="font-size:11px">点击气泡可在右侧画布查看</span>
+            <button v-if="m.question !== '已分析'" class="retry-btn" @click="retryQuestion(m)">重新提问</button>
           </div>
         </div>
-        <div v-if="busy && !msgs[msgs.length - 1]?.text" class="m a muted">分析中…（基于 {{ period === 'all' ? '全部' : period }} 数据实时取数）</div>
+        <div v-if="busy && !msgs[msgs.length - 1]?.text" class="m a muted">分析中…（基于 {{ periodLabel }} 数据实时取数）</div>
       </div>
       <div class="tpls">
         <span v-for="t in templates" :key="t" class="tpl" @click="send(t)">💡 {{ t }}</span>
       </div>
       <div class="inbar">
-        <input class="q" v-model="q" placeholder="向 AI 提问，例如：分析委外成本上升的原因…" @keyup.enter="send()" />
-        <button class="btn p" :disabled="busy" @click="send()">发送</button>
+        <input ref="qEl" class="q" v-model="q" :placeholder="busy ? '可先输入下一条问题，停止后发送…' : '向 AI 提问，例如：分析委外成本上升的原因…'" @keyup.enter="send()" />
+        <button class="btn" :class="busy ? 'stop' : 'p'" :disabled="busy ? stopping : !q.trim()" @click="busy ? stopAnalysis() : send()">
+          {{ busy ? (stopping ? '停止中…' : '■ 停止') : '发送' }}
+        </button>
       </div>
     </section>
 
@@ -235,7 +267,7 @@ watch(() => [props.period, props.company], loadInsights)
         <div class="big">🖼️</div>
         <div style="font-weight:600;margin-bottom:10px">画布待命中</div>
         <div class="muted" style="font-size:12px;line-height:1.9;text-align:left;max-width:300px">
-          · 当前期间：<b>{{ period === 'all' ? '全部' : period }}</b><br>
+          · 当前期间：<b>{{ periodLabel }}</b><br>
           · 在中间窗口提问，AI 流式预览<br>
           · 回复完成后，结论会自动在此整形渲染<br>
           · 点击任一历史结论气泡也可投射到画布<br>
@@ -280,12 +312,16 @@ watch(() => [props.period, props.company], loadInsights)
 .m.a.pick { cursor: pointer; }
 .m.a.pick:hover { background: #e9eef6; }
 .m-foot { margin-top: 8px; display: flex; gap: 8px; align-items: center; }
+.retry-btn { margin-left: auto; border: 0; background: transparent; color: var(--accent); font-size: 11px; cursor: pointer; padding: 2px 0; }
+.retry-btn:hover { text-decoration: underline; }
 .tpls { display: flex; flex-wrap: wrap; gap: 7px; padding: 0 14px 4px; }
 .tpl { font-size: 12px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 16px; background: #fbfcfe; cursor: pointer; white-space: nowrap; }
 .tpl:hover { border-color: var(--accent); color: var(--accent); }
 .inbar { border-top: 1px solid var(--line); padding: 12px; display: flex; gap: 9px; }
 .inbar input.q { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; font-size: 13px; outline: none; }
 .inbar input.q:focus { border-color: var(--accent); }
+.btn.stop { background: #fff1f2; border-color: #ef4d63; color: #d9364e; }
+.btn.stop:hover { background: #ffe5e8; }
 
 /* 右栏 画布 */
 .canvas { background: #fff; border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; height: 100%; min-height: 0; }

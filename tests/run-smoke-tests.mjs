@@ -1,8 +1,17 @@
+import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+
 const apiBase = (process.env.FINANCE_API_URL || 'http://127.0.0.1:5080/api').replace(/\/$/, '')
 const frontendBase = (process.env.FINANCE_FRONTEND_URL || 'http://127.0.0.1:5173').replace(/\/$/, '')
 const username = process.env.FINANCE_TEST_USER || 'wang'
 const password = process.env.FINANCE_TEST_PASSWORD || '123456'
 const companyPassword = process.env.FINANCE_COMPANY_TEST_PASSWORD || '1234567890'
+const skillVersion = relativePath => createHash('sha256')
+  .update(readFileSync(new URL(relativePath, import.meta.url)))
+  .digest('hex')
+  .slice(0, 16)
+const expectedAnalysisSkillVersion = skillVersion('../skills/mfg-cost-data/SKILL.md')
+const expectedDesignSkillVersion = skillVersion('../skills/slide-design/SKILL.md')
 
 const results = []
 let adminSession = null
@@ -114,7 +123,48 @@ await test('后端接口', '经营概览利润恒等式', async () => {
   const { response, body } = await request('/overview?period=2026-04&company=all')
   assert(response.ok, `HTTP ${response.status}`)
   assert(near(body.grossProfit, body.revenue - body.cost.total), '毛利不等于收入减营业成本')
-  assert(near(body.operatingProfit, body.grossProfit - body.expense.total), '营业利润不等于毛利减期间费用')
+  const operatingExpense = ['营业税金及附加', '管理费用', '销售费用', '财务费用']
+    .reduce((sum, name) => sum + Number(body.expense[name] || 0), 0)
+  assert(near(body.expense.total, operatingExpense), '营业利润前费用未包含税金及附加、管理、销售和财务费用')
+  assert(near(body.operatingProfit, body.grossProfit - body.expense.total), '营业利润不等于毛利减营业利润前费用')
+  assert(near(body.netProfit, body.operatingProfit - body.expense.资产减值损失 + body.expense.营业外收入 - body.expense.营业外支出), '净利润未按营业利润后的项目计算')
+  assert(JSON.stringify(body.belowOperating.map((item) => item.label)) === JSON.stringify(['资产减值损失', '营业外收入', '营业外支出', '净利润']), '营业利润后的项目顺序不正确')
+  assert(near(body.outsourcingRatio, body.cost.outsourcing / body.revenue), '委外占比未按委外加工除以营业收入计算')
+})
+
+await test('后端接口', '管理利润表机加人工使用原始口径', async () => {
+  const machining = await request(`/overview?period=2026-06&company=${encodeURIComponent('机加生产部')}`)
+  const tooling = await request(`/overview?period=2026-06&company=${encodeURIComponent('工装组')}`)
+  const all = await request('/overview?period=2026-06&company=all')
+  assert(machining.response.ok && tooling.response.ok && all.response.ok, '机加人工原始口径请求失败')
+  assert(near(machining.body.cost.machining, 151934.016639822), `机加生产部机加人工未恢复原始值：${machining.body.cost.machining}`)
+  assert(near(tooling.body.cost.machining, 19351.5), `工装组机加人工原始值不正确：${tooling.body.cost.machining}`)
+  assert(near(all.body.cost.machining, Number(machining.body.cost.machining) + Number(tooling.body.cost.machining)), '全部公司机加人工汇总不正确')
+  assert(near(machining.body.grossProfit, machining.body.revenue - machining.body.cost.total), '恢复原始机加人工后毛利未同步重算')
+})
+
+await test('日期切片', '多选月份按所选期间并集汇总', async () => {
+  const company = encodeURIComponent('机加生产部')
+  const may = await request(`/overview?period=2026-05&company=${company}`)
+  const june = await request(`/overview?period=2026-06&company=${company}`)
+  const multi = await request(`/overview?period=${encodeURIComponent('2026-05,2026-06')}&company=${company}`)
+  assert(may.response.ok && june.response.ok && multi.response.ok, '多选期间经营概览请求失败')
+  assert(multi.body.period === '2026-05,2026-06', `多选期间未被后端保留：${multi.body.period}`)
+  assert(near(multi.body.revenue, Number(may.body.revenue) + Number(june.body.revenue)), '多选期间收入不等于各月收入之和')
+  assert(near(multi.body.cost.total, Number(may.body.cost.total) + Number(june.body.cost.total)), '多选期间营业成本不等于各月之和')
+  assert(near(multi.body.expense.total, Number(may.body.expense.total) + Number(june.body.expense.total)), '多选期间费用不等于各月之和')
+  assert(near(multi.body.operatingProfit, Number(may.body.operatingProfit) + Number(june.body.operatingProfit)), '多选期间营业利润不等于各月之和')
+})
+
+await test('日期切片', '取消全部月份后返回空数据', async () => {
+  const overview = await request('/overview?period=none&company=all')
+  const cashflow = await request('/cashflow?period=none&company=all')
+  const inventory = await request('/inventory2?period=none&wh=all')
+  assert(overview.response.ok && cashflow.response.ok && inventory.response.ok, '空期间请求失败')
+  assert(overview.body.period === 'none', `经营概览未保留空期间状态：${overview.body.period}`)
+  assert(near(overview.body.revenue, 0) && near(overview.body.cost?.total, 0) && near(overview.body.expense?.total, 0), '取消全部月份后经营概览仍返回数据')
+  assert(cashflow.body.period === 'none' && near(cashflow.body.summary?.income, 0) && near(cashflow.body.ytd?.summary?.income, 0), '取消全部月份后现金流仍返回数据')
+  assert(inventory.body.period === 'none' && near(inventory.body.total, 0), '取消全部月份后库存仍回退到最近期间')
 })
 
 await test('后端接口', '现金流收付恒等式', async () => {
@@ -137,6 +187,78 @@ await test('后端接口', 'SKU 盈利汇总等于明细', async () => {
   assert(near(body.summary.revenue, revenue), 'SKU 收入汇总不等于明细')
   assert(near(body.summary.directCost, directCost), 'SKU 直接成本汇总不等于明细')
   assert(near(body.summary.operatingProfit, profit), 'SKU 经营利润汇总不等于明细')
+})
+
+await test('后端接口', 'CVP 边际贡献率包含变动费用池并区分公司', async () => {
+  const cases = [
+    { period: '2026-05', company: 'all' },
+    { period: '2026-06', company: 'all' },
+    { period: '2026-05', company: '机加生产部' },
+    { period: '2026-06', company: '机加生产部' }
+  ]
+  const ratios = new Map()
+  for (const item of cases) {
+    const { response, body } = await request(`/cvp?period=${item.period}&company=${encodeURIComponent(item.company)}`)
+    assert(response.ok, `${item.period}/${item.company} HTTP ${response.status}`)
+    assert(body.company === item.company, `${item.period} 返回公司范围错误：${body.company}`)
+    assert(near(body.varCost, Number(body.salesVariableCost) + Number(body.variableExpense)), `${item.period}/${item.company} 总变动成本未包含变动费用池`)
+    assert(near(body.contribution, Number(body.revenue) - Number(body.varCost)), `${item.period}/${item.company} 边际贡献恒等式错误`)
+    assert(near(body.cmRatio, Number(body.contribution) / Number(body.revenue), 0.000001), `${item.period}/${item.company} 边际贡献率公式错误`)
+    assert(body.calculation?.includes('变动费用池'), `${item.period}/${item.company} 缺少权威计算口径`)
+    ratios.set(`${item.period}/${item.company}`, Number(body.cmRatio))
+  }
+  for (const period of ['2026-05', '2026-06'])
+    assert(!near(ratios.get(`${period}/all`), ratios.get(`${period}/机加生产部`), 0.000001), `${period} 全部公司与机加生产部未按公司范围区分`)
+})
+
+await test('后端接口', '生产成本只返回两组生产入库产值与指定成本项', async () => {
+  const { response, body } = await request('/production?period=2026-06')
+  assert(response.ok, `HTTP ${response.status}`)
+  assert(body.finishedGoods && body.semiFinished, '缺少成品或半成品生产入库数据')
+  assert(body.finishedGoods.outputValue > 0 && body.finishedGoods.receiptQty > 0, '成品生产入库产值或数量为空')
+  assert(body.semiFinished.outputValue > 0 && body.semiFinished.receiptQty > 0, '半成品生产入库产值或数量为空')
+  assert(near(body.semiFinished.receiptQty, 63941), `2026-06 半成品生产入库数量错误：${body.semiFinished.receiptQty}`)
+  assert(body.finishedGoods.directMaterial > 0 && body.finishedGoods.outsourcing > 0 && body.finishedGoods.packagingLabor > 0, '成品指定成本项不完整')
+  assert(body.semiFinished.directMaterial > 0 && body.semiFinished.machiningLabor > 0, '半成品指定成本项不完整')
+  assert(near(body.semiFinished.machiningLabor, 222308.41), `2026-06 薪资表机加组生产直接人工错误：${body.semiFinished.machiningLabor}`)
+  assert(body.finishedGoods.priceMatchRate === 1 && body.finishedGoods.priceUnmatchedQty === 0, '2026-06 成品未税单价应全部匹配')
+  assert(Array.isArray(body.trend) && body.trend.length === 1 && body.trend[0].ym === '2026-06', '生产入库月度趋势口径错误')
+  assert(near(body.finishedGoods.outputValue, body.trend[0].finishedOutputValue), '成品汇总产值不等于月度趋势')
+  assert(near(body.finishedGoods.packagingLabor, body.trend[0].finishedPackagingLabor), '成品包装人工汇总不等于月度趋势')
+  assert(near(body.semiFinished.outputValue, body.trend[0].semiOutputValue), '半成品汇总产值不等于月度趋势')
+  assert(near(body.semiFinished.machiningLabor, body.trend[0].semiMachiningLabor), '半成品机加人工汇总不等于月度趋势')
+  assert(body.calculation?.includes('未税单价×生产入库数量'), '缺少成品未税销售产值计算口径')
+  assert(body.calculation?.includes('包装组') && body.calculation?.includes('单位社保'), '缺少成品包装人工薪资计算口径')
+  assert(body.calculation?.includes('半成品入库数量只取生产入库列') && body.calculation?.includes('委外进货不计入'), '缺少半成品仅取生产入库数量的口径')
+  assert(body.calculation?.includes('薪资明细中机加组') && body.calculation?.includes('不取半成品入库表人工成本'), '缺少半成品机加人工薪资归集口径')
+  assert(body.efficiency?.standardHours > 0, '缺少半成品入库折算的标准应耗工时')
+  assert(near(body.efficiency.standardHours, 3414.04), `2026-06 标准应耗工时错误：${body.efficiency.standardHours}`)
+  assert(near(Number(body.efficiency.matchedReceiptQty) + Number(body.efficiency.unmatchedReceiptQty), body.semiFinished.receiptQty), '生产效率入库数量未严格等于半成品生产入库列合计')
+  assert(near(body.efficiency.attendanceHours, 5519), `2026-06 机加组生产直接人工出勤总工时错误：${body.efficiency.attendanceHours}`)
+  assert(near(body.efficiency.efficiencyRate, body.efficiency.standardHours / body.efficiency.attendanceHours, 0.000001), '2026-06 生产效率公式错误')
+
+  const may = await request('/production?period=2026-05')
+  assert(may.response.ok, `2026-05 生产效率 HTTP ${may.response.status}`)
+  const efficiency = may.body.efficiency
+  assert(efficiency.standardHours > 0 && efficiency.attendanceHours > 0, '生产效率缺少标准工时或机加组出勤总工时')
+  assert(near(efficiency.attendanceHours, 4772.5), `2026-05 机加组生产直接人工出勤总工时错误：${efficiency.attendanceHours}`)
+  assert(near(efficiency.efficiencyRate, efficiency.standardHours / efficiency.attendanceHours, 0.000001), '生产效率未按标准应耗工时除以实际出勤总工时计算')
+  assert(near(efficiency.hoursGap, efficiency.standardHours - efficiency.attendanceHours), '标准与出勤工时差计算错误')
+  assert(near(efficiency.standardMatchRate, efficiency.matchedReceiptQty / may.body.semiFinished.receiptQty, 0.000001), '标准工时匹配率计算错误')
+  assert(Array.isArray(efficiency.trend) && efficiency.trend[0]?.ym === '2026-05', '生产效率趋势期间错误')
+  assert(may.body.calculation?.includes('生产效率=标准应耗工时÷实际出勤总工时'), '缺少生产效率计算口径')
+})
+
+await test('后端接口', '库龄可视化返回独立的期间口径', async () => {
+  const { response, body } = await request('/inventory2?period=2026-05&wh=all')
+  assert(response.ok, `HTTP ${response.status}`)
+  assert(Object.hasOwn(body, 'agingPeriod'), '库龄接口缺少实际快照期间')
+  assert(typeof body.agingLegacy === 'boolean', '库龄接口缺少历史数据兼容标记')
+  if (!body.agingLegacy) {
+    assert(/^\d{4}-\d{2}$/.test(body.agingPeriod || ''), '库龄快照期间格式不正确')
+    assert(body.agingPeriod <= '2026-05', '库龄快照不应晚于所选期间')
+  }
+  assert(Array.isArray(body.aging) && Array.isArray(body.agingDetails), '库龄图或明细数据格式异常')
 })
 
 await test('权限与安全', '匿名用户不能查看数据质量', async () => {
@@ -186,6 +308,78 @@ await test('数据导入', '覆盖导入校验会完整回滚且不修改原表'
   assert(tableMetaAfter.latestImportAt === tableMetaBefore.latestImportAt, '仅校验操作不应更新最新导入时间')
 })
 
+await test('数据导入', '资金流水允许省略可选的来源文件列', async () => {
+  const before = await request('/detail/preview?table=fact_cash_flow&page=1&pageSize=20')
+  assert(before.response.ok && before.body.rows.length > 0, '资金流水测试数据为空')
+  const columns = before.body.columns.map(column => column.name)
+  const importColumns = columns.filter(column => column !== '来源文件')
+  assert(importColumns.length === columns.length - 1, '资金流水表缺少来源文件字段')
+  const csv = [importColumns, ...before.body.rows.map(row => importColumns.map(column => row[column]))]
+    .map(row => row.map(csvCell).join(','))
+    .join('\r\n')
+  const form = new FormData()
+  form.append('table', 'fact_cash_flow')
+  form.append('mode', 'append')
+  form.append('confirm', 'false')
+  form.append('file', new Blob([csv], { type: 'text/csv;charset=utf-8' }), 'fact_cash_flow-without-source.csv')
+  const validation = await request('/detail/import', { method: 'POST', body: form })
+  assert(validation.response.ok, `省略来源文件后校验失败 HTTP ${validation.response.status}: ${validation.body?.message || ''}`)
+  assert(validation.body.requiresConfirmation, '资金流水校验阶段未要求二次确认')
+  assert(validation.body.omittedColumns?.length === 1 && validation.body.omittedColumns[0] === '来源文件', '未正确报告省略的可选字段')
+
+  const missingRequired = importColumns.filter(column => column !== '付款账户')
+  const invalidCsv = [missingRequired, before.body.rows.map(row => missingRequired.map(column => row[column]))[0]]
+    .map(row => row.map(csvCell).join(','))
+    .join('\r\n')
+  const invalidForm = new FormData()
+  invalidForm.append('table', 'fact_cash_flow')
+  invalidForm.append('mode', 'append')
+  invalidForm.append('confirm', 'false')
+  invalidForm.append('file', new Blob([invalidCsv], { type: 'text/csv;charset=utf-8' }), 'fact_cash_flow-missing-required.csv')
+  const invalid = await request('/detail/import', { method: 'POST', body: invalidForm })
+  assert(invalid.response.status === 400, `缺少必需字段应返回 400，实际 ${invalid.response.status}`)
+
+  const after = await request('/detail/preview?table=fact_cash_flow&page=1&pageSize=20')
+  assert(after.body.total === before.body.total, '仅校验操作不应修改资金流水行数')
+})
+
+await test('数据导入', '库龄模板支持首列日期并按表头映射', async () => {
+  const before = await request('/detail/preview?table=fact_inventory_aging&page=1&pageSize=20')
+  assert(before.response.ok && before.body.rows.length > 0, '库龄测试数据为空')
+  const columns = before.body.columns.map(column => column.name)
+  assert(columns.includes('日期'), '库龄表尚未新增日期字段')
+  assert(columns[0] === '日期', '库龄模板的日期字段应显示在第一列')
+  const importColumns = ['日期', ...columns.filter(column => column !== '日期')]
+  const csv = [importColumns, ...before.body.rows.map(row => importColumns.map(column => column === '日期' ? '2026-05-31' : row[column]))]
+    .map(row => row.map(csvCell).join(','))
+    .join('\r\n')
+  const form = new FormData()
+  form.append('table', 'fact_inventory_aging')
+  form.append('mode', 'append')
+  form.append('confirm', 'false')
+  form.append('file', new Blob([csv], { type: 'text/csv;charset=utf-8' }), 'fact_inventory_aging-with-date.csv')
+  const validation = await request('/detail/import', { method: 'POST', body: form })
+  assert(validation.response.ok, `库龄日期模板校验失败 HTTP ${validation.response.status}: ${validation.body?.message || ''}`)
+  assert(validation.body.requiresConfirmation, '库龄模板校验阶段未要求二次确认')
+  assert(validation.body.columns === importColumns.length, '库龄模板导入字段数量不正确')
+  assert(validation.body.omittedColumns?.length === 0, '包含日期的新模板不应省略字段')
+
+  const missingRequired = importColumns.filter(column => column !== '品号')
+  const invalidCsv = [missingRequired, missingRequired.map(column => column === '日期' ? '2026-05-31' : before.body.rows[0][column])]
+    .map(row => row.map(csvCell).join(','))
+    .join('\r\n')
+  const invalidForm = new FormData()
+  invalidForm.append('table', 'fact_inventory_aging')
+  invalidForm.append('mode', 'append')
+  invalidForm.append('confirm', 'false')
+  invalidForm.append('file', new Blob([invalidCsv], { type: 'text/csv;charset=utf-8' }), 'fact_inventory_aging-missing-sku.csv')
+  const invalid = await request('/detail/import', { method: 'POST', body: invalidForm })
+  assert(invalid.response.status === 400, `库龄模板缺少品号应返回 400，实际 ${invalid.response.status}`)
+
+  const after = await request('/detail/preview?table=fact_inventory_aging&page=1&pageSize=20')
+  assert(after.body.total === before.body.total, '仅校验操作不应修改库龄表行数')
+})
+
 await test('后端接口', '管理员可读取运行监控', async () => {
   const { response, body } = await request('/monitoring')
   assert(response.ok, `HTTP ${response.status}`)
@@ -196,11 +390,94 @@ await test('后端接口', '管理员可读取运行监控', async () => {
 await test('AI分析', '异常 Top10 均有来源、口径和明细入口', async () => {
   const { response, body } = await request('/ai/insights?period=2026-04&company=all')
   assert(response.ok, `HTTP ${response.status}`)
-  assert(Array.isArray(body.items) && body.items.length === 10, `异常清单应为 10 条，实际 ${body.items?.length || 0}`)
+  assert(Array.isArray(body.items) && body.items.length > 0 && body.items.length <= 10, `异常清单应返回不超过 10 条有效结论，实际 ${body.items?.length || 0}`)
   const modules = new Set(['overview', 'cashflow', 'inv', 'sku-profitability', 'prod', 'outsourcing-payment'])
   assert(body.items.every((item, index) => item.rank === index + 1), '异常排名不连续')
   assert(body.items.every(item => item.dataSources?.length && item.calculation), '存在缺少数据来源或计算口径的结论')
   assert(body.items.every(item => modules.has(item.targetModule) && item.targetLabel), '存在无效的明细跳转入口')
+})
+
+await test('AI分析', '流式分析可以返回模型元信息', async () => {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 10000)
+  let reader
+  let conversationId = 0
+  try {
+    const response = await fetch(`${apiBase}/ai/stream`, {
+      method: 'POST',
+      headers: {
+        Cookie: adminSession.cookie,
+        'X-CSRF-Token': adminSession.csrf,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ question: '请分析为什么机加生产部2026年6月的边际贡献率比2026年5月低', period: '2026-06', company: 'all', convId: 0 }),
+      signal: controller.signal
+    })
+    assert(response.ok, `流式分析 HTTP ${response.status}`)
+    reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let meta = null
+    while (!meta) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      for (const line of buffer.split(/\r?\n/)) {
+        if (!line.startsWith('data:')) continue
+        const event = JSON.parse(line.slice(5).trim())
+        if (event.meta) { meta = event.meta; break }
+      }
+    }
+    assert(meta?.model && meta.model.includes('/'), '流式接口未返回服务商/模型信息')
+    assert(meta.company === '机加生产部', `AI 未优先识别问题中的公司范围：${meta.company}`)
+    assert(meta.skill?.loaded === true, 'AI 请求未由宿主强制加载 SKILL.md')
+    assert(meta.skill?.version === expectedAnalysisSkillVersion, `AI 加载的不是磁盘当前 SKILL 版本：${meta.skill?.version}`)
+    conversationId = Number(meta.conversationId || 0)
+  } finally {
+    clearTimeout(timeout)
+    if (reader) await reader.cancel().catch(() => {})
+    controller.abort()
+    if (conversationId) await request(`/ai/conversations/${conversationId}`, { method: 'DELETE' }).catch(() => {})
+  }
+})
+
+await test('AI分析', '设计模型每次请求由宿主加载项目内设计 SKILL', async () => {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 15000)
+  let reader = null
+  try {
+    const response = await fetch(`${apiBase}/ai/design`, {
+      method: 'POST',
+      headers: {
+        Cookie: adminSession.cookie,
+        'X-CSRF-Token': adminSession.csrf,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ question: 'SKILL加载验证', analysis: '仅用于验证技能元数据。', refine: false }),
+      signal: controller.signal
+    })
+    assert(response.ok, `设计流式接口 HTTP ${response.status}`)
+    reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let meta = null
+    while (!meta) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      for (const line of buffer.split(/\r?\n/)) {
+        if (!line.startsWith('data:')) continue
+        const event = JSON.parse(line.slice(5).trim())
+        if (event.meta) { meta = event.meta; break }
+      }
+    }
+    assert(meta?.skill?.loaded === true, '设计请求未由宿主强制加载设计 SKILL.md')
+    assert(meta.skill.version === expectedDesignSkillVersion, `设计模型加载的不是磁盘当前 SKILL 版本：${meta.skill.version}`)
+  } finally {
+    clearTimeout(timeout)
+    if (reader) await reader.cancel().catch(() => {})
+    controller.abort()
+  }
 })
 
 await test('后端接口', '管理员可读取数据库备份状态', async () => {

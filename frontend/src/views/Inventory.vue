@@ -356,7 +356,9 @@ onBeforeUnmount(() => {
           <h3>{{ type }}库龄</h3>
           <span class="source-tip source-tip-managed" @mouseenter="showTip($event, '来源表：fact_inventory_aging')" @mouseleave="hideTip" @focus="showTip($event, '来源表：fact_inventory_aging')" @blur="hideTip">i</span>
         </div>
-        <div class="hint">按账龄分段金额</div>
+        <div class="hint">
+          按账龄分段金额 · 期间：{{ data.agingLegacy ? '历史未标日期' : (data.agingPeriod || '无匹配快照') }}
+        </div>
         <div class="chart sm" :ref="(el) => (els[type] = el)"></div>
         <div class="age-breakdown">
           <div v-for="(bucket, index) in agingForType(type)" :key="bucket.name" class="age-breakdown-row">

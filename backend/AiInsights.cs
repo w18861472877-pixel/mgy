@@ -51,7 +51,7 @@ public sealed class AiInsightService
             ), expense AS (
                 SELECT
                     COALESCE(SUM(CASE WHEN ""一级科目""='制造费用' THEN ""金额"" ELSE 0 END),0)::float8 AS Manufacturing,
-                    COALESCE(SUM(CASE WHEN ""一级科目"" IN ('管理费用','销售费用') THEN ""金额"" ELSE 0 END),0)::float8 AS PeriodExpense
+                    COALESCE(SUM(CASE WHEN ""一级科目"" IN ('营业税金及附加','管理费用','销售费用','财务费用') THEN ""金额"" ELSE 0 END),0)::float8 AS PeriodExpense
                 FROM fact_expense
                 WHERE {PeriodFilter("月份")} AND {CompanyFilter()}
             )
@@ -104,7 +104,7 @@ public sealed class AiInsightService
             ), totals AS (SELECT COALESCE(SUM(Revenue),0) Revenue, COALESCE(SUM(DirectCost),0) DirectCost FROM sales),
             expense AS (
                 SELECT COALESCE(SUM(CASE WHEN ""一级科目""='制造费用' THEN ""金额"" ELSE 0 END),0)::float8 Manufacturing,
-                       COALESCE(SUM(CASE WHEN ""一级科目"" IN ('管理费用','销售费用') THEN ""金额"" ELSE 0 END),0)::float8 PeriodExpense
+                       COALESCE(SUM(CASE WHEN ""一级科目"" IN ('营业税金及附加','管理费用','销售费用','财务费用') THEN ""金额"" ELSE 0 END),0)::float8 PeriodExpense
                 FROM fact_expense WHERE {PeriodFilter("月份")} AND {CompanyFilter()}
             )
             SELECT s.Sku, s.Revenue, s.DirectCost,
@@ -124,7 +124,7 @@ public sealed class AiInsightService
                 $"SKU {sku.Sku} 收入 {Wan(sku.Revenue)}，分摊后经营利润 {Wan(sku.OperatingProfit)}，经营利润率 {Pct(margin)}。",
                 $"{Wan(sku.OperatingProfit)} / {Pct(margin)}",
                 ["fact_sales.SKU2/销售价格/直接材料/委外加工/机加人工/包装人工", "fact_expense.一级科目/金额"],
-                "经营利润 = 收入 - 直接成本 - 按直接成本比分摊制造费用 - 按收入比分摊管理/销售费用；经营利润率 = 经营利润 ÷ 收入",
+                "经营利润 = 收入 - 直接成本 - 按直接成本比分摊制造费用 - 按收入比分摊营业税金及附加/管理费用/销售费用/财务费用；经营利润率 = 经营利润 ÷ 收入",
                 "sku-profitability", "查看 SKU 盈利明细", new Dictionary<string, string> { ["sku"] = sku.Sku }));
         }
 
@@ -206,13 +206,13 @@ public sealed class AiInsightService
         var operatingMargin = Margin(row.OperatingProfit, row.Revenue);
         var grossMargin = Margin(row.GrossProfit, row.Revenue);
         var expenseRate = Margin(row.PeriodExpense, row.Revenue);
-        var outsourcingRate = Margin(row.Outsourcing, row.DirectCost);
+        var outsourcingRate = Margin(row.Outsourcing, row.Revenue);
         if (operatingMargin < .10)
             list.Add(Build("operating-margin", "经营利润", operatingMargin < 0 ? "critical" : operatingMargin < .05 ? "high" : "medium",
                 operatingMargin < 0 ? 100 : 72 + Math.Max(0, (.10 - operatingMargin) * 120), "整体经营利润率承压",
                 $"销售收入 {Wan(row.Revenue)}，经营利润 {Wan(row.OperatingProfit)}，经营利润率 {Pct(operatingMargin)}。", Pct(operatingMargin),
                 ["fact_sales.销售价格/直接成本字段", "fact_expense.一级科目/金额"],
-                "经营利润 = 销售收入 - 四项直接成本 - 制造费用 - 管理费用 - 销售费用；经营利润率 = 经营利润 ÷ 销售收入",
+                "经营利润 = 销售收入 - 四项直接成本 - 制造费用 - 营业税金及附加 - 管理费用 - 销售费用 - 财务费用；经营利润率 = 经营利润 ÷ 销售收入",
                 "overview", "查看经营概览", Scope(period, company)));
         if (grossMargin < .20)
             list.Add(Build("gross-margin", "毛利", grossMargin < .10 ? "high" : "medium", 66 + Math.Max(0, (.20 - grossMargin) * 100),
@@ -220,15 +220,15 @@ public sealed class AiInsightService
                 ["fact_sales.销售价格/直接材料/委外加工/机加人工/包装人工", "fact_expense.制造费用/金额"],
                 "毛利 = 销售收入 - 四项直接成本 - 制造费用；毛利率 = 毛利 ÷ 销售收入", "overview", "查看利润表明细", Scope(period, company)));
         if (expenseRate > .08)
-            list.Add(Build("expense-rate", "期间费用", expenseRate > .15 ? "high" : "medium", 64 + Math.Min(22, expenseRate * 100),
-                "管理及销售费用率偏高", $"管理、销售费用合计 {Wan(row.PeriodExpense)}，占收入 {Pct(expenseRate)}。", Pct(expenseRate),
+            list.Add(Build("expense-rate", "营业利润前费用", expenseRate > .15 ? "high" : "medium", 64 + Math.Min(22, expenseRate * 100),
+                "营业利润前费用率偏高", $"营业税金及附加、管理、销售、财务费用合计 {Wan(row.PeriodExpense)}，占收入 {Pct(expenseRate)}。", Pct(expenseRate),
                 ["fact_expense.一级科目/金额", "fact_sales.销售价格"],
-                "期间费用率 =（管理费用 + 销售费用）÷ 销售收入", "overview", "查看费用明细", Scope(period, company)));
+                "营业利润前费用率 =（营业税金及附加 + 管理费用 + 销售费用 + 财务费用）÷ 销售收入", "overview", "查看费用明细", Scope(period, company)));
         if (outsourcingRate > .20)
             list.Add(Build("outsourcing-rate", "成本结构", outsourcingRate > .35 ? "high" : "medium", 62 + Math.Min(22, outsourcingRate * 60),
-                "委外加工占直接成本比重偏高", $"委外加工 {Wan(row.Outsourcing)}，占四项直接成本 {Pct(outsourcingRate)}。", Pct(outsourcingRate),
-                ["fact_sales.委外加工/直接材料/机加人工/包装人工"],
-                "委外占比 = 委外加工 ÷（直接材料 + 委外加工 + 机加人工 + 包装人工）", "outsourcing-payment", "查看委外明细", Scope(period, company)));
+                "委外加工占收入比重偏高", $"委外加工 {Wan(row.Outsourcing)}，占营业收入 {Pct(outsourcingRate)}。", Pct(outsourcingRate),
+                ["fact_sales.委外加工/销售价格"],
+                "委外占比 = 委外加工 ÷ 营业收入", "outsourcing-payment", "查看委外明细", Scope(period, company)));
     }
 
     static void AddCashInsights(List<AiInsight> list, CashRow row, string period, string company)
@@ -262,13 +262,20 @@ public sealed class AiInsightService
     static string PeriodFilter(string column, string? alias = null)
     {
         var name = (alias == null ? "" : alias + ".") + $"\"{column}\"";
-        return $"(@period='all' OR (@period ~ '^\\d{{4}}$' AND substring({name},1,4)=@period) OR (@period ~ '^\\d{{4}}-\\d{{2}}$' AND substring({name},1,7)=@period))";
+        return $"(@period='all' OR EXISTS (SELECT 1 FROM unnest(string_to_array(@period, ',')) AS selected(value) WHERE (selected.value ~ '^\\d{{4}}$' AND substring({name},1,4)=selected.value) OR (selected.value ~ '^\\d{{4}}-\\d{{2}}$' AND substring({name},1,7)=selected.value)))";
     }
     static string CompanyFilter() => "(@company='all' OR \"公司\"=@company)";
     static string NormalizePeriod(string? value)
     {
-        var period = string.IsNullOrWhiteSpace(value) ? "all" : value.Trim();
-        return period == "all" || System.Text.RegularExpressions.Regex.IsMatch(period, @"^\d{4}(-\d{2})?$") ? period : "all";
+        if (string.IsNullOrWhiteSpace(value)) return "all";
+        if (value.Trim().Equals("none", StringComparison.OrdinalIgnoreCase)) return "none";
+        var periods = value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (periods.Count == 0 || periods.Contains("all", StringComparer.OrdinalIgnoreCase)) return "all";
+        return periods.Count <= 120 && periods.All(period => System.Text.RegularExpressions.Regex.IsMatch(period, @"^\d{4}(-\d{2})?$"))
+            ? string.Join(',', periods)
+            : "all";
     }
     static double Margin(double numerator, double denominator) => denominator == 0 ? 0 : numerator / denominator;
     static string Wan(double value) => Math.Abs(value) < 1000 ? $"{value:N0} 元" : $"{value / 10000:N1} 万元";

@@ -1,8 +1,9 @@
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, onActivated } from 'vue'
 import { getReports, saveReport, delReport } from '../api'
 import { renderMd } from '../md'
 
+defineOptions({ name: 'ReportCenter' }) // 供 keep-alive include 匹配，切换页面时保留浏览状态
 defineProps({ period: { type: String, default: 'all' }, company: { type: String, default: 'all' }, warehouse: { type: String, default: 'all' } }) // 吸收全局切片(报告中心不随其过滤)
 const list = ref([]); const picked = ref([])
 const publishing = ref(false)
@@ -99,7 +100,8 @@ async function publishReport() {
     publishing.value = false
   }
 }
-onMounted(load)
+// 组件保活时不重建页面；每次返回仅刷新素材列表，以便显示刚从 AI 分析采集的报告。
+onActivated(load)
 </script>
 
 <template>

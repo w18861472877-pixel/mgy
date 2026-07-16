@@ -1,0 +1,28 @@
+{
+  "_doc": "制造业管理利润表口径（汽车外饰件代工厂）。制造费用重分类入营业成本；毛利后依次扣减营业税金及附加、管理费用、销售费用、财务费用，再计算营业利润。预算审批驾驶舱与经营概览共读此配置。section.catDim=预算按哪个维度分类；line.cat=该维度取值→本行；actual=上年实际取数。",
+  "sections": [
+    { "key": "revenue", "title": "营业收入", "scope": "revenue", "catDim": "产品类别" },
+    { "key": "cost", "title": "营业成本", "scope": "cost", "catDim": "公司" },
+    { "key": "expense", "title": "营业利润前费用", "scope": "expense", "catDim": "一级科目" }
+  ],
+  "lines": [
+    { "section": "revenue", "line": "销售收入", "cat": "",
+      "actual": { "table": "fact_sales", "amount": "销售价格", "date": "订单时间" } },
+    { "section": "cost", "line": "机加生产部成本", "cat": "机加生产部",
+      "actual": { "table": "fact_expense", "amount": "金额", "date": "月份", "catCol": "公司" } },
+    { "section": "cost", "line": "工装组成本", "cat": "工装组",
+      "actual": { "table": "fact_expense", "amount": "金额", "date": "月份", "catCol": "公司" } },
+    { "section": "cost", "line": "时氪成本", "cat": "时氪",
+      "actual": { "table": "fact_expense", "amount": "金额", "date": "月份", "catCol": "公司" } },
+    { "section": "cost", "line": "制造费用", "cat": "制造费用",
+      "actual": { "table": "fact_expense", "amount": "金额", "date": "月份", "catCol": "一级科目" } },
+    { "section": "expense", "line": "营业税金及附加", "cat": "营业税金及附加",
+      "actual": { "table": "fact_expense", "amount": "金额", "date": "月份", "catCol": "一级科目" } },
+    { "section": "expense", "line": "管理费用", "cat": "管理费用",
+      "actual": { "table": "fact_expense", "amount": "金额", "date": "月份", "catCol": "一级科目" } },
+    { "section": "expense", "line": "销售费用", "cat": "销售费用",
+      "actual": { "table": "fact_expense", "amount": "金额", "date": "月份", "catCol": "一级科目" } },
+    { "section": "expense", "line": "财务费用", "cat": "财务费用",
+      "actual": { "table": "fact_expense", "amount": "金额", "date": "月份", "catCol": "一级科目" } }
+  ]
+}

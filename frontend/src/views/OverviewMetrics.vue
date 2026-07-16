@@ -8,7 +8,8 @@ const props = defineProps({
   period: { type: String, default: 'all' },
   company: { type: String, default: 'all' },
   warehouse: { type: String, default: 'all' },
-  unit: { type: String, default: 'wan' }
+  unit: { type: String, default: 'wan' },
+  user: { type: Object, default: () => ({}) }
 })
 
 const data = ref(null)
@@ -23,6 +24,10 @@ const aiError = ref('')
 const aiQuestion = ref('')
 const aiMessages = ref([])
 const aiChatEl = ref(null)
+const aiStopping = ref(false)
+const currentTime = ref(new Date())
+let aiRequestController = null
+let greetingTimer = null
 const expanded = ref({
   制造费用: false,
   管理费用: false,
@@ -46,36 +51,72 @@ const healthTone = computed(() => {
   return { text: '预警', cls: 'red' }
 })
 
+const greetingMeta = computed(() => {
+  const hour = currentTime.value.getHours()
+  if (hour < 5) return { text: '夜深了', icon: '☾' }
+  if (hour < 9) return { text: '早上好', icon: '☀' }
+  if (hour < 12) return { text: '上午好', icon: '☀' }
+  if (hour < 14) return { text: '中午好', icon: '☀' }
+  if (hour < 18) return { text: '下午好', icon: '☀' }
+  return { text: '晚上好', icon: '☾' }
+})
+
+const greetingName = computed(() => props.user?.display_name || '')
+const todayLabel = computed(() => currentTime.value.toLocaleDateString('zh-CN', {
+  year: 'numeric',
+  month: 'long',
+  day: 'numeric',
+  weekday: 'long'
+}))
+
 const periodLabel = computed(() => {
   if (props.period === 'all') return '全部期间'
-  if (/^\d{4}$/.test(props.period)) return `${props.period} 年`
-  return props.period
+  const values = periodParts(props.period).sort()
+  if (values.length === 1 && /^\d{4}$/.test(values[0])) return `${values[0]} 年`
+  if (values.length <= 2) return values.join('、')
+  return `已选 ${values.length} 个期间`
 })
 
 const ratio = (v) => (data.value && Number(data.value.revenue) !== 0 ? v / data.value.revenue : 0)
 const ytdRatio = (v) => (ytdData.value && Number(ytdData.value.revenue) !== 0 ? v / ytdData.value.revenue : 0)
 
+function periodParts(period) {
+  return period === 'all' ? [] : String(period || '').split(',').map((item) => item.trim()).filter(Boolean)
+}
+
+function monthPeriodParts(period) {
+  const values = periodParts(period)
+  return values.length > 0 && values.every((item) => monthPattern.test(item)) ? values : []
+}
+
 function isMonthPeriod(period) {
-  return monthPattern.test(period || '')
+  return monthPeriodParts(period).length > 0
 }
 
 function shiftMonth(period, offsetMonths) {
   if (!isMonthPeriod(period)) return null
-  const [yearText, monthText] = period.split('-')
-  const base = new Date(Number(yearText), Number(monthText) - 1 + offsetMonths, 1)
-  return `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, '0')}`
+  return monthPeriodParts(period).map((item) => {
+    const [yearText, monthText] = item.split('-')
+    const base = new Date(Number(yearText), Number(monthText) - 1 + offsetMonths, 1)
+    return `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, '0')}`
+  }).join(',')
 }
 
 function shiftYear(period, offsetYears) {
   if (!isMonthPeriod(period)) return null
-  const [yearText, monthText] = period.split('-')
-  return `${Number(yearText) + offsetYears}-${monthText}`
+  return monthPeriodParts(period).map((item) => {
+    const [yearText, monthText] = item.split('-')
+    return `${Number(yearText) + offsetYears}-${monthText}`
+  }).join(',')
 }
 
 function monthPeriodsToDate(period) {
   if (!isMonthPeriod(period)) return []
-  const [yearText, monthText] = period.split('-')
-  const month = Number(monthText)
+  const values = monthPeriodParts(period).sort()
+  const years = [...new Set(values.map((item) => item.slice(0, 4)))]
+  if (years.length !== 1) return []
+  const yearText = years[0]
+  const month = Number(values[values.length - 1].slice(5))
   return Array.from({ length: month }, (_, index) => `${yearText}-${String(index + 1).padStart(2, '0')}`)
 }
 
@@ -122,8 +163,6 @@ function sumOverview(list, period) {
   const grossProfit = result.revenue - cost.total
   const operatingProfit = grossProfit - expense.total
   const netProfit = operatingProfit
-    - expense.营业税金及附加
-    - expense.财务费用
     - expense.资产减值损失
     + expense.营业外收入
     - expense.营业外支出
@@ -136,8 +175,6 @@ function sumOverview(list, period) {
     expense,
     expenseBreakdown: mergeExpenseBreakdown(list),
     belowOperating: [
-      { label: '营业税金及附加', amount: expense.营业税金及附加, polarity: 'down' },
-      { label: '财务费用', amount: expense.财务费用, polarity: 'down' },
       { label: '资产减值损失', amount: expense.资产减值损失, polarity: 'down' },
       { label: '营业外收入', amount: expense.营业外收入, polarity: 'up' },
       { label: '营业外支出', amount: expense.营业外支出, polarity: 'down' },
@@ -153,8 +190,9 @@ function sumOverview(list, period) {
 async function getYtdOverview(period, company, current) {
   if (!isMonthPeriod(period)) return current
   const periods = monthPeriodsToDate(period)
-  const monthly = await Promise.all(periods.map((item) => (item === period ? Promise.resolve(current) : getOverview(item, company))))
-  return sumOverview(monthly, `${period.slice(0, 4)}-01~${period}`)
+  if (!periods.length) return current
+  const monthly = await Promise.all(periods.map((item) => getOverview(item, company)))
+  return sumOverview(monthly, `${periods[0]}~${periods[periods.length - 1]}`)
 }
 
 function calcChange(current, base) {
@@ -242,6 +280,7 @@ const healthBreakdown = computed(() => {
 function comparisonValue(source, key) {
   if (!source) return null
   if (key === 'revenue') return source.revenue
+  if (key === 'cost') return source.cost?.total
   if (key === 'grossProfit') return source.grossProfit
   if (key === 'grossMargin') return source.grossMargin
   if (key === 'expense') return source.expense?.total
@@ -282,17 +321,6 @@ const summaryCards = computed(() => {
   if (!data.value) return []
   return [
     {
-      key: 'operatingProfit',
-      label: '营业利润',
-      value: data.value.operatingProfit,
-      formatter: money,
-      unit: unitLabel(),
-      primaryChange: calcChange(data.value.operatingProfit, comparisonValue(prevYearData.value, 'operatingProfit')),
-      secondaryChange: calcChange(data.value.operatingProfit, comparisonValue(prevMonthData.value, 'operatingProfit')),
-      secondaryLabel: '环比',
-      inverse: false
-    },
-    {
       key: 'revenue',
       label: '营业收入',
       value: data.value.revenue,
@@ -302,6 +330,17 @@ const summaryCards = computed(() => {
       secondaryChange: calcChange(data.value.revenue, comparisonValue(prevMonthData.value, 'revenue')),
       secondaryLabel: '环比',
       inverse: false
+    },
+    {
+      key: 'cost',
+      label: '营业成本',
+      value: data.value.cost?.total || 0,
+      formatter: money,
+      unit: unitLabel(),
+      primaryChange: calcChange(data.value.cost?.total || 0, comparisonValue(prevYearData.value, 'cost')),
+      secondaryChange: calcChange(data.value.cost?.total || 0, comparisonValue(prevMonthData.value, 'cost')),
+      secondaryLabel: '环比',
+      inverse: true
     },
     {
       key: 'grossProfit',
@@ -319,22 +358,22 @@ const summaryCards = computed(() => {
       label: '毛利率',
       value: data.value.grossMargin,
       formatter: fmtPct,
-      primaryChange: calcChange(data.value.grossMargin, comparisonValue(prevYearData.value, 'grossMargin')),
-      secondaryChange: calcChange(data.value.grossMargin, comparisonValue(prevMonthData.value, 'grossMargin')),
+      primaryChange: prevYearData.value ? Number(data.value.grossMargin || 0) - Number(prevYearData.value.grossMargin || 0) : null,
+      secondaryChange: prevMonthData.value ? Number(data.value.grossMargin || 0) - Number(prevMonthData.value.grossMargin || 0) : null,
       secondaryLabel: '环比',
       inverse: false,
       pointMode: true
     },
     {
-      key: 'expense',
-      label: '期间费用',
-      value: data.value.expense?.total || 0,
-      formatter: money,
-      unit: unitLabel(),
-      primaryChange: calcChange(data.value.expense?.total || 0, comparisonValue(prevYearData.value, 'expense')),
-      secondaryChange: calcChange(data.value.expense?.total || 0, comparisonValue(prevMonthData.value, 'expense')),
+      key: 'netMargin',
+      label: '净利率',
+      value: data.value.netMargin,
+      formatter: fmtPct,
+      primaryChange: prevYearData.value ? Number(data.value.netMargin || 0) - Number(prevYearData.value.netMargin || 0) : null,
+      secondaryChange: prevMonthData.value ? Number(data.value.netMargin || 0) - Number(prevMonthData.value.netMargin || 0) : null,
       secondaryLabel: '环比',
-      inverse: true
+      inverse: false,
+      pointMode: true
     }
   ].map((item) => ({
     ...item,
@@ -388,7 +427,7 @@ function buildPnlRows(d) {
     { key: 'grossProfit', type: 'subtotal', label: '毛利', value: d.grossProfit || 0 }
   ]
 
-  for (const name of ['管理费用', '销售费用']) {
+  for (const name of ['营业税金及附加', '管理费用', '销售费用', '财务费用']) {
     const children = (detail[name] || []).map((item) => ({
       key: `expenseDetail.${name}.${item.name}`,
       type: 'detail',
@@ -444,6 +483,31 @@ function buildPnlRows(d) {
 }
 
 const pnlRows = computed(() => buildPnlRows(data.value))
+const previousPnlByKey = computed(() => new Map(
+  buildPnlRows(prevMonthData.value).map((row) => [row.key, Number(row.value || 0)])
+))
+
+function rowPreviousValue(row) {
+  return previousPnlByKey.value.has(row.key) ? previousPnlByKey.value.get(row.key) : null
+}
+
+function rowPreviousMoney(row) {
+  const value = rowPreviousValue(row)
+  return value == null ? '--' : fmtStatementMoney(value)
+}
+
+function rowPeriodChange(row) {
+  return calcChange(row.value, rowPreviousValue(row))
+}
+
+function rowPeriodChangeClass(row) {
+  const change = rowPeriodChange(row)
+  if (change == null || change === 0) return 'muted'
+  const lowerIsBetter = row.key.startsWith('cost.') ||
+    (row.key.startsWith('expense.') && row.polarity !== 'up')
+  const favorable = lowerIsBetter ? change < 0 : change > 0
+  return favorable ? 'pos' : 'neg'
+}
 
 const flowBars = computed(() => {
   if (!data.value) return []
@@ -458,7 +522,7 @@ const flowBars = computed(() => {
     { label: '营业收入', value: data.value.revenue || 0, ratio: (Number(data.value.revenue || 0) / base) * 100, tone: 'teal' },
     { label: '营业成本', value: data.value.cost?.total || 0, ratio: (Number(data.value.cost?.total || 0) / base) * 100, tone: 'sand' },
     { label: '毛利', value: data.value.grossProfit || 0, ratio: (Math.abs(Number(data.value.grossProfit || 0)) / base) * 100, tone: 'blue' },
-    { label: '期间费用', value: data.value.expense?.total || 0, ratio: (Number(data.value.expense?.total || 0) / base) * 100, tone: 'orange' },
+    { label: '营业利润前费用', value: data.value.expense?.total || 0, ratio: (Number(data.value.expense?.total || 0) / base) * 100, tone: 'orange' },
     { label: '营业利润', value: data.value.operatingProfit || 0, ratio: (Math.abs(Number(data.value.operatingProfit || 0)) / base) * 100, tone: data.value.operatingProfit >= 0 ? 'green' : 'red' }
   ]
 })
@@ -480,7 +544,7 @@ const flowDiagram = computed(() => {
     revenue: { label: '营业收入', value: data.value.revenue || 0, note: '利润起点' },
     cost: { label: '营业成本', value: data.value.cost?.total || 0, note: `占营收 ${fmtPct(cost / revenueBase)}` },
     gross: { label: '毛利', value: data.value.grossProfit || 0, note: `毛利率 ${fmtPct(data.value.grossMargin || 0)}` },
-    expense: { label: '期间费用', value: data.value.expense?.total || 0, note: `占毛利 ${fmtPct(expense / grossBase)}` },
+    expense: { label: '营业利润前费用', value: data.value.expense?.total || 0, note: `占毛利 ${fmtPct(expense / grossBase)}` },
     operating: {
       label: '营业利润',
       value: data.value.operatingProfit || 0,
@@ -515,14 +579,14 @@ const flowSankey = computed(() => {
     nodes: [
       { name: '营业收入' },
       { name: '毛利' },
-      { name: '期间费用' },
+      { name: '营业利润前费用' },
       { name: '营业利润' },
       { name: '营业成本' }
     ],
     links: [
       { source: '营业收入', target: '毛利', value: gross },
       { source: '营业收入', target: '营业成本', value: cost },
-      { source: '毛利', target: '期间费用', value: expense },
+      { source: '毛利', target: '营业利润前费用', value: expense },
       { source: '毛利', target: '营业利润', value: operating }
     ],
     values: {
@@ -545,7 +609,7 @@ const flowWaterfall = computed(() => {
   const operating = Number(data.value.operatingProfit || 0)
   const revenueBase = Math.max(Math.abs(revenue), 1)
 
-  const categories = ['营业收入', '营业成本', '毛利', '期间费用', '营业利润']
+  const categories = ['营业收入', '营业成本', '毛利', '营业利润前费用', '营业利润']
   const amounts = [revenue, -cost, gross, -expense, operating]
   const totals = amounts.map((value) => value / revenueBase)
   const isTotal = [true, false, true, false, true]
@@ -654,7 +718,7 @@ function renderFlow() {
         const valueMap = {
           营业收入: values.revenue,
           毛利: values.gross,
-          期间费用: values.expense,
+          营业利润前费用: values.expense,
           营业利润: values.operating,
           营业成本: values.cost
         }
@@ -693,7 +757,7 @@ function renderFlow() {
           const valueMap = {
             营业收入: values.revenue,
             毛利: values.gross,
-            期间费用: values.expense,
+            营业利润前费用: values.expense,
             营业利润: values.operating,
             营业成本: values.cost
           }
@@ -858,12 +922,21 @@ async function scrollAiChat() {
   if (aiChatEl.value) aiChatEl.value.scrollTop = aiChatEl.value.scrollHeight
 }
 
+function stopSmallA() {
+  if (!aiBusy.value || !aiRequestController || aiStopping.value) return
+  aiStopping.value = true
+  aiRequestController.abort()
+}
+
 async function askSmallA() {
   const question = aiQuestion.value.trim()
   if (!question || aiBusy.value) return
   aiOpen.value = true
   if (aiBusy.value) return
+  const controller = new AbortController()
+  aiRequestController = controller
   aiBusy.value = true
+  aiStopping.value = false
   aiError.value = ''
   aiMessages.value.push({ role: 'u', text: question })
   aiQuestion.value = ''
@@ -875,15 +948,23 @@ async function askSmallA() {
       onDelta: async (text) => {
         answer.text += text
         await scrollAiChat()
-      }
+      },
+      signal: controller.signal
     })
     if (!answer.text) answer.text = '小A没有返回内容，请换个问题再试。'
   } catch (e) {
-    aiError.value = '小A分析失败：' + (e?.response?.data?.detail || e?.response?.data?.message || e.message)
-    answer.text = aiError.value
+    if (controller.signal.aborted || e?.name === 'AbortError') {
+      answer.stopped = true
+      if (!answer.text) answer.text = '已停止本次分析，可以重新提问。'
+    } else {
+      aiError.value = '小A分析失败：' + (e?.response?.data?.detail || e?.response?.data?.message || e.message)
+      answer.text = aiError.value
+    }
   } finally {
+    if (aiRequestController === controller) aiRequestController = null
     answer.streaming = false
     aiBusy.value = false
+    aiStopping.value = false
     await scrollAiChat()
   }
 }
@@ -900,15 +981,20 @@ function onResize() {
 
 onMounted(() => {
   window.addEventListener('resize', onResize)
+  currentTime.value = new Date()
+  greetingTimer = window.setInterval(() => { currentTime.value = new Date() }, 60_000)
   load()
 })
 
 onBeforeUnmount(() => {
+  aiRequestController?.abort()
+  if (greetingTimer) window.clearInterval(greetingTimer)
   window.removeEventListener('resize', onResize)
   flowChart?.dispose()
 })
 
 watch(() => [props.period, props.company], () => {
+  aiRequestController?.abort()
   aiMessages.value = []
   aiQuestion.value = ''
   aiError.value = ''
@@ -920,9 +1006,16 @@ watch(() => props.unit, render)
 <template>
   <div class="overview-shell">
     <div class="overview-head">
-      <div>
+      <div class="overview-title">
         <h2>经营概览</h2>
-        <p>管理利润表 · 单期对比</p>
+        <p>管理利润表 · 所选期间对比</p>
+      </div>
+      <div class="time-greeting" aria-live="polite">
+        <span class="greeting-icon" aria-hidden="true">{{ greetingMeta.icon }}</span>
+        <div>
+          <strong>{{ greetingMeta.text }}<template v-if="greetingName">，{{ greetingName }}</template></strong>
+          <small>{{ todayLabel }}</small>
+        </div>
       </div>
       <button class="ai-action" :disabled="loading || !data" @click="toggleAiPanel">
         {{ aiOpen ? '收起小A' : '问小A' }}
@@ -939,7 +1032,7 @@ watch(() => props.unit, render)
             <h3>小A经营分析</h3>
             <span>{{ periodLabel }} · {{ props.company === 'all' ? '全部公司' : props.company }}</span>
           </div>
-          <span v-if="aiBusy" class="ai-status">分析中...</span>
+          <span v-if="aiBusy" class="ai-status">{{ aiStopping ? '正在停止...' : '分析中...' }}</span>
         </div>
 
         <div ref="aiChatEl" class="ai-chat">
@@ -948,7 +1041,8 @@ watch(() => props.unit, render)
             <div class="ai-bubble">
               <div v-if="msg.role === 'a'" class="ai-answer" v-html="aiMessageHtml(msg.text || (msg.streaming ? '正在分析...' : ''))"></div>
               <div v-else>{{ msg.text }}</div>
-              <small v-if="msg.model">{{ msg.model }}</small>
+              <small v-if="msg.stopped">已停止 · 可在下方重新提问</small>
+              <small v-else-if="msg.model">{{ msg.model }}</small>
             </div>
           </div>
         </div>
@@ -957,19 +1051,18 @@ watch(() => props.unit, render)
 
         <div class="ai-presets">
           <button class="btn o sm" :disabled="aiBusy" @click="askPreset('本期营业利润变化的主要原因是什么？')">利润变化</button>
-          <button class="btn o sm" :disabled="aiBusy" @click="askPreset('期间费用里有哪些异常项需要关注？')">费用异常</button>
+          <button class="btn o sm" :disabled="aiBusy" @click="askPreset('营业利润前费用里有哪些异常项需要关注？')">费用异常</button>
           <button class="btn o sm" :disabled="aiBusy" @click="askPreset('请给出本期经营改善建议。')">改善建议</button>
         </div>
 
         <div class="ai-input-row">
           <input
             v-model="aiQuestion"
-            :disabled="aiBusy"
-            placeholder="问小A，例如：本期毛利率为什么下降？"
+            :placeholder="aiBusy ? '可先输入下一条问题，停止后发送…' : '问小A，例如：本期毛利率为什么下降？'"
             @keyup.enter="askSmallA"
           />
-          <button class="btn p" :disabled="aiBusy || !aiQuestion.trim()" @click="askSmallA">
-            {{ aiBusy ? '分析中' : '发送' }}
+          <button class="btn" :class="aiBusy ? 'ai-stop' : 'p'" :disabled="aiBusy ? aiStopping : !aiQuestion.trim()" @click="aiBusy ? stopSmallA() : askSmallA()">
+            {{ aiBusy ? (aiStopping ? '停止中…' : '■ 停止') : '发送' }}
           </button>
         </div>
       </section>
@@ -1014,6 +1107,8 @@ watch(() => props.unit, render)
                   <th>项目</th>
                   <th>金额</th>
                   <th>占收入</th>
+                  <th>上期金额</th>
+                  <th>环比</th>
                   <th>本年累计</th>
                   <th>总占收入</th>
                 </tr>
@@ -1031,6 +1126,10 @@ watch(() => props.unit, render)
                   </td>
                   <td :class="amountClass(row)">{{ fmtStatementMoney(row.value) }}</td>
                   <td class="muted">{{ rowRatio(row) }}</td>
+                  <td :class="rowPreviousValue(row) == null ? 'muted' : amountClass({ ...row, value: rowPreviousValue(row) })">
+                    {{ rowPreviousMoney(row) }}
+                  </td>
+                  <td :class="rowPeriodChangeClass(row)">{{ signedPercent(rowPeriodChange(row)) }}</td>
                   <td :class="amountClass({ ...row, value: rowYtdValue(row) })">{{ fmtStatementMoney(rowYtdValue(row)) }}</td>
                   <td class="muted">{{ rowYtdRatio(row) }}</td>
                 </tr>
@@ -1133,9 +1232,13 @@ watch(() => props.unit, render)
 
 <style scoped>
 .overview-shell{display:flex;flex-direction:column;gap:18px}
-.overview-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.overview-head{display:grid;grid-template-columns:auto minmax(260px,1fr) auto;align-items:center;gap:28px}
 .overview-head h2{font-size:33px;line-height:1;color:#182b47;letter-spacing:-.02em}
 .overview-head p{margin-top:6px;color:#74859f;font-size:14px}
+.time-greeting{justify-self:start;display:flex;align-items:center;gap:12px;min-width:280px;padding:9px 18px 9px 12px;border:1px solid rgba(47,111,237,.12);border-radius:16px;background:linear-gradient(135deg,rgba(255,255,255,.86),rgba(234,243,255,.72));box-shadow:0 10px 24px rgba(47,111,237,.07)}
+.greeting-icon{display:flex;align-items:center;justify-content:center;width:38px;height:38px;border-radius:12px;background:linear-gradient(135deg,#e9f2ff,#d9e9ff);color:#2f6fed;font-size:21px;line-height:1;box-shadow:inset 0 0 0 1px rgba(47,111,237,.08)}
+.time-greeting strong{display:block;color:#284263;font-size:17px;line-height:1.25;font-weight:800;letter-spacing:.01em}
+.time-greeting small{display:block;margin-top:4px;color:#7b8da7;font-size:12px;line-height:1.2}
 .ai-action{border:1px solid rgba(47,111,237,.28);background:linear-gradient(135deg,#2f6fed,#65a8ff);color:#fff;border-radius:12px;padding:10px 16px;font-size:14px;font-weight:800;cursor:pointer;box-shadow:0 10px 22px rgba(47,111,237,.18);white-space:nowrap}
 .ai-action:disabled{opacity:.58;cursor:not-allowed;box-shadow:none}
 .ai-panel{padding:18px 20px;background:linear-gradient(180deg,#ffffff,#f7fbff)}
@@ -1163,6 +1266,8 @@ watch(() => props.unit, render)
 .ai-input-row input{width:100%;border:1px solid #dce8f8;border-radius:12px;padding:10px 12px;font-size:13px;color:#1b2b44;outline:none;background:#fff}
 .ai-input-row input:focus{border-color:#9bc2ff;box-shadow:0 0 0 3px rgba(47,111,237,.12)}
 .ai-input-row input:disabled{background:#f2f6fc;color:#8c9bb0}
+.ai-input-row .ai-stop{background:#fff1f2;border-color:#ef4d63;color:#d9364e}
+.ai-input-row .ai-stop:hover{background:#ffe5e8}
 .summary-panel{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:14px;margin-bottom:16px}
 .summary-stat{display:flex;flex-direction:column;justify-content:space-between;min-height:158px;padding:18px 18px 16px;border:1px solid #e5edf8;border-radius:22px;background:linear-gradient(180deg,#ffffff,#f7fbff);box-shadow:0 14px 30px rgba(47,111,237,.08)}
 .statement-panel,.flow-panel,.health-panel{background:#ffffff;border:1px solid #e5edf8;border-radius:22px;box-shadow:0 14px 30px rgba(47,111,237,.08)}
@@ -1189,6 +1294,7 @@ watch(() => props.unit, render)
 .statement-table thead th{position:sticky;top:0;z-index:1;background:#f3f8ff;color:#74859f;font-weight:700}
 .statement-table th,.statement-table td{padding:12px 14px;text-align:right;border-bottom:1px solid #e8eff9}
 .statement-table th:first-child,.statement-table td:first-child{text-align:left}
+.statement-table th:not(:first-child),.statement-table td:not(:first-child){min-width:104px;white-space:nowrap}
 .statement-table tbody tr:hover{background:#f8fbff}
 .overview-side-stack{display:grid;grid-template-rows:minmax(0,.45fr) minmax(0,.55fr);gap:16px;height:100%;min-height:760px}
 .flow-panel,.health-panel{display:flex;flex-direction:column;padding:22px 22px 20px}
@@ -1251,7 +1357,8 @@ watch(() => props.unit, render)
 }
 
 @media (max-width: 860px){
-  .overview-head{flex-direction:column}
+  .overview-head{grid-template-columns:1fr;align-items:start;gap:14px}
+  .time-greeting{justify-self:stretch;min-width:0}
   .ai-action{width:100%}
   .ai-chat{height:320px}
   .ai-bubble{max-width:86%}

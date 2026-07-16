@@ -92,7 +92,7 @@ function csvCell(value) {
   return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
 }
 function exportCsv() {
-  const headers = ['SKU', '名称', '产品类别', '销量', `收入(${unitLabel()})`, `直接成本(${unitLabel()})`, `直接贡献(${unitLabel()})`, '直接贡献率', `分摊制造费用(${unitLabel()})`, `分摊期间费用(${unitLabel()})`, `经营利润(${unitLabel()})`, '经营利润率', '单位售价(元)', '单位直接成本(元)', '标准单位成本(元)', '标准成本偏差率', '状态']
+  const headers = ['SKU', '名称', '产品类别', '销量', `收入(${unitLabel()})`, `直接成本(${unitLabel()})`, `直接贡献(${unitLabel()})`, '直接贡献率', `分摊制造费用(${unitLabel()})`, `分摊营业利润前费用(${unitLabel()})`, `经营利润(${unitLabel()})`, '经营利润率', '单位售价(元)', '单位直接成本(元)', '标准单位成本(元)', '标准成本偏差率', '状态']
   const body = filteredRows.value.map((row) => [
     row.sku, row.name, row.category, fmtNum(row.qty, 1), money(row.revenue), money(row.directCost), money(row.directContribution), fmtPct(row.directMargin), money(row.allocatedManufacturing), money(row.allocatedPeriodExpense), money(row.operatingProfit), fmtPct(row.operatingMargin), fmtNum(row.unitRevenue, 2), fmtNum(row.unitDirectCost, 2), row.standardUnitCost == null ? '' : fmtNum(row.standardUnitCost, 2), row.standardVarianceRate == null ? '' : fmtPct(row.standardVarianceRate), row.status
   ])
@@ -306,7 +306,7 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
                 ['机加人工', selected.machining, 'machining'],
                 ['包装人工', selected.packaging, 'packaging'],
                 ['分摊制造费用', selected.allocatedManufacturing, 'manufacturing'],
-                ['分摊管理/销售费用', selected.allocatedPeriodExpense, 'period']
+                ['分摊营业利润前费用', selected.allocatedPeriodExpense, 'period']
               ]" :key="item[0]" class="sku-cost-row">
                 <span>{{ item[0] }}</span>
                 <div><i :class="item[2]" :style="{ width: costWidth(item[1]) }"></i></div>

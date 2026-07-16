@@ -90,10 +90,13 @@ public class AppState
     public static AppState Build(WebApplication app)
     {
         var cfg = app.Configuration;
+        var configuredSkillPath = cfg["Skill:Path"] ?? @"..\skills\mfg-cost-data";
         var state = new AppState
         {
             ConnStr = cfg.GetConnectionString("Pg") ?? "Host=127.0.0.1;Port=5433;Database=postgres;Username=postgres;Password=postgres",
-            SkillDir = cfg["Skill:Path"] ?? @"d:\mgy\mfg-cost-data",
+            SkillDir = Path.GetFullPath(Path.IsPathRooted(configuredSkillPath)
+                ? configuredSkillPath
+                : Path.Combine(app.Environment.ContentRootPath, configuredSkillPath)),
         };
 
         var skillFile = Path.Combine(state.SkillDir, "SKILL.md");

@@ -126,6 +126,18 @@ function Wait-Check(
     throw "$Name 启动超时。请查看日志：$LogHint"
 }
 
+function Test-Or-Warn(
+    [string]$Name,
+    [scriptblock]$Check
+) {
+    if (& $Check) {
+        Write-Host "[正常] $Name" -ForegroundColor Green
+        return
+    }
+
+    Write-Host "[提示] $Name 暂时不可用，不影响系统其他功能；网络恢复后可直接使用。" -ForegroundColor Yellow
+}
+
 function Start-LoggedProcess(
     [string]$FilePath,
     [string[]]$Arguments,
@@ -145,8 +157,11 @@ function Ensure-BackendBuild {
     $buildRequired = -not (Test-Path -LiteralPath $backendDll)
     if (-not $buildRequired) {
         $dllTime = (Get-Item -LiteralPath $backendDll).LastWriteTimeUtc
-        $latestSource = Get-ChildItem -LiteralPath $backend -File |
-            Where-Object { $_.Extension -in ".cs", ".csproj" } |
+        $latestSource = Get-ChildItem -LiteralPath $backend -Recurse -File |
+            Where-Object {
+                $_.Extension -in ".cs", ".csproj" -and
+                $_.FullName -notmatch '[\\/](bin|obj)[\\/]'
+            } |
             Sort-Object LastWriteTimeUtc -Descending |
             Select-Object -First 1
         $buildRequired = $null -ne $latestSource -and $latestSource.LastWriteTimeUtc -gt $dllTime
@@ -159,10 +174,34 @@ function Ensure-BackendBuild {
     }
 }
 
+$launcherMutex = New-Object System.Threading.Mutex($false, "Local\FinanceAnalysisSystemLauncher")
+$mutexAcquired = $false
+$exitCode = 0
+
 try {
     Write-Host ""
     Write-Host "财务经营分析系统 · 一键启动" -ForegroundColor Cyan
     Write-Host "================================" -ForegroundColor DarkCyan
+
+    try {
+        $mutexAcquired = $launcherMutex.WaitOne(0)
+    }
+    catch [System.Threading.AbandonedMutexException] {
+        $mutexAcquired = $true
+    }
+
+    if (-not $mutexAcquired) {
+        Write-Host "[等待] 系统正在启动，请稍候，无需重复操作……" -ForegroundColor Yellow
+        try {
+            $mutexAcquired = $launcherMutex.WaitOne([TimeSpan]::FromMinutes(3))
+        }
+        catch [System.Threading.AbandonedMutexException] {
+            $mutexAcquired = $true
+        }
+        if (-not $mutexAcquired) {
+            throw "另一个启动窗口仍在运行，请关闭旧窗口后再双击一次。"
+        }
+    }
 
     Require-Path $pgCtl "PostgreSQL 启动程序"
     Require-Path $pgIsReady "PostgreSQL 健康检查程序"
@@ -194,14 +233,17 @@ try {
         Start-LoggedProcess $node @($proxyScript) $PSScriptRoot $proxyOutLog $proxyErrLog
     }
     Wait-Check "AI 转发服务 127.0.0.1:8788" { Test-Http "http://127.0.0.1:8788/health" "ok" } 20 $proxyErrLog
-    Wait-Check "DeepSeek 网络链路" { Test-ProxyUpstream "http://127.0.0.1:8788/https/api.deepseek.com/models" } 20 $proxyErrLog
-    Wait-Check "Kimi 网络链路" { Test-ProxyUpstream "http://127.0.0.1:8788/https/api.moonshot.cn/v1/models" } 20 $proxyErrLog
+    Test-Or-Warn "DeepSeek 网络链路" { Test-ProxyUpstream "http://127.0.0.1:8788/https/api.deepseek.com/models" }
+    Test-Or-Warn "Kimi 网络链路" { Test-ProxyUpstream "http://127.0.0.1:8788/https/api.moonshot.cn/v1/models" }
 
-    Ensure-BackendBuild
     if (Test-TcpPort 5080) {
         Write-Host "[已有] 后端服务已在运行" -ForegroundColor DarkGreen
     }
     else {
+        # Only build while the backend is stopped. A running FinanceApi process
+        # locks its DLL on Windows, so rebuilding before this check makes an
+        # otherwise healthy repeated launch fail with MSB3021/MSB3027.
+        Ensure-BackendBuild
         Write-Host "[启动] 财务系统后端……" -ForegroundColor Cyan
         Start-LoggedProcess $dotnet @($backendDll) $backend $backendOutLog $backendErrLog
     }
@@ -223,7 +265,6 @@ try {
     if (-not $NoBrowser) {
         Start-Process -FilePath $frontendUrl | Out-Null
     }
-    exit 0
 }
 catch {
     Write-Host ""
@@ -232,5 +273,13 @@ catch {
     Write-Host "AI 日志：$proxyErrLog" -ForegroundColor Yellow
     Write-Host "后端日志：$backendErrLog" -ForegroundColor Yellow
     Write-Host "前端日志：$viteErrLog" -ForegroundColor Yellow
-    exit 1
+    $exitCode = 1
 }
+finally {
+    if ($mutexAcquired) {
+        $launcherMutex.ReleaseMutex()
+    }
+    $launcherMutex.Dispose()
+}
+
+exit $exitCode

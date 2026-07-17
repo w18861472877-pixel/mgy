@@ -38,6 +38,9 @@ const filteredTables = computed(() => {
 const selectedMeta = computed(() =>
   tables.value.find((item) => item.name === selectedTable.value) || null
 )
+const isLaborAllocation = computed(() => selectedTable.value === 'fact_labor_allocation')
+const isPayroll = computed(() => selectedTable.value === 'fact_payroll')
+const hasImportTemplate = computed(() => isLaborAllocation.value || isPayroll.value)
 
 const quickPicks = computed(() => tables.value.slice(0, 6))
 const totalPages = computed(() => {
@@ -102,7 +105,7 @@ function onImportFileChange(event) {
   importValidation.value = null
   const file = event.target.files?.[0] || null
   importFile.value = file
-  const tableFromFile = file?.name?.replace(/\.csv$/i, '')
+  const tableFromFile = file?.name?.replace(/\.(csv|xlsx)$/i, '')
   if (tableFromFile && tables.value.some((item) => item.name === tableFromFile) && selectedTable.value !== tableFromFile) {
     selectedTable.value = tableFromFile
     page.value = 1
@@ -248,8 +251,10 @@ onMounted(loadTables)
 
           <div class="detail-import-box">
             <div class="detail-import-copy">
-              <b>CSV 安全导入</b>
+              <b>{{ isLaborAllocation ? '人工工时分摊安全导入' : 'CSV 安全导入' }}</b>
               <span>先模拟导入并回滚，确认影响行数后才正式执行；正式导入前会自动备份原表。</span>
+              <span v-if="isLaborAllocation">可直接上传系统 Excel 模板；只读取“月度工时分摊”中的维护字段，自动公式列不会写入数据库。</span>
+              <span v-if="isPayroll">薪资模板已增加“用工性质”；旧模板未提供该列时自动按“正式员工”兼容。</span>
               <span v-if="selectedMeta.latestImportAt" class="detail-last-import">
                 上次成功导入：{{ selectedMeta.latestImportAt }}，{{ selectedMeta.latestImportBy || '未知用户' }} 使用 {{ selectedMeta.latestImportFile }} {{ selectedMeta.latestImportMode === 'append' ? '追加' : '覆盖' }} {{ fmtNum(selectedMeta.latestImportRows || 0) }} 条。
               </span>
@@ -263,9 +268,10 @@ onMounted(loadTables)
                 </select>
               </label>
               <label class="btn o sm detail-file-btn">
-                选择 CSV
-                <input ref="importInput" type="file" accept=".csv,text/csv" @change="onImportFileChange" />
+                {{ isLaborAllocation ? '选择 XLSX / CSV' : '选择 CSV' }}
+                <input ref="importInput" type="file" :accept="isLaborAllocation ? '.xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv' : '.csv,text/csv'" @change="onImportFileChange" />
               </label>
+              <a v-if="hasImportTemplate" class="btn o sm" :href="`/api/detail/import-template?table=${selectedTable}`">下载导入模板</a>
               <span class="detail-file-name" :title="importFile?.name || ''">
                 {{ importFile?.name || '未选择文件' }}
               </span>
@@ -288,7 +294,7 @@ onMounted(loadTables)
                 ⚠ 相同内容已于 {{ importValidation.previousImport?.importedAt }} 由 {{ importValidation.previousImport?.importedBy || '未知用户' }} 导入，文件名 {{ importValidation.previousImport?.fileName }}。请勿重复导入。
               </p>
               <p v-if="importMode === 'replace'">确认后将清空原表再导入，请再次核对目标表和文件。</p>
-              <p v-else>追加不会清空原表，但重复数据也会一并写入，请确认 CSV 不含已导入记录。</p>
+              <p v-else>追加不会清空原表，但重复数据也会一并写入，请确认文件不含已导入记录。</p>
             </div>
             <div v-if="importResult" class="detail-import-ok">
               {{ importResult.mode === 'replace' ? '覆盖' : '追加' }}导入成功：本次 {{ fmtNum(importResult.importedRows || 0) }} 条，表内现有 {{ fmtNum(importResult.rows || 0) }} 条。

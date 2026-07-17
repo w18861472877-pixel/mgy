@@ -342,7 +342,7 @@ onBeforeUnmount(() => {
         </div>
       </nav>
 
-      <div class="foot foot-light">v0.6.0 · 已接 PG 5433</div>
+      <div class="foot foot-light">v0.6.1 · 已接 PG 5433</div>
     </aside>
 
     <div class="main main-light">

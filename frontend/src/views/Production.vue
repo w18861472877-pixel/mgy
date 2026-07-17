@@ -18,10 +18,20 @@ const chartValue = value => +(Number(value || 0) / moneyScale(props.unit)).toFix
 const finished = computed(() => d.value?.finishedGoods || {})
 const semi = computed(() => d.value?.semiFinished || {})
 const efficiency = computed(() => d.value?.efficiency || {})
+const allocation = computed(() => d.value?.laborAllocation || {})
+const packagingAllocation = computed(() => d.value?.packagingAllocation || {})
+const allocationState = computed(() => {
+  const machiningConfigured = Boolean(allocation.value.configured ?? allocation.value.applied)
+  const packagingConfigured = Boolean(packagingAllocation.value.configured ?? packagingAllocation.value.applied)
+  const complete = (!machiningConfigured || allocation.value.complete) && (!packagingConfigured || packagingAllocation.value.complete)
+  if (complete) return { complete: true, label: '分摊完整' }
+  const fallback = Number(allocation.value.fallbackMonths || 0) + Number(packagingAllocation.value.fallbackMonths || 0)
+  return { complete: false, label: `待核对 · 回退 ${fallback} 个月` }
+})
 const efficiencyStatus = computed(() => {
-  const attendance = Number(efficiency.value.attendanceHours || 0)
+  const attendance = Number(efficiency.value.productionHours ?? efficiency.value.attendanceHours ?? 0)
   const rate = efficiency.value.efficiencyRate
-  if (attendance <= 0 || rate == null) return { label: '缺少出勤工时', tone: 'missing' }
+  if (attendance <= 0 || rate == null) return { label: '缺少机加作业工时', tone: 'missing' }
   if (Number(efficiency.value.standardMatchRate || 0) < 0.9) return { label: '标准工时匹配不足', tone: 'watch' }
   if (rate >= 1) return { label: '达到或超过标准', tone: 'good' }
   if (rate >= 0.8) return { label: '基本正常', tone: 'watch' }
@@ -30,8 +40,8 @@ const efficiencyStatus = computed(() => {
 const ratio = (value, total) => Number(total || 0) === 0 ? 0 : Number(value || 0) / Number(total)
 const signedHours = value => `${Number(value || 0) > 0 ? '+' : ''}${fmtNum(value, 1)}`
 const hoursGapHint = computed(() => {
-  if (Number(efficiency.value.attendanceHours || 0) <= 0) return '待补充薪资出勤工时'
-  return Number(efficiency.value.hoursGap || 0) >= 0 ? '标准工时高于实际出勤' : '实际出勤高于标准工时'
+  if (Number(efficiency.value.productionHours ?? efficiency.value.attendanceHours ?? 0) <= 0) return '待补充可归属机加工时'
+  return Number(efficiency.value.hoursGap || 0) >= 0 ? '标准工时高于机加作业工时' : '机加作业工时高于标准工时'
 })
 
 function render() {
@@ -80,6 +90,8 @@ function render() {
           ym: '所选期间',
           standardHours: d.value.efficiency?.standardHours || 0,
           attendanceHours: d.value.efficiency?.attendanceHours || 0,
+          productionHours: d.value.efficiency?.productionHours ?? d.value.efficiency?.attendanceHours ?? 0,
+          allocationApplied: d.value.laborAllocation?.applied || false,
           efficiencyRate: d.value.efficiency?.efficiencyRate ?? null
         }]
     efficiencyChart.setOption({
@@ -89,7 +101,7 @@ function render() {
         formatter: params => {
           const row = efficiencyRows[params[0]?.dataIndex || 0]
           const rate = row?.efficiencyRate == null ? '--' : fmtPct(row.efficiencyRate)
-          return `${row?.ym || '所选期间'}<br/>标准应耗工时：${fmtNum(row?.standardHours, 1)} h<br/>实际出勤总工时：${fmtNum(row?.attendanceHours, 1)} h<br/>生产效率：${rate}`
+          return `${row?.ym || '所选期间'}<br/>标准应耗工时：${fmtNum(row?.standardHours, 1)} h<br/>机加作业工时：${fmtNum(row?.productionHours ?? row?.attendanceHours, 1)} h<br/>实际出勤总工时：${fmtNum(row?.attendanceHours, 1)} h<br/>生产效率：${rate}`
         }
       },
       legend: { bottom: 0, itemWidth: 10, itemHeight: 10, textStyle: { color: '#60728c' } },
@@ -107,11 +119,17 @@ function render() {
           label: { show: efficiencyRows.length <= 4, position: 'top', color: '#37516f', formatter: p => fmtNum(p.value, 1) }
         },
         {
-          name: '实际出勤总工时', type: 'bar', barMaxWidth: 34,
-          data: efficiencyRows.map(row => Number(row.attendanceHours || 0)),
+          name: allocation.value.applied ? '机加作业工时' : '实际出勤总工时', type: 'bar', barMaxWidth: 34,
+          data: efficiencyRows.map(row => Number(row.productionHours ?? row.attendanceHours ?? 0)),
           itemStyle: { color: '#2f6fed', borderRadius: [7, 7, 0, 0] },
           label: { show: efficiencyRows.length <= 4, position: 'top', color: '#37516f', formatter: p => fmtNum(p.value, 1) }
-        }
+        },
+        ...(allocation.value.applied ? [{
+          name: '实际出勤总工时', type: 'bar', barMaxWidth: 34,
+          data: efficiencyRows.map(row => Number(row.attendanceHours || 0)),
+          itemStyle: { color: '#9aa9bc', borderRadius: [7, 7, 0, 0] },
+          label: { show: efficiencyRows.length <= 4, position: 'top', color: '#667992', formatter: p => fmtNum(p.value, 1) }
+        }] : [])
       ]
     }, true)
   }
@@ -196,13 +214,13 @@ watch(() => props.unit, () => nextTick(render))
     <section class="card efficiency-card">
       <div class="efficiency-copy">
         <span class="eyebrow">MACHINING EFFICIENCY</span>
-        <h3>机加生产效率</h3>
+        <h3>{{ allocation.applied ? '分摊后机加生产效率' : '机加生产效率' }}</h3>
         <div class="efficiency-rate" :class="efficiencyStatus.tone">
           <strong>{{ efficiency.efficiencyRate == null ? '--' : fmtPct(efficiency.efficiencyRate) }}</strong>
           <span>标准工时达成率</span>
         </div>
         <div class="efficiency-status" :class="efficiencyStatus.tone">{{ efficiencyStatus.label }}</div>
-        <p>生产效率＝标准应耗工时÷实际出勤总工时</p>
+        <p>{{ allocation.applied ? '生产效率＝标准应耗工时÷机加正常生产及返工作业工时' : '生产效率＝标准应耗工时÷实际出勤总工时' }}</p>
       </div>
 
       <div class="efficiency-facts">
@@ -212,12 +230,12 @@ watch(() => props.unit, () => nextTick(render))
           <em>半成品入库量 × 各工序单位标准工时</em>
         </div>
         <div>
-          <span>实际出勤总工时</span>
-          <b>{{ fmtNum(efficiency.attendanceHours, 1) }}<small>小时</small></b>
-          <em>机加组 · 生产-直接人工 · 总工时</em>
+          <span>{{ allocation.applied ? '分摊后机加作业工时' : '实际出勤总工时' }}</span>
+          <b>{{ fmtNum(efficiency.productionHours ?? efficiency.attendanceHours, 1) }}<small>小时</small></b>
+          <em>{{ allocation.applied ? '机加正常生产 + 机加返工' : '机加组 · 生产-直接人工 · 总工时' }}</em>
         </div>
         <div>
-          <span>工时差（标准－出勤）</span>
+          <span>工时差（标准－{{ allocation.applied ? '机加作业' : '出勤' }}）</span>
           <b :class="{ positive: Number(efficiency.hoursGap || 0) >= 0, negative: Number(efficiency.hoursGap || 0) < 0 }">{{ signedHours(efficiency.hoursGap) }}<small>小时</small></b>
           <em>{{ hoursGapHint }}</em>
         </div>
@@ -234,6 +252,43 @@ watch(() => props.unit, () => nextTick(render))
           <span v-if="d.payrollMonthYearAmbiguous">薪资月份缺少年份，跨年选择不计算效率</span>
         </div>
         <div class="chart efficiency-chart" ref="efficiencyEl"></div>
+      </div>
+    </section>
+
+    <section v-if="(allocation.configured ?? allocation.applied) || (packagingAllocation.configured ?? packagingAllocation.applied)" class="card allocation-card">
+      <div class="allocation-head">
+        <div>
+          <span class="eyebrow">LABOR ALLOCATION</span>
+          <h3>人工工时去向与勾稽</h3>
+        </div>
+        <span class="allocation-state" :class="allocationState.complete ? 'ok' : 'warn'">
+          {{ allocationState.label }}
+        </span>
+      </div>
+      <div v-if="allocation.applied" class="allocation-metrics">
+        <div><span>实际出勤总工时</span><b>{{ fmtNum(efficiency.attendanceHours, 1) }}<small>小时</small></b></div>
+        <div><span>已分摊工时</span><b>{{ fmtNum(allocation.allocatedHours, 1) }}<small>小时</small></b><em>覆盖率 {{ allocation.coverageRate == null ? '--' : fmtPct(allocation.coverageRate) }}</em></div>
+        <div><span>包装支援</span><b>{{ fmtNum(allocation.packagingSupportHours, 1) }}<small>小时</small></b><em>转入包装人工 {{ money(allocation.packagingSupportCost) }}{{ unitLabel() }}</em></div>
+        <div><span>打样/试制</span><b>{{ fmtNum(allocation.sampleHours, 1) }}<small>小时</small></b><em>人工 {{ money(allocation.sampleCost) }}{{ unitLabel() }}</em></div>
+        <div><span>其他/间接</span><b>{{ fmtNum(allocation.otherHours, 1) }}<small>小时</small></b><em>人工 {{ money(allocation.otherCost) }}{{ unitLabel() }}</em></div>
+        <div><span>勾稽差异</span><b :class="Math.abs(Number(allocation.gapHours || 0)) > 1 ? 'negative' : 'positive'">{{ signedHours(allocation.gapHours) }}<small>小时</small></b><em>已分摊－已覆盖月份出勤</em></div>
+      </div>
+      <div v-if="allocation.breakdown?.length" class="allocation-breakdown">
+        <span v-for="item in allocation.breakdown" :key="`${item.employmentType}-${item.activityCode}`">
+          <b>{{ item.activityName }} · {{ item.employmentType }}</b>{{ fmtNum(item.hours, 1) }}h · {{ money(item.laborCost) }}{{ unitLabel() }}
+        </span>
+      </div>
+      <div v-if="packagingAllocation.applied" class="packaging-allocation-summary">
+        <div><span>包装组本组正常生产</span><b>{{ fmtNum(packagingAllocation.normalProductionHours, 1) }}<small>小时</small></b></div>
+        <div><span>对应包装薪资基础额</span><b>{{ money(packagingAllocation.normalProductionCost) }}<small>{{ unitLabel() }}</small></b></div>
+        <div><span>包装工时覆盖率</span><b>{{ packagingAllocation.coverageRate == null ? '--' : fmtPct(packagingAllocation.coverageRate) }}</b></div>
+        <div><span>包装勾稽差异</span><b :class="Math.abs(Number(packagingAllocation.gapHours || 0)) > 1 ? 'negative' : 'positive'">{{ signedHours(packagingAllocation.gapHours) }}<small>小时</small></b></div>
+        <em>该成本已经包含在包装人工中，仅展示去向，不重复加总。</em>
+      </div>
+      <div v-if="packagingAllocation.breakdown?.length" class="allocation-breakdown packaging-breakdown">
+        <span v-for="item in packagingAllocation.breakdown" :key="`${item.employmentType}-${item.activityCode}`">
+          <b>{{ item.activityName }} · {{ item.employmentType }}</b>{{ fmtNum(item.hours, 1) }}h · {{ money(item.laborCost) }}{{ unitLabel() }}
+        </span>
       </div>
     </section>
 
@@ -285,9 +340,12 @@ watch(() => props.unit, () => nextTick(render))
 .efficiency-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-content:center}
 .efficiency-facts>div{border:1px solid #e2eceb;border-radius:14px;background:rgba(255,255,255,.82);padding:13px 14px}.efficiency-facts span{font-size:12px;color:#6e8097;font-weight:700}.efficiency-facts b{display:block;margin:7px 0 5px;color:#1b3552;font-size:22px;white-space:nowrap}.efficiency-facts b.positive{color:#157d70}.efficiency-facts b.negative{color:#e75066}.efficiency-facts small{margin-left:4px;color:#8090a3;font-size:11px}.efficiency-facts em{display:block;color:#8a99aa;font-size:10px;font-style:normal;line-height:1.35}
 .efficiency-visual{min-width:0}.efficiency-chart-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:2px 4px 0}.efficiency-chart-head b{color:#425975;font-size:12px}.efficiency-chart-head span{color:#e75066;font-size:10px}.efficiency-chart{height:225px}
+.allocation-card{margin-bottom:16px;padding:20px 22px}.allocation-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:14px}.allocation-head h3{margin:4px 0 0;color:#17314d;font-size:19px}.allocation-state{padding:6px 11px;border-radius:999px;font-size:11px;font-weight:800}.allocation-state.ok{background:#e9f8f4;color:#168071}.allocation-state.warn{background:#fff4df;color:#c67b19}.allocation-metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}.allocation-metrics>div{border:1px solid #e2eaf5;border-radius:13px;padding:12px 13px;background:#fbfdff}.allocation-metrics span{font-size:11px;color:#6e8097;font-weight:700}.allocation-metrics b{display:block;margin-top:7px;color:#1b3552;font-size:19px}.allocation-metrics b.positive{color:#157d70}.allocation-metrics b.negative{color:#e75066}.allocation-metrics small{margin-left:3px;color:#8090a3;font-size:10px}.allocation-metrics em{display:block;margin-top:4px;color:#8a99aa;font-size:10px;font-style:normal}.allocation-breakdown{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}.allocation-breakdown span{padding:6px 9px;border-radius:9px;background:#f2f6fb;color:#71829a;font-size:10px}.allocation-breakdown b{margin-right:5px;color:#435a76}
+.packaging-allocation-summary{position:relative;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:14px;padding:14px;border:1px solid #e3dcfa;border-radius:14px;background:#faf8ff}.packaging-allocation-summary>div{padding:4px 8px}.packaging-allocation-summary span{font-size:11px;color:#756a96;font-weight:700}.packaging-allocation-summary b{display:block;margin-top:7px;color:#59488c;font-size:18px}.packaging-allocation-summary b.positive{color:#157d70}.packaging-allocation-summary b.negative{color:#e75066}.packaging-allocation-summary small{margin-left:3px;color:#8b82a5;font-size:10px}.packaging-allocation-summary>em{grid-column:1/-1;font-style:normal;color:#80769c;font-size:10px}.packaging-breakdown span{background:#f7f3ff}
 .visual-row{align-items:stretch}.production-chart{height:310px}.trend-card{margin-top:16px}.production-trend{height:300px}
 .calculation-note{margin-top:12px;padding:10px 14px;border-radius:12px;background:#f5f8fc;color:#71829a;font-size:11px;line-height:1.6}
 @media(max-width:1350px){.efficiency-card{grid-template-columns:210px 1fr}.efficiency-visual{grid-column:1/-1}.efficiency-chart{height:240px}}
+@media(max-width:1350px){.allocation-metrics{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:1100px){.production-grid{grid-template-columns:1fr}.cost-metrics.three{grid-template-columns:repeat(3,1fr)}}
-@media(max-width:720px){.block-head,.output-value{align-items:flex-start;flex-direction:column}.cost-metrics.three,.cost-metrics.two{grid-template-columns:1fr}.output-value>strong{font-size:29px}.efficiency-card{grid-template-columns:1fr}.efficiency-copy{border-right:0;border-bottom:1px solid #e1ecea;padding:2px 0 16px}.efficiency-facts{grid-template-columns:1fr}.efficiency-visual{grid-column:auto}}
+@media(max-width:720px){.block-head,.output-value,.allocation-head{align-items:flex-start;flex-direction:column}.cost-metrics.three,.cost-metrics.two,.allocation-metrics,.packaging-allocation-summary{grid-template-columns:1fr}.output-value>strong{font-size:29px}.efficiency-card{grid-template-columns:1fr}.efficiency-copy{border-right:0;border-bottom:1px solid #e1ecea;padding:2px 0 16px}.efficiency-facts{grid-template-columns:1fr}.efficiency-visual{grid-column:auto}}
 </style>

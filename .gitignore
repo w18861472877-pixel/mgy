@@ -21,7 +21,10 @@ tests/.artifacts/
 *.user
 *.suo
 *.tmp
+*.tmp.xlsx
 *.log
+__pycache__/
+*.pyc
 Thumbs.db
 Desktop.ini
 

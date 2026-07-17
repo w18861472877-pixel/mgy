@@ -1,10 +1,11 @@
 @echo off
-chcp 65001 >nul
-echo === 启动财务经营分析系统 ===
-echo 1) 确保 PG(5433) 在跑；2) 后端 :5080；3) 前端 :5173
-start "FinanceApi(后端)" cmd /k "cd /d %~dp0backend && dotnet run"
-timeout /t 4 >nul
-start "Frontend(前端)" cmd /k "cd /d %~dp0frontend && npm run dev"
-timeout /t 8 >nul
-start http://localhost:5173/
-echo 已启动。关闭两个命令行窗口即可停止服务。
+title Finance Analysis System Launcher
+set "LAUNCHER=%~dp0tools\start_finance_system.ps1"
+C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%LAUNCHER%" %*
+set "EXIT_CODE=%ERRORLEVEL%"
+if not "%EXIT_CODE%"=="0" (
+  echo.
+  echo Startup failed. Please take a screenshot of this window.
+  pause
+)
+exit /b %EXIT_CODE%

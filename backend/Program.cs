@@ -2,6 +2,9 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Security.Cryptography;
+using System.Globalization;
+using System.IO.Compression;
+using System.Xml.Linq;
 using System.ClientModel;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.AI;
@@ -198,6 +201,53 @@ using (var initDb = Db())
         await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_data_import_log_hash ON app_data_import_log(table_name, file_sha256)");
         // 新版库龄导入模板在首列提供盘点日期；保留为文本以兼容 YYYY-M-D 与 YYYY-MM-DD。
         await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_inventory_aging ADD COLUMN IF NOT EXISTS \"日期\" text");
+        // 薪资用工性质用于区分正式员工、劳务派遣等来源；历史数据按正式员工兼容。
+        await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_payroll ADD COLUMN IF NOT EXISTS \"用工性质\" text NOT NULL DEFAULT '正式员工'");
+        await initDb.ExecuteAsync("UPDATE fact_payroll SET \"用工性质\"='正式员工' WHERE COALESCE(btrim(\"用工性质\"),'')=''");
+        await initDb.ExecuteAsync("UPDATE fact_payroll SET \"用工性质\"='劳务派遣' WHERE btrim(\"用工性质\") IN ('派遣用工','派遣员工')");
+        // 人工工时分摊：把机加正常生产、包装支援、打样等实际工时去向单独维护。
+        // 生产成本和 AI 分析仅使用逐池勾稽完整的分摊；未维护或待核对池按薪资旧口径整池回退。
+        await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS dim_labor_activity (
+            ""工时去向编码"" text PRIMARY KEY,
+            ""工时去向"" text NOT NULL,
+            ""成本归属"" text NOT NULL,
+            ""计入机加作业效率分母"" boolean NOT NULL DEFAULT false,
+            ""直接产出"" boolean NOT NULL DEFAULT false,
+            ""排序"" integer NOT NULL DEFAULT 0,
+            ""说明"" text NOT NULL DEFAULT '')");
+        await initDb.ExecuteAsync(@"INSERT INTO dim_labor_activity(
+            ""工时去向编码"",""工时去向"",""成本归属"",""计入机加作业效率分母"",""直接产出"",""排序"",""说明"") VALUES
+            ('MACHINING_NORMAL','机加正常生产','半成品机加人工',true,true,10,'正常机加生产工时'),
+            ('PACKAGING_NORMAL','包装组本组正常生产','成品包装人工',false,true,15,'包装组正常生产工时，归入成品包装人工'),
+            ('MACHINING_REWORK','机加返工','半成品机加人工',true,false,20,'返工、返修等机加工时'),
+            ('PACKAGING_SUPPORT','包装支援','成品包装人工',false,false,30,'机加组支援包装组的直接人工工时'),
+            ('SAMPLE_TRIAL','打样/试制','试制打样',false,false,40,'样品、试制等没有当期直接入库产出的工时'),
+            ('EQUIPMENT_SETUP','换型/调机','机加间接工时',false,false,50,'换型、调机、工装准备工时'),
+            ('IDLE_WAIT','待料/待机','机加间接工时',false,false,60,'待料、设备停机等等待工时'),
+            ('TRAINING','培训','机加间接工时',false,false,70,'培训及技能提升工时'),
+            ('OTHER','其他','其他人工',false,false,80,'无法归入既有类别的工时'),
+            ('UNALLOCATED','未分摊','待分摊人工',false,false,90,'用于补齐当月出勤工时的未分摊部分')
+            ON CONFLICT (""工时去向编码"") DO UPDATE SET
+              ""工时去向""=EXCLUDED.""工时去向"", ""成本归属""=EXCLUDED.""成本归属"",
+              ""计入机加作业效率分母""=EXCLUDED.""计入机加作业效率分母"",
+              ""直接产出""=EXCLUDED.""直接产出"", ""排序""=EXCLUDED.""排序"", ""说明""=EXCLUDED.""说明""");
+        await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS fact_labor_allocation (
+            ""月份"" text NOT NULL CHECK (""月份"" ~ '^\d{4}-(0[1-9]|1[0-2])$'),
+            ""来源分组"" text NOT NULL CHECK (btrim(""来源分组"")<>''),
+            ""来源岗位"" text NOT NULL DEFAULT '全部岗位' CHECK (btrim(""来源岗位"")<>''),
+            ""用工性质"" text NOT NULL DEFAULT '正式员工' CHECK (btrim(""用工性质"")<>''),
+            ""来源归集"" text NOT NULL DEFAULT '生产-直接人工' CHECK (btrim(""来源归集"")<>''),
+            ""工时去向编码"" text NOT NULL REFERENCES dim_labor_activity(""工时去向编码""),
+            ""去向班组/项目"" text NOT NULL DEFAULT '' CHECK (btrim(""去向班组/项目"")<>''),
+            ""SKU/工单/样品项目"" text,
+            ""分摊工时"" numeric(14,2) NOT NULL CHECK (""分摊工时"">0),
+            ""备注"" text, ""来源单据"" text, ""录入人"" text, ""更新时间"" text)");
+        await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_labor_allocation ADD COLUMN IF NOT EXISTS \"用工性质\" text NOT NULL DEFAULT '正式员工'");
+        await initDb.ExecuteAsync("UPDATE fact_labor_allocation SET \"用工性质\"='正式员工' WHERE COALESCE(btrim(\"用工性质\"),'')=''");
+        await initDb.ExecuteAsync("UPDATE fact_labor_allocation SET \"用工性质\"='劳务派遣' WHERE btrim(\"用工性质\") IN ('派遣用工','派遣员工')");
+        await initDb.ExecuteAsync("UPDATE fact_labor_allocation SET \"工时去向编码\"='PACKAGING_NORMAL' WHERE btrim(\"来源分组\")='包装组' AND \"工时去向编码\"='MACHINING_NORMAL'");
+        await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_labor_allocation_month_source ON fact_labor_allocation(\"月份\",\"来源分组\",\"来源归集\")");
+        await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_labor_allocation_activity ON fact_labor_allocation(\"工时去向编码\")");
         // ── 预算引擎 4 表 ──
         await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS budget_template(
             id serial PRIMARY KEY, name text NOT NULL, scope text NOT NULL DEFAULT 'expense',
@@ -288,7 +338,7 @@ static string NormCompany(string? c) => string.IsNullOrWhiteSpace(c) || c == "al
 static string CompanyAnd(string company, string col = "公司")
     => company == "all" ? "" : $" AND \"{col}\"='{company.Replace("'", "''")}'";
 
-app.MapGet("/", () => Results.Ok(new { ok = true, service = "FinanceApi v0.6.0" }));
+app.MapGet("/", () => Results.Ok(new { ok = true, service = "FinanceApi v0.6.1" }));
 app.MapGet("/api/health", async () =>
 {
     try { using var db = Db(); await db.ExecuteScalarAsync<int>("SELECT 1"); return Results.Ok(new { db = "ok" }); }
@@ -323,13 +373,235 @@ app.MapGet("/api/overview/companies", async () =>
 
 static string QuoteIdent(string ident) => "\"" + (ident ?? "").Replace("\"", "\"\"") + "\"";
 static string CashAmount(string col) => $"NULLIF(regexp_replace(COALESCE({QuoteIdent(col)}::text,''), ',', '', 'g'), '')::numeric";
-static string NormalizeCsvColumnName(string name) => Regex.Replace((name ?? "").Trim().TrimStart('\uFEFF'), @"\s+", "");
+static string NormalizeCsvColumnName(string name) => Regex.Replace((name ?? "").Trim().TrimStart('\uFEFF'), @"[\s*＊]+", "");
+static string NormalizeLaborAllocationWorkbookColumnName(string name) =>
+    NormalizeCsvColumnName(name).Replace("（自动）", "", StringComparison.Ordinal).Replace("(自动)", "", StringComparison.Ordinal);
+static string NormalizeEmploymentType(string? value)
+{
+    var kind = string.IsNullOrWhiteSpace(value) ? "正式员工" : value.Trim();
+    return kind is "派遣用工" or "派遣员工" ? "劳务派遣" : kind;
+}
+static string LaborActivityCodeFromName(string? name, string? sourceGroup = null)
+{
+    var activityName = (name ?? "").Trim();
+    var group = (sourceGroup ?? "").Trim();
+    if (activityName == "本组正常生产" && group == "包装组") return "PACKAGING_NORMAL";
+    return activityName switch
+    {
+        "包装组本组正常生产" or "包装正常生产" => "PACKAGING_NORMAL",
+        "本组正常生产" or "机加正常生产" or "机加组本组正常生产" => "MACHINING_NORMAL",
+        "返工" or "机加返工" => "MACHINING_REWORK",
+        "支援包装" or "包装支援" => "PACKAGING_SUPPORT",
+        "打样/试制" => "SAMPLE_TRIAL",
+        "设备调试" or "换型/调机" or "换型调机" => "EQUIPMENT_SETUP",
+        "停工待料" or "待料/待机" or "待料待机" => "IDLE_WAIT",
+        "培训" => "TRAINING",
+        "其他" => "OTHER",
+        "待分摊" or "未分摊" => "UNALLOCATED",
+        _ => ""
+    };
+}
+static string NormalizeLaborActivityCodeForImport(string? code, string? name, string? sourceGroup)
+{
+    var activityCode = (code ?? "").Trim();
+    var group = (sourceGroup ?? "").Trim();
+    if (group == "包装组" && activityCode == "MACHINING_NORMAL") return "PACKAGING_NORMAL";
+    return string.IsNullOrWhiteSpace(activityCode)
+        ? LaborActivityCodeFromName(name, group)
+        : activityCode;
+}
+static IReadOnlyList<string> LaborAllocationImportColumns() =>
+[
+    "月份", "来源分组", "来源岗位", "用工性质", "来源归集", "工时去向编码", "去向班组/项目",
+    "SKU/工单/样品项目", "分摊工时", "备注", "来源单据", "录入人", "更新时间"
+];
+static string CsvCell(string? value)
+{
+    var text = value ?? "";
+    return text.IndexOfAny([',', '"', '\r', '\n']) < 0 ? text : $"\"{text.Replace("\"", "\"\"")}\"";
+}
+static int ExcelColumnIndex(string reference)
+{
+    var index = 0;
+    foreach (var ch in reference.TakeWhile(char.IsLetter))
+        index = index * 26 + (char.ToUpperInvariant(ch) - 'A' + 1);
+    return index;
+}
+static string ExcelCellText(XElement cell, IReadOnlyList<string> sharedStrings, XNamespace spreadsheetNs)
+{
+    var type = (string?)cell.Attribute("t") ?? "";
+    if (type == "inlineStr") return string.Concat(cell.Descendants(spreadsheetNs + "t").Select(x => x.Value));
+    var raw = cell.Element(spreadsheetNs + "v")?.Value ?? "";
+    if (type == "s" && int.TryParse(raw, out var sharedIndex) && sharedIndex >= 0 && sharedIndex < sharedStrings.Count)
+        return sharedStrings[sharedIndex];
+    if (type == "b") return raw == "1" ? "TRUE" : "FALSE";
+    return raw;
+}
+static string NormalizeLaborAllocationMonth(string raw)
+{
+    var value = (raw ?? "").Trim();
+    if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var serial) && serial is >= 30000 and <= 70000)
+    {
+        try { return DateTime.FromOADate(serial).ToString("yyyy-MM", CultureInfo.InvariantCulture); }
+        catch { }
+    }
+    string[] englishMonthFormats = ["MMM-yy", "MMMM-yy", "MMM-yyyy", "MMMM-yyyy", "yy-MMM", "yyyy-MMM"];
+    if (DateTime.TryParseExact(value, englishMonthFormats, CultureInfo.InvariantCulture,
+        DateTimeStyles.AllowWhiteSpaces, out var englishMonth))
+        return englishMonth.ToString("yyyy-MM", CultureInfo.InvariantCulture);
+    var match = Regex.Match(value, @"^(?<year>20\d{2})[-/年](?<month>\d{1,2})(?:[-/月].*)?$");
+    if (match.Success) return $"{match.Groups["year"].Value}-{int.Parse(match.Groups["month"].Value):00}";
+    var compact = Regex.Match(value, @"^(?<year>20\d{2})(?<month>\d{2})$");
+    return compact.Success ? $"{compact.Groups["year"].Value}-{compact.Groups["month"].Value}" : value;
+}
+static string ConvertLaborAllocationWorkbookToCsv(byte[] bytes)
+{
+    using var memory = new MemoryStream(bytes, writable: false);
+    using var archive = new ZipArchive(memory, ZipArchiveMode.Read, leaveOpen: false);
+    var sheetEntry = archive.GetEntry("xl/worksheets/sheet1.xml")
+        ?? throw new InvalidDataException("Excel 模板缺少“月度工时分摊”工作表");
+    XNamespace ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    var sharedStrings = new List<string>();
+    var sharedEntry = archive.GetEntry("xl/sharedStrings.xml");
+    if (sharedEntry != null)
+    {
+        using var sharedStream = sharedEntry.Open();
+        var sharedDoc = XDocument.Load(sharedStream);
+        sharedStrings.AddRange(sharedDoc.Descendants(ns + "si")
+            .Select(item => string.Concat(item.Descendants(ns + "t").Select(text => text.Value))));
+    }
+
+    XDocument sheet;
+    using (var sheetStream = sheetEntry.Open()) sheet = XDocument.Load(sheetStream);
+    var rows = sheet.Descendants(ns + "row").ToList();
+    Dictionary<int, string>? headerByColumn = null;
+    var headerRowNumber = 0;
+    foreach (var row in rows.Take(30))
+    {
+        var values = row.Elements(ns + "c").ToDictionary(
+            cell => ExcelColumnIndex((string?)cell.Attribute("r") ?? ""),
+            cell => NormalizeLaborAllocationWorkbookColumnName(ExcelCellText(cell, sharedStrings, ns)));
+        if (values.Values.Contains("月份") && values.Values.Contains("分摊工时")
+            && (values.Values.Contains("工时去向编码") || values.Values.Contains("工时去向")))
+        {
+            headerByColumn = values;
+            headerRowNumber = (int?)row.Attribute("r") ?? 0;
+            break;
+        }
+    }
+    if (headerByColumn == null) throw new InvalidDataException("未找到分摊模板表头，请使用系统提供的人工工时分摊导入模板");
+
+    var wanted = LaborAllocationImportColumns();
+    var wantedSet = wanted.ToHashSet(StringComparer.Ordinal);
+    wantedSet.Add("工时去向");
+    var sourceColumns = headerByColumn
+        .Where(pair => wantedSet.Contains(pair.Value))
+        .ToDictionary(pair => pair.Key, pair => pair.Value);
+    string[] required = ["月份", "来源分组", "来源岗位", "来源归集", "去向班组/项目", "分摊工时"];
+    var missing = required.Where(column => !sourceColumns.Values.Contains(column, StringComparer.Ordinal)).ToList();
+    if (!sourceColumns.Values.Contains("工时去向编码", StringComparer.Ordinal)
+        && !sourceColumns.Values.Contains("工时去向", StringComparer.Ordinal))
+        missing.Add("工时去向（或工时去向编码）");
+    if (missing.Count > 0) throw new InvalidDataException("分摊模板缺少必需列：" + string.Join("、", missing));
+
+    var output = new StringBuilder();
+    output.AppendLine(string.Join(',', wanted.Select(CsvCell)));
+    foreach (var row in rows.Where(row => ((int?)row.Attribute("r") ?? 0) > headerRowNumber))
+    {
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var cell in row.Elements(ns + "c"))
+        {
+            var column = ExcelColumnIndex((string?)cell.Attribute("r") ?? "");
+            if (sourceColumns.TryGetValue(column, out var name))
+                values[name] = ExcelCellText(cell, sharedStrings, ns).Trim();
+        }
+        var activityName = values.GetValueOrDefault("工时去向") ?? "";
+        var activityCode = NormalizeLaborActivityCodeForImport(
+            values.GetValueOrDefault("工时去向编码"), activityName, values.GetValueOrDefault("来源分组"));
+        if (string.IsNullOrWhiteSpace(activityCode) && !string.IsNullOrWhiteSpace(activityName))
+            throw new InvalidDataException($"第 {(int?)row.Attribute("r") ?? 0} 行工时去向“{activityName}”无法识别，请从模板下拉选项中选择");
+        if (!string.IsNullOrWhiteSpace(activityCode)) values["工时去向编码"] = activityCode;
+        // 模板的“更新时间”列预置了自动公式；只有业务维护字段出现内容时才视为数据行。
+        if (wanted.Where(column => column is not ("更新时间" or "用工性质"))
+            .All(column => string.IsNullOrWhiteSpace(values.GetValueOrDefault(column)))) continue;
+        values["月份"] = NormalizeLaborAllocationMonth(values.GetValueOrDefault("月份") ?? "");
+        values["用工性质"] = NormalizeEmploymentType(values.GetValueOrDefault("用工性质"));
+        if (string.IsNullOrWhiteSpace(values.GetValueOrDefault("来源岗位"))) values["来源岗位"] = "全部岗位";
+        if (string.IsNullOrWhiteSpace(values.GetValueOrDefault("来源归集"))) values["来源归集"] = "生产-直接人工";
+        if (values.TryGetValue("分摊工时", out var hours)) values["分摊工时"] = hours.Replace(",", "");
+        output.AppendLine(string.Join(',', wanted.Select(column => CsvCell(values.GetValueOrDefault(column)))));
+    }
+    return output.ToString();
+}
+static string ConvertLaborAllocationCsvToCsv(string csvText)
+{
+    var rows = ParseCsvRecords(csvText).ToList();
+    Dictionary<int, string>? headerByColumn = null;
+    var headerRowIndex = -1;
+    for (var rowIndex = 0; rowIndex < Math.Min(rows.Count, 30); rowIndex++)
+    {
+        var values = rows[rowIndex]
+            .Select((value, column) => new { column, name = NormalizeLaborAllocationWorkbookColumnName(value) })
+            .Where(item => !string.IsNullOrWhiteSpace(item.name))
+            .ToDictionary(item => item.column, item => item.name);
+        if (values.Values.Contains("月份") && values.Values.Contains("分摊工时")
+            && (values.Values.Contains("工时去向编码") || values.Values.Contains("工时去向")))
+        {
+            headerByColumn = values;
+            headerRowIndex = rowIndex;
+            break;
+        }
+    }
+    if (headerByColumn == null)
+        throw new InvalidDataException("未找到人工工时分摊 CSV 表头；请保留月份、来源分组、工时去向、去向班组/项目和分摊工时列");
+
+    var wanted = LaborAllocationImportColumns();
+    var wantedSet = wanted.ToHashSet(StringComparer.Ordinal);
+    wantedSet.Add("工时去向");
+    var sourceColumns = headerByColumn
+        .Where(pair => wantedSet.Contains(pair.Value))
+        .ToDictionary(pair => pair.Key, pair => pair.Value);
+    string[] required = ["月份", "来源分组", "去向班组/项目", "分摊工时"];
+    var missing = required.Where(column => !sourceColumns.Values.Contains(column, StringComparer.Ordinal)).ToList();
+    if (!sourceColumns.Values.Contains("工时去向编码", StringComparer.Ordinal)
+        && !sourceColumns.Values.Contains("工时去向", StringComparer.Ordinal))
+        missing.Add("工时去向（或工时去向编码）");
+    if (missing.Count > 0) throw new InvalidDataException("人工工时分摊 CSV 缺少必需列：" + string.Join("、", missing));
+
+    var output = new StringBuilder();
+    output.AppendLine(string.Join(',', wanted.Select(CsvCell)));
+    for (var rowIndex = headerRowIndex + 1; rowIndex < rows.Count; rowIndex++)
+    {
+        var row = rows[rowIndex];
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var pair in sourceColumns)
+            if (pair.Key < row.Count) values[pair.Value] = row[pair.Key].Trim();
+
+        var activityName = values.GetValueOrDefault("工时去向") ?? "";
+        var activityCode = NormalizeLaborActivityCodeForImport(
+            values.GetValueOrDefault("工时去向编码"), activityName, values.GetValueOrDefault("来源分组"));
+        if (string.IsNullOrWhiteSpace(activityCode) && !string.IsNullOrWhiteSpace(activityName))
+            throw new InvalidDataException($"CSV 第 {rowIndex + 1} 行工时去向“{activityName}”无法识别，请使用模板下拉选项中的名称");
+        if (!string.IsNullOrWhiteSpace(activityCode)) values["工时去向编码"] = activityCode;
+        if (wanted.Where(column => column is not ("更新时间" or "用工性质"))
+            .All(column => string.IsNullOrWhiteSpace(values.GetValueOrDefault(column)))) continue;
+        values["月份"] = NormalizeLaborAllocationMonth(values.GetValueOrDefault("月份") ?? "");
+        values["用工性质"] = NormalizeEmploymentType(values.GetValueOrDefault("用工性质"));
+        if (string.IsNullOrWhiteSpace(values.GetValueOrDefault("来源岗位"))) values["来源岗位"] = "全部岗位";
+        if (string.IsNullOrWhiteSpace(values.GetValueOrDefault("来源归集"))) values["来源归集"] = "生产-直接人工";
+        if (values.TryGetValue("分摊工时", out var hours)) values["分摊工时"] = hours.Replace(",", "");
+        output.AppendLine(string.Join(',', wanted.Select(column => CsvCell(values.GetValueOrDefault(column)))));
+    }
+    return output.ToString();
+}
 static List<string>? ResolveCsvImportColumns(string table, IReadOnlyList<string> targetColumns, IReadOnlyList<string> csvColumns)
 {
     var optionalColumns = table.ToLowerInvariant() switch
     {
         "fact_cash_flow" => new HashSet<string>(["来源文件"], StringComparer.Ordinal),
         "fact_inventory_aging" => new HashSet<string>(["日期"], StringComparer.Ordinal),
+        "fact_payroll" => new HashSet<string>(["用工性质"], StringComparer.Ordinal),
+        "fact_labor_allocation" => new HashSet<string>(["用工性质", "SKU/工单/样品项目", "备注", "来源单据", "录入人", "更新时间"], StringComparer.Ordinal),
         _ => new HashSet<string>(StringComparer.Ordinal)
     };
     var targetByNormalized = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -378,6 +650,40 @@ static List<string> ParseCsvLine(string line)
     }
     result.Add(cell.ToString());
     return result;
+}
+static IEnumerable<List<string>> ParseCsvRecords(string text)
+{
+    var row = new List<string>();
+    var cell = new StringBuilder();
+    var quoted = false;
+    for (var i = 0; i < text.Length; i++)
+    {
+        var ch = text[i];
+        if (quoted)
+        {
+            if (ch == '"' && i + 1 < text.Length && text[i + 1] == '"') { cell.Append('"'); i++; }
+            else if (ch == '"') quoted = false;
+            else cell.Append(ch);
+            continue;
+        }
+        if (ch == '"') quoted = true;
+        else if (ch == ',') { row.Add(cell.ToString()); cell.Clear(); }
+        else if (ch is '\r' or '\n')
+        {
+            row.Add(cell.ToString());
+            cell.Clear();
+            yield return row;
+            row = new List<string>();
+            if (ch == '\r' && i + 1 < text.Length && text[i + 1] == '\n') i++;
+        }
+        else cell.Append(ch);
+    }
+    if (quoted) throw new InvalidDataException("CSV 中存在未闭合的双引号");
+    if (cell.Length > 0 || row.Count > 0)
+    {
+        row.Add(cell.ToString());
+        yield return row;
+    }
 }
 static async Task<long> SimulateCsvImportAsync(NpgsqlConnection db, string table, IReadOnlyList<string> columns,
     string csvText, string mode, CancellationToken cancellationToken)
@@ -453,6 +759,7 @@ static string TableCnName(string table) => table switch
     "fact_semi_finished_cost" => "半成品成本BOM",
     "fact_outsourcing_receipt" => "委外进货",
     "fact_payroll" => "薪资明细",
+    "fact_labor_allocation" => "人工工时分摊",
     "fact_expense" => "期间费用",
     "fact_cash_flow" => "资金流水",
     "fact_inventory_aging" => "存货库龄",
@@ -467,6 +774,7 @@ static string TableCnName(string table) => table switch
     "dim_standard_hours" => "半成品单位工时",
     "dim_outsourcing_price" => "委外工艺单价",
     "dim_outsourcing_weight" => "委外子件重量",
+    "dim_labor_activity" => "工时去向字典",
     "dim_expense_structure" => "费用结构",
     "app_metric_target" => "经营指标目标",
     "app_budget" => "预算",
@@ -614,6 +922,33 @@ app.MapGet("/api/detail/preview", async (string table, int? page, int? pageSize)
     });
 });
 
+app.MapGet("/api/detail/import-template", (HttpContext ctx, string table) =>
+{
+    var isLaborAllocation = string.Equals(table, "fact_labor_allocation", StringComparison.OrdinalIgnoreCase);
+    var isPayroll = string.Equals(table, "fact_payroll", StringComparison.OrdinalIgnoreCase);
+    if (!isLaborAllocation && !isPayroll)
+        return Results.NotFound(new { message = "该数据表暂未配置导入模板" });
+    var fileName = isLaborAllocation ? "人工工时分摊导入模板.xlsx" : "薪资明细导入模板.csv";
+    var templatePath = Path.GetFullPath(Path.Combine(builder.Environment.ContentRootPath, "..", "templates", fileName));
+    // WPS/Excel may keep the canonical workbook locked while the template
+    // generator has already produced its atomically saved replacement.
+    // Serve the verified pending workbook immediately under the canonical
+    // download name; once the lock is released and replacement succeeds,
+    // the pending file disappears and this naturally falls back to the final path.
+    if (isLaborAllocation)
+    {
+        var pendingTemplatePath = Path.ChangeExtension(templatePath, ".tmp.xlsx");
+        if (File.Exists(pendingTemplatePath)) templatePath = pendingTemplatePath;
+    }
+    if (!File.Exists(templatePath)) return Results.NotFound(new { message = $"{TableCnName(table)}导入模板文件不存在" });
+    ctx.Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+    ctx.Response.Headers.Pragma = "no-cache";
+    ctx.Response.Headers.Expires = "0";
+    return Results.File(templatePath,
+        isLaborAllocation ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" : "text/csv; charset=utf-8",
+        fileName);
+});
+
 app.MapPost("/api/detail/import", async (HttpContext ctx) =>
 {
     try
@@ -630,11 +965,15 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
         if (string.IsNullOrWhiteSpace(table)) return Results.BadRequest(new { message = "请选择目标数据表" });
         if (!IsDetailDataTable(table)) return Results.BadRequest(new { message = "仅允许导入事实表和维度表" });
         if (mode is not ("replace" or "append")) return Results.BadRequest(new { message = "导入模式必须为覆盖或追加" });
-        if (file == null || file.Length == 0) return Results.BadRequest(new { message = "请选择要导入的 CSV 文件" });
-        if (!file.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
-            return Results.BadRequest(new { message = "当前仅支持 CSV 文件导入" });
+        if (file == null || file.Length == 0) return Results.BadRequest(new { message = "请选择要导入的数据文件" });
+        var isCsv = file.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase);
+        var isLaborAllocation = string.Equals(table, "fact_labor_allocation", StringComparison.OrdinalIgnoreCase);
+        var isLaborWorkbook = isLaborAllocation
+            && file.FileName.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase);
+        if (!isCsv && !isLaborWorkbook)
+            return Results.BadRequest(new { message = table == "fact_labor_allocation" ? "人工工时分摊支持 XLSX 模板或 CSV 文件" : "当前仅支持 CSV 文件导入" });
         if (file.Length > 50L * 1024 * 1024)
-            return Results.BadRequest(new { message = "CSV 文件不能超过 50 MB" });
+            return Results.BadRequest(new { message = "导入文件不能超过 50 MB" });
 
         using var db = Db();
         await db.OpenAsync();
@@ -660,9 +999,14 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
             await upload.CopyToAsync(ms);
             fileBytes = ms.ToArray();
         }
-        var csvText = DecodeCsvBytes(fileBytes);
+        var decodedText = isLaborWorkbook ? "" : DecodeCsvBytes(fileBytes);
+        var csvText = isLaborWorkbook
+            ? ConvertLaborAllocationWorkbookToCsv(fileBytes)
+            : isLaborAllocation && isCsv
+                ? ConvertLaborAllocationCsvToCsv(decodedText)
+                : decodedText;
         var fileSha256 = Convert.ToHexString(SHA256.HashData(fileBytes)).ToLowerInvariant();
-        if (string.IsNullOrWhiteSpace(csvText)) return Results.BadRequest(new { message = "CSV 文件内容为空" });
+        if (string.IsNullOrWhiteSpace(csvText)) return Results.BadRequest(new { message = "导入文件内容为空" });
 
         var firstLineEnd = csvText.IndexOfAny(new[] { '\r', '\n' });
         var headerLine = (firstLineEnd >= 0 ? csvText[..firstLineEnd] : csvText).TrimStart('\uFEFF');
@@ -673,7 +1017,7 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
         {
             return Results.BadRequest(new
             {
-                message = "CSV 表头和目标表字段不一致，请确认选择了正确的数据表",
+                message = "文件表头和目标表字段不一致，请确认选择了正确的数据表",
                 expected = columns,
                 actual = csvColumns,
                 normalizedActual = normalizedCsvColumns
@@ -1681,6 +2025,7 @@ app.MapGet("/api/production", async (string? period) =>
         var fw = Where(period, "日期");
         var payrollProductionRows = (await db.QueryAsync<PayrollProductionRow>(@"
             SELECT ""月份"" AS Month,
+                   COALESCE(NULLIF(btrim(""用工性质""),''),'正式员工') AS EmploymentType,
                    COALESCE(SUM(CASE
                      WHEN btrim(""分组"")='包装组' AND btrim(""归集"")='生产-直接人工'
                      THEN COALESCE(""应发工资"",0) + COALESCE(""单位社保"",0) + COALESCE(""单位公积金"",0)
@@ -1692,9 +2037,13 @@ app.MapGet("/api/production", async (string? period) =>
                    COALESCE(SUM(CASE
                      WHEN btrim(""分组"")='机加组' AND btrim(""归集"")='生产-直接人工'
                      THEN COALESCE(""总工时"",0)
-                     ELSE 0 END),0)::float8 AS MachiningAttendanceHours
+                     ELSE 0 END),0)::float8 AS MachiningAttendanceHours,
+                   COALESCE(SUM(CASE
+                     WHEN btrim(""分组"")='包装组' AND btrim(""归集"")='生产-直接人工'
+                     THEN COALESCE(""总工时"",0)
+                     ELSE 0 END),0)::float8 AS PackagingAttendanceHours
             FROM fact_payroll
-            GROUP BY ""月份""")).ToList();
+            GROUP BY ""月份"", COALESCE(NULLIF(btrim(""用工性质""),''),'正式员工')")).ToList();
         var selectedPayrollYears = PeriodParts(period).Select(value => value[..4]).Distinct(StringComparer.Ordinal).ToList();
         string? payrollFallbackYear = selectedPayrollYears.Count == 1 ? selectedPayrollYears[0] : null;
         if (string.IsNullOrEmpty(payrollFallbackYear) && period == "all")
@@ -1723,25 +2072,251 @@ app.MapGet("/api/production", async (string? period) =>
             .Where(x => x.Ym != null)
             .GroupBy(x => x.Ym!, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Sum(x => x.Amount), StringComparer.Ordinal);
-        var machiningLaborByMonth = payrollProductionRows
-            .Select(x => new { Ym = PayrollMonth(x.Month), Amount = x.MachiningAmount })
+        var payrollPools = payrollProductionRows
+            .Select(x => new
+            {
+                Ym = PayrollMonth(x.Month),
+                EmploymentType = NormalizeEmploymentType(x.EmploymentType),
+                x.MachiningAmount,
+                x.MachiningAttendanceHours
+            })
             .Where(x => x.Ym != null)
-            .GroupBy(x => x.Ym!, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.Sum(x => x.Amount), StringComparer.Ordinal);
-        var machiningAttendanceByMonth = payrollProductionRows
-            .Select(x => new { Ym = PayrollMonth(x.Month), Hours = x.MachiningAttendanceHours })
+            .GroupBy(x => (Month: x.Ym!, x.EmploymentType))
+            .ToDictionary(
+                g => g.Key,
+                g => new PayrollLaborPool(g.Sum(x => x.MachiningAmount), g.Sum(x => x.MachiningAttendanceHours)));
+        var packagingPayrollPools = payrollProductionRows
+            .Select(x => new
+            {
+                Ym = PayrollMonth(x.Month),
+                EmploymentType = NormalizeEmploymentType(x.EmploymentType),
+                x.PackagingAmount,
+                x.PackagingAttendanceHours
+            })
             .Where(x => x.Ym != null)
-            .GroupBy(x => x.Ym!, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.Sum(x => x.Hours), StringComparer.Ordinal);
-        var packagingLabor = period == "all"
-            ? payrollProductionRows.Sum(x => x.PackagingAmount)
-            : packagingByMonth.Where(x => PeriodIncludes(period, x.Key)).Sum(x => x.Value);
-        var machiningLabor = period == "all"
-            ? payrollProductionRows.Sum(x => x.MachiningAmount)
-            : machiningLaborByMonth.Where(x => PeriodIncludes(period, x.Key)).Sum(x => x.Value);
-        var machiningAttendanceHours = period == "all"
-            ? payrollProductionRows.Sum(x => x.MachiningAttendanceHours)
-            : machiningAttendanceByMonth.Where(x => PeriodIncludes(period, x.Key)).Sum(x => x.Value);
+            .GroupBy(x => (Month: x.Ym!, x.EmploymentType))
+            .ToDictionary(
+                g => g.Key,
+                g => new PayrollLaborPool(g.Sum(x => x.PackagingAmount), g.Sum(x => x.PackagingAttendanceHours)));
+        var machiningAttendanceByMonth = payrollPools
+            .GroupBy(pair => pair.Key.Month, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Sum(pair => pair.Value.AttendanceHours), StringComparer.Ordinal);
+        var laborAllocationRows = (await db.QueryAsync<LaborAllocationRow>(@"
+            SELECT f.""月份"" AS Month,
+                   btrim(f.""来源分组"") AS SourceGroup,
+                   COALESCE(NULLIF(btrim(f.""用工性质""),''),'正式员工') AS EmploymentType,
+                   f.""工时去向编码"" AS ActivityCode,
+                   d.""工时去向"" AS ActivityName,
+                   d.""成本归属"" AS CostDestination,
+                   d.""计入机加作业效率分母"" AS IncludeInMachining,
+                   COALESCE(SUM(f.""分摊工时""),0)::float8 AS Hours
+            FROM fact_labor_allocation f
+            JOIN dim_labor_activity d ON d.""工时去向编码""=f.""工时去向编码""
+            WHERE btrim(f.""来源归集"")='生产-直接人工'
+              AND (btrim(f.""来源分组"")='机加组'
+                   OR (btrim(f.""来源分组"")='包装组' AND f.""工时去向编码""='PACKAGING_NORMAL'))
+            GROUP BY f.""月份"", btrim(f.""来源分组""), COALESCE(NULLIF(btrim(f.""用工性质""),''),'正式员工'), f.""工时去向编码"", d.""工时去向"", d.""成本归属"", d.""计入机加作业效率分母""
+            ORDER BY f.""月份"", btrim(f.""来源分组""), COALESCE(NULLIF(btrim(f.""用工性质""),''),'正式员工'), MIN(d.""排序"")")).
+            Select(row => row with { EmploymentType = NormalizeEmploymentType(row.EmploymentType) }).ToList();
+        var machiningAllocationRows = laborAllocationRows.Where(x => x.SourceGroup == "机加组").ToList();
+        var packagingNormalRows = laborAllocationRows
+            .Where(x => x.SourceGroup == "包装组" && x.ActivityCode == "PACKAGING_NORMAL")
+            .ToList();
+        var allocationByPool = machiningAllocationRows
+            .GroupBy(x => (x.Month, x.EmploymentType))
+            .ToDictionary(g => g.Key, g => g.ToList());
+        var packagingAllocationByPool = packagingNormalRows
+            .GroupBy(x => (x.Month, x.EmploymentType))
+            .ToDictionary(g => g.Key, g => g.ToList());
+        static bool LaborPoolReconciled(PayrollLaborPool? payrollPool, double allocatedHours)
+        {
+            var attendance = payrollPool?.AttendanceHours ?? 0;
+            return payrollPool != null
+                && attendance > 0
+                && Math.Abs(allocatedHours - attendance) <= Math.Max(1, attendance * 0.02);
+        }
+        var allocationHoursByPool = allocationByPool
+            .ToDictionary(pair => pair.Key, pair => pair.Value.Sum(x => x.Hours));
+        var packagingAllocationHoursByPool = packagingAllocationByPool
+            .ToDictionary(pair => pair.Key, pair => pair.Value.Sum(x => x.Hours));
+        var reconciledAllocationPools = allocationHoursByPool
+            .Where(pair => LaborPoolReconciled(payrollPools.GetValueOrDefault(pair.Key), pair.Value))
+            .Select(pair => pair.Key)
+            .ToHashSet();
+        var reconciledPackagingAllocationPools = packagingAllocationHoursByPool
+            .Where(pair => LaborPoolReconciled(packagingPayrollPools.GetValueOrDefault(pair.Key), pair.Value))
+            .Select(pair => pair.Key)
+            .ToHashSet();
+        double SumSelected(IReadOnlyDictionary<string, double> values) => values
+            .Where(pair => period == "all" || PeriodIncludes(period, pair.Key))
+            .Sum(pair => pair.Value);
+        static void AddMonth(IDictionary<string, double> values, string month, double amount) =>
+            values[month] = values.TryGetValue(month, out var current) ? current + amount : amount;
+        var directMachiningHoursByMonth = new Dictionary<string, double>(StringComparer.Ordinal);
+        var packagingSupportHoursByMonth = new Dictionary<string, double>(StringComparer.Ordinal);
+        var sampleHoursByMonth = new Dictionary<string, double>(StringComparer.Ordinal);
+        var otherHoursByMonth = new Dictionary<string, double>(StringComparer.Ordinal);
+        var allocatedHoursByMonth = new Dictionary<string, double>(StringComparer.Ordinal);
+        var adjustedMachiningLaborByMonth = new Dictionary<string, double>(StringComparer.Ordinal);
+        var packagingSupportCostByMonth = new Dictionary<string, double>(StringComparer.Ordinal);
+        var sampleCostByMonth = new Dictionary<string, double>(StringComparer.Ordinal);
+        var otherCostByMonth = new Dictionary<string, double>(StringComparer.Ordinal);
+        var packagingNormalHoursByMonth = new Dictionary<string, double>(StringComparer.Ordinal);
+        var appliedPackagingNormalHoursByMonth = new Dictionary<string, double>(StringComparer.Ordinal);
+        var packagingNormalCostByMonth = new Dictionary<string, double>(StringComparer.Ordinal);
+        var directMachiningHoursByPool = new Dictionary<(string Month, string EmploymentType), double>();
+        foreach (var pair in allocationByPool)
+        {
+            var month = pair.Key.Month;
+            var rows = pair.Value;
+            var payrollPool = payrollPools.GetValueOrDefault(pair.Key);
+            var attendance = payrollPool?.AttendanceHours ?? 0;
+            var hourlyCost = attendance > 0 ? (payrollPool?.Amount ?? 0) / attendance : 0;
+            var directHours = rows.Where(x => x.IncludeInMachining).Sum(x => x.Hours);
+            var supportHours = rows.Where(x => x.ActivityCode == "PACKAGING_SUPPORT").Sum(x => x.Hours);
+            var sampleHoursForMonth = rows.Where(x => x.CostDestination == "试制打样").Sum(x => x.Hours);
+            var totalHours = rows.Sum(x => x.Hours);
+            var otherHoursForMonth = Math.Max(0, totalHours - directHours - supportHours - sampleHoursForMonth);
+            directMachiningHoursByPool[pair.Key] = directHours;
+            AddMonth(allocatedHoursByMonth, month, totalHours);
+            if (!reconciledAllocationPools.Contains(pair.Key)) continue;
+            AddMonth(directMachiningHoursByMonth, month, directHours);
+            AddMonth(packagingSupportHoursByMonth, month, supportHours);
+            AddMonth(sampleHoursByMonth, month, sampleHoursForMonth);
+            AddMonth(otherHoursByMonth, month, otherHoursForMonth);
+            AddMonth(adjustedMachiningLaborByMonth, month, directHours * hourlyCost);
+            AddMonth(packagingSupportCostByMonth, month, supportHours * hourlyCost);
+            AddMonth(sampleCostByMonth, month, sampleHoursForMonth * hourlyCost);
+            AddMonth(otherCostByMonth, month, otherHoursForMonth * hourlyCost);
+        }
+        foreach (var pair in payrollPools)
+            if (!reconciledAllocationPools.Contains(pair.Key)) AddMonth(adjustedMachiningLaborByMonth, pair.Key.Month, pair.Value.Amount);
+        foreach (var pair in packagingAllocationByPool)
+        {
+            var payrollPool = packagingPayrollPools.GetValueOrDefault(pair.Key);
+            var attendance = payrollPool?.AttendanceHours ?? 0;
+            var hourlyCost = attendance > 0 ? (payrollPool?.Amount ?? 0) / attendance : 0;
+            var hours = pair.Value.Sum(x => x.Hours);
+            AddMonth(packagingNormalHoursByMonth, pair.Key.Month, hours);
+            if (!reconciledPackagingAllocationPools.Contains(pair.Key)) continue;
+            AddMonth(appliedPackagingNormalHoursByMonth, pair.Key.Month, hours);
+            AddMonth(packagingNormalCostByMonth, pair.Key.Month, hours * hourlyCost);
+        }
+
+        var packagingLabor = SumSelected(packagingByMonth) + SumSelected(packagingSupportCostByMonth);
+        var machiningLabor = SumSelected(adjustedMachiningLaborByMonth);
+        var machiningAttendanceHours = SumSelected(machiningAttendanceByMonth);
+        var selectedAllocationPools = allocationByPool.Keys
+            .Where(key => period == "all" || PeriodIncludes(period, key.Month))
+            .ToHashSet();
+        var selectedPayrollPools = payrollPools
+            .Where(pair => (pair.Value.AttendanceHours > 0 || Math.Abs(pair.Value.Amount) > 0.000001)
+                && (period == "all" || PeriodIncludes(period, pair.Key.Month)))
+            .Select(pair => pair.Key)
+            .ToHashSet();
+        var selectedReconciledAllocationPools = reconciledAllocationPools
+            .Where(key => period == "all" || PeriodIncludes(period, key.Month))
+            .ToHashSet();
+        var selectedAllocationMonths = selectedAllocationPools
+            .Select(key => key.Month)
+            .ToHashSet(StringComparer.Ordinal);
+        var allocationPoolReconciliation = selectedPayrollPools
+            .Union(selectedAllocationPools)
+            .OrderBy(key => key.Month, StringComparer.Ordinal)
+            .ThenBy(key => key.EmploymentType, StringComparer.Ordinal)
+            .Select(key =>
+            {
+                var attendance = payrollPools.GetValueOrDefault(key)?.AttendanceHours ?? 0;
+                var poolAllocatedHours = allocationHoursByPool.GetValueOrDefault(key);
+                return new
+                {
+                    month = key.Month,
+                    employmentType = key.EmploymentType,
+                    hasPayroll = selectedPayrollPools.Contains(key),
+                    configured = selectedAllocationPools.Contains(key),
+                    reconciled = selectedReconciledAllocationPools.Contains(key),
+                    attendanceHours = attendance,
+                    allocatedHours = poolAllocatedHours,
+                    gapHours = poolAllocatedHours - attendance,
+                    toleranceHours = attendance <= 0 ? 0 : Math.Max(1, attendance * 0.02)
+                };
+            })
+            .ToList();
+        var allocationApplied = selectedReconciledAllocationPools.Count > 0;
+        var fallbackMonths = selectedPayrollPools
+            .Where(key => !selectedReconciledAllocationPools.Contains(key))
+            .Select(key => key.Month)
+            .Distinct(StringComparer.Ordinal)
+            .Count();
+        var coveredAttendanceHours = selectedPayrollPools.Sum(key => payrollPools.GetValueOrDefault(key)?.AttendanceHours ?? 0);
+        var allocatedHours = SumSelected(allocatedHoursByMonth);
+        var directMachiningHours = SumSelected(directMachiningHoursByMonth);
+        var packagingSupportHours = SumSelected(packagingSupportHoursByMonth);
+        var sampleHours = SumSelected(sampleHoursByMonth);
+        var otherHours = SumSelected(otherHoursByMonth);
+        var effectiveMachiningHours = selectedPayrollPools
+            .Sum(key => selectedReconciledAllocationPools.Contains(key)
+                ? directMachiningHoursByPool.GetValueOrDefault(key)
+                : payrollPools.GetValueOrDefault(key)?.AttendanceHours ?? 0);
+        var allocationGapHours = allocatedHours - coveredAttendanceHours;
+        var allocationCoverageRate = coveredAttendanceHours <= 0 ? (double?)null : allocatedHours / coveredAttendanceHours;
+        var allocationComplete = selectedAllocationPools.Count > 0
+            && allocationPoolReconciliation.Count > 0
+            && allocationPoolReconciliation.All(pool => pool.reconciled);
+        var sourceMachiningPayrollCost = selectedPayrollPools
+            .Sum(key => payrollPools.GetValueOrDefault(key)?.Amount ?? 0);
+        var fallbackMachiningPayrollCost = selectedPayrollPools
+            .Where(key => !selectedReconciledAllocationPools.Contains(key))
+            .Sum(key => payrollPools.GetValueOrDefault(key)?.Amount ?? 0);
+        var selectedPackagingAllocationPools = packagingAllocationByPool.Keys
+            .Where(key => period == "all" || PeriodIncludes(period, key.Month))
+            .ToHashSet();
+        var selectedPackagingPayrollPools = packagingPayrollPools
+            .Where(pair => (pair.Value.AttendanceHours > 0 || Math.Abs(pair.Value.Amount) > 0.000001)
+                && (period == "all" || PeriodIncludes(period, pair.Key.Month)))
+            .Select(pair => pair.Key)
+            .ToHashSet();
+        var selectedReconciledPackagingAllocationPools = reconciledPackagingAllocationPools
+            .Where(key => period == "all" || PeriodIncludes(period, key.Month))
+            .ToHashSet();
+        var packagingPoolReconciliation = selectedPackagingPayrollPools
+            .Union(selectedPackagingAllocationPools)
+            .OrderBy(key => key.Month, StringComparer.Ordinal)
+            .ThenBy(key => key.EmploymentType, StringComparer.Ordinal)
+            .Select(key =>
+            {
+                var attendance = packagingPayrollPools.GetValueOrDefault(key)?.AttendanceHours ?? 0;
+                var poolAllocatedHours = packagingAllocationHoursByPool.GetValueOrDefault(key);
+                return new
+                {
+                    month = key.Month,
+                    employmentType = key.EmploymentType,
+                    hasPayroll = selectedPackagingPayrollPools.Contains(key),
+                    configured = selectedPackagingAllocationPools.Contains(key),
+                    reconciled = selectedReconciledPackagingAllocationPools.Contains(key),
+                    attendanceHours = attendance,
+                    allocatedHours = poolAllocatedHours,
+                    gapHours = poolAllocatedHours - attendance,
+                    toleranceHours = attendance <= 0 ? 0 : Math.Max(1, attendance * 0.02)
+                };
+            })
+            .ToList();
+        var packagingCoveredAttendanceHours = selectedPackagingPayrollPools
+            .Sum(key => packagingPayrollPools.GetValueOrDefault(key)?.AttendanceHours ?? 0);
+        var packagingAllocatedHours = SumSelected(packagingNormalHoursByMonth);
+        var appliedPackagingNormalHours = SumSelected(appliedPackagingNormalHoursByMonth);
+        var packagingGapHours = packagingAllocatedHours - packagingCoveredAttendanceHours;
+        var packagingFallbackMonths = selectedPackagingPayrollPools
+            .Where(key => !selectedReconciledPackagingAllocationPools.Contains(key))
+            .Select(key => key.Month)
+            .Distinct(StringComparer.Ordinal)
+            .Count();
+        var packagingCoverageRate = packagingCoveredAttendanceHours <= 0
+            ? (double?)null
+            : packagingAllocatedHours / packagingCoveredAttendanceHours;
+        var packagingAllocationComplete = selectedPackagingAllocationPools.Count > 0
+            && packagingPoolReconciliation.Count > 0
+            && packagingPoolReconciliation.All(pool => pool.reconciled);
         var payrollMonthYearAmbiguous = string.IsNullOrEmpty(payrollFallbackYear)
             && payrollProductionRows.Any(x => Regex.IsMatch((x.Month ?? "").Trim(), @"^\d{1,2}月$"));
         const string share = @"CASE
@@ -1814,9 +2389,11 @@ app.MapGet("/api/production", async (string? period) =>
         var standardHours = efficiencyBase.Sum(x => x.StandardHours);
         var standardMatchedQty = efficiencyBase.Sum(x => x.MatchedQty);
         var standardUnmatchedQty = efficiencyBase.Sum(x => x.UnmatchedQty);
-        var efficiencyRate = machiningAttendanceHours <= 0 ? (double?)null : standardHours / machiningAttendanceHours;
+        var overallEfficiencyRate = machiningAttendanceHours <= 0 ? (double?)null : standardHours / machiningAttendanceHours;
+        var efficiencyRate = effectiveMachiningHours <= 0 ? (double?)null : standardHours / effectiveMachiningHours;
         var efficiencyPeriods = efficiencyBase.Select(x => x.Ym)
             .Concat(machiningAttendanceByMonth.Keys.Where(ym => PeriodIncludes(period, ym)))
+            .Concat(selectedAllocationMonths)
             .Distinct(StringComparer.Ordinal)
             .OrderBy(ym => ym, StringComparer.Ordinal)
             .ToList();
@@ -1824,14 +2401,74 @@ app.MapGet("/api/production", async (string? period) =>
         {
             var standard = efficiencyBase.FirstOrDefault(x => x.Ym == ym)?.StandardHours ?? 0;
             var attendance = machiningAttendanceByMonth.GetValueOrDefault(ym);
+            var monthAllocationPools = allocationByPool.Keys.Where(key => key.Month == ym).ToHashSet();
+            var monthPayrollPools = payrollPools
+                .Where(pair => pair.Key.Month == ym
+                    && (pair.Value.AttendanceHours > 0 || Math.Abs(pair.Value.Amount) > 0.000001))
+                .Select(pair => pair.Key)
+                .ToHashSet();
+            var monthReconciledPools = reconciledAllocationPools
+                .Where(key => key.Month == ym)
+                .ToHashSet();
+            var monthAllocationApplied = monthReconciledPools.Count > 0;
+            var productionHours = monthPayrollPools
+                .Sum(key => monthReconciledPools.Contains(key)
+                    ? directMachiningHoursByPool.GetValueOrDefault(key)
+                    : payrollPools.GetValueOrDefault(key)?.AttendanceHours ?? 0);
             return new
             {
                 ym,
                 standardHours = standard,
                 attendanceHours = attendance,
-                efficiencyRate = attendance <= 0 ? (double?)null : standard / attendance
+                productionHours,
+                allocationConfigured = monthAllocationPools.Count > 0,
+                allocationApplied = monthAllocationApplied,
+                efficiencyRate = productionHours <= 0 ? (double?)null : standard / productionHours,
+                overallEfficiencyRate = attendance <= 0 ? (double?)null : standard / attendance
             };
         }).ToList();
+        var allocationBreakdown = machiningAllocationRows
+            .Where(x => period == "all" || PeriodIncludes(period, x.Month))
+            .Where(x => reconciledAllocationPools.Contains((x.Month, x.EmploymentType)))
+            .GroupBy(x => new { x.EmploymentType, x.ActivityCode, x.ActivityName, x.CostDestination, x.IncludeInMachining })
+            .Select(group => new
+            {
+                employmentType = group.Key.EmploymentType,
+                activityCode = group.Key.ActivityCode,
+                activityName = group.Key.ActivityName,
+                costDestination = group.Key.CostDestination,
+                includeInMachining = group.Key.IncludeInMachining,
+                hours = group.Sum(x => x.Hours),
+                laborCost = group.Sum(x =>
+                {
+                    var payrollPool = payrollPools.GetValueOrDefault((x.Month, x.EmploymentType));
+                    var attendance = payrollPool?.AttendanceHours ?? 0;
+                    return attendance <= 0 ? 0 : x.Hours * (payrollPool?.Amount ?? 0) / attendance;
+                })
+            })
+            .OrderByDescending(x => x.hours)
+            .ToList();
+        var packagingAllocationBreakdown = packagingNormalRows
+            .Where(x => period == "all" || PeriodIncludes(period, x.Month))
+            .Where(x => reconciledPackagingAllocationPools.Contains((x.Month, x.EmploymentType)))
+            .GroupBy(x => new { x.SourceGroup, x.EmploymentType, x.ActivityCode, x.ActivityName, x.CostDestination })
+            .Select(group => new
+            {
+                sourceGroup = group.Key.SourceGroup,
+                employmentType = group.Key.EmploymentType,
+                activityCode = group.Key.ActivityCode,
+                activityName = group.Key.ActivityName,
+                costDestination = group.Key.CostDestination,
+                hours = group.Sum(x => x.Hours),
+                laborCost = group.Sum(x =>
+                {
+                    var payrollPool = packagingPayrollPools.GetValueOrDefault((x.Month, x.EmploymentType));
+                    var attendance = payrollPool?.AttendanceHours ?? 0;
+                    return attendance <= 0 ? 0 : x.Hours * (payrollPool?.Amount ?? 0) / attendance;
+                })
+            })
+            .OrderByDescending(x => x.hours)
+            .ToList();
 
         var trendBase = (await db.QueryAsync<ProductionValueTrend>($@"
             WITH {productPriceCtes}, priced_finished AS (
@@ -1871,10 +2508,10 @@ app.MapGet("/api/production", async (string? period) =>
             x.FinishedOutputValue,
             x.FinishedDirectMaterial,
             x.FinishedOutsourcing,
-            packagingByMonth.GetValueOrDefault(x.Ym),
+            packagingByMonth.GetValueOrDefault(x.Ym) + packagingSupportCostByMonth.GetValueOrDefault(x.Ym),
             x.SemiOutputValue,
             x.SemiDirectMaterial,
-            machiningLaborByMonth.GetValueOrDefault(x.Ym))).ToList();
+            adjustedMachiningLaborByMonth.GetValueOrDefault(x.Ym))).ToList();
 
         return Results.Ok(new
         {
@@ -1901,16 +2538,68 @@ app.MapGet("/api/production", async (string? period) =>
             {
                 standardHours,
                 attendanceHours = machiningAttendanceHours,
+                productionHours = effectiveMachiningHours,
                 efficiencyRate,
-                hoursGap = standardHours - machiningAttendanceHours,
+                overallEfficiencyRate,
+                hoursGap = standardHours - effectiveMachiningHours,
+                attendanceGap = standardHours - machiningAttendanceHours,
                 matchedReceiptQty = standardMatchedQty,
                 unmatchedReceiptQty = standardUnmatchedQty,
                 standardMatchRate = semiFinished.ReceiptQty == 0 ? 0 : standardMatchedQty / semiFinished.ReceiptQty,
                 trend = efficiencyTrend
             },
+            laborAllocation = new
+            {
+                configured = selectedAllocationPools.Count > 0,
+                applied = allocationApplied,
+                complete = allocationComplete,
+                configuredMonths = selectedAllocationMonths.Count,
+                coveredMonths = selectedReconciledAllocationPools.Select(key => key.Month).Distinct(StringComparer.Ordinal).Count(),
+                configuredPools = selectedAllocationPools.Count,
+                reconciledPools = selectedReconciledAllocationPools.Count,
+                pendingPools = allocationPoolReconciliation.Count(pool => !pool.reconciled),
+                fallbackMonths,
+                allocatedHours,
+                coveredAttendanceHours,
+                gapHours = allocationGapHours,
+                coverageRate = allocationCoverageRate,
+                directMachiningHours,
+                packagingSupportHours,
+                sampleHours,
+                otherHours,
+                packagingSupportCost = SumSelected(packagingSupportCostByMonth),
+                sampleCost = SumSelected(sampleCostByMonth),
+                otherCost = SumSelected(otherCostByMonth),
+                sourcePayrollCost = sourceMachiningPayrollCost,
+                fallbackPayrollCost = fallbackMachiningPayrollCost,
+                pools = allocationPoolReconciliation,
+                breakdown = allocationBreakdown
+            },
+            packagingAllocation = new
+            {
+                configured = selectedPackagingAllocationPools.Count > 0,
+                applied = selectedReconciledPackagingAllocationPools.Count > 0,
+                complete = packagingAllocationComplete,
+                configuredMonths = selectedPackagingAllocationPools.Select(key => key.Month).Distinct(StringComparer.Ordinal).Count(),
+                coveredMonths = selectedReconciledPackagingAllocationPools.Select(key => key.Month).Distinct(StringComparer.Ordinal).Count(),
+                configuredPools = selectedPackagingAllocationPools.Count,
+                reconciledPools = selectedReconciledPackagingAllocationPools.Count,
+                pendingPools = packagingPoolReconciliation.Count(pool => !pool.reconciled),
+                fallbackMonths = packagingFallbackMonths,
+                allocatedHours = packagingAllocatedHours,
+                coveredAttendanceHours = packagingCoveredAttendanceHours,
+                gapHours = packagingGapHours,
+                coverageRate = packagingCoverageRate,
+                normalProductionHours = appliedPackagingNormalHours,
+                normalProductionCost = SumSelected(packagingNormalCostByMonth),
+                includedInPackagingLabor = true,
+                addedAgainToPackagingLabor = false,
+                pools = packagingPoolReconciliation,
+                breakdown = packagingAllocationBreakdown
+            },
             trend,
             payrollMonthYearAmbiguous,
-            calculation = "成品生产入库产值=成品SKU表未税单价×生产入库数量（优先按品名匹配SKU，其次产品品号匹配品号，最后按SKU2回退）；成品包装人工=薪资明细中包装组且归集为生产-直接人工的应发工资+单位社保+单位公积金；半成品入库数量只取生产入库列，委外进货不计入；半成品生产入库产值=生产入库数量×单位生产成本；半成品机加人工=薪资明细中机加组且归集为生产-直接人工的应发工资+单位社保+单位公积金，不取半成品入库表人工成本；机加标准应耗工时=Σ(半成品生产入库数量×该元件各工序单位标准工时之和)，委外进货不计入标准工时，实际出勤总工时=薪资表中机加组且归集为生产-直接人工的总工时，生产效率=标准应耗工时÷实际出勤总工时；材料/加工等入库成本按生产入库数量占本行总入库数量（生产入库+委外进货）的比例归集"
+            calculation = "成品与半成品入库数量均只取生产入库列，委外进货不计入；机加人工先取薪资表中机加组、生产-直接人工的企业负担总额。人工工时分摊按月份＋用工性质逐池勾稽，只有分摊工时与同池薪资出勤工时差异不超过 MAX(1小时,2%) 的池才生效并按小时人工成本重分配：机加正常生产/返工计入半成品机加人工，机加组包装支援转入成品包装人工，打样及其他工时单独披露；未维护、未勾稽完整或缺少薪资的池整池回退旧口径，不允许跨月份或用工性质抵消。包装组本组正常生产使用 PACKAGING_NORMAL，成本属于包装组薪资基础额，仅作去向与逐池勾稽展示，不重复增加包装人工。生产效率=标准应耗工时÷已勾稽分摊池的机加作业工时加回退池的薪资出勤工时。材料/加工等入库成本按生产入库数量占生产入库+委外进货的比例归集"
         });
     }
     catch (Exception ex) { return Results.Problem(ex.ToString()); }
@@ -2455,10 +3144,10 @@ var TableCn = new Dictionary<string, string>
 {
     ["fact_sales"] = "销售明细", ["fact_standard_cost"] = "标准成本", ["fact_finished_goods_receipt"] = "成品入库(实际)",
     ["fact_semi_finished_receipt"] = "半成品入库", ["fact_semi_finished_cost"] = "半成品成本BOM", ["fact_outsourcing_receipt"] = "委外进货",
-    ["fact_payroll"] = "薪资明细", ["fact_expense"] = "期间费用", ["fact_cash_flow"] = "资金流水", ["fact_inventory_aging"] = "存货库龄",
+    ["fact_payroll"] = "薪资明细", ["fact_labor_allocation"] = "人工工时分摊", ["fact_expense"] = "期间费用", ["fact_cash_flow"] = "资金流水", ["fact_inventory_aging"] = "存货库龄",
     ["fact_raw_material_inventory"] = "原材料进销存", ["fact_semi_finished_inventory"] = "半成品进销存", ["fact_finished_goods_inventory"] = "成品进销存",
     ["dim_date"] = "日期维度", ["dim_company"] = "事业部", ["dim_warehouse"] = "仓库", ["dim_inventory_category"] = "存货类别",
-    ["dim_product"] = "成品SKU", ["dim_standard_hours"] = "半成品单位工时", ["dim_outsourcing_price"] = "委外工艺单价", ["dim_outsourcing_weight"] = "委外子件重量", ["dim_expense_structure"] = "费用结构",
+    ["dim_product"] = "成品SKU", ["dim_standard_hours"] = "半成品单位工时", ["dim_outsourcing_price"] = "委外工艺单价", ["dim_outsourcing_weight"] = "委外子件重量", ["dim_expense_structure"] = "费用结构", ["dim_labor_activity"] = "工时去向字典",
     ["app_budget"] = "预算", ["app_user"] = "账号", ["llm_config"] = "大模型配置", ["ai_report"] = "AI报告",
 };
 async Task<string> ToolListTables()
@@ -3351,7 +4040,9 @@ record SkuProfitMonthlyExpense(string Ym, double Manufacturing, double PeriodExp
 record TrendRow(string Ym, double StdH, double ActH);
 record DiffRow(string Sku2, double Actual, double Standard);
 record ProductionReceiptSummary(double OutputValue, double ReceiptQty, double DirectMaterial, double Outsourcing, double PackagingLabor, double MachiningLabor, double PriceMatchedQty, double PriceUnmatchedQty);
-record PayrollProductionRow(string Month, double PackagingAmount, double MachiningAmount, double MachiningAttendanceHours);
+record PayrollProductionRow(string Month, string EmploymentType, double PackagingAmount, double MachiningAmount, double MachiningAttendanceHours, double PackagingAttendanceHours);
+record PayrollLaborPool(double Amount, double AttendanceHours);
+record LaborAllocationRow(string Month, string SourceGroup, string EmploymentType, string ActivityCode, string ActivityName, string CostDestination, bool IncludeInMachining, double Hours);
 record ProductionEfficiencyBase(string Ym, double StandardHours, double MatchedQty, double UnmatchedQty);
 record ProductionValueTrend(string Ym, double FinishedOutputValue, double FinishedDirectMaterial, double FinishedOutsourcing, double FinishedPackagingLabor, double SemiOutputValue, double SemiDirectMaterial, double SemiMachiningLabor);
 record CashSummary(double Income, double Payment, double Net, double ExTax, double OperatingNet, long Rows);

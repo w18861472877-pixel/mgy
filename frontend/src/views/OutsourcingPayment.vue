@@ -1,13 +1,10 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import * as echarts from 'echarts'
-import { fmtMoney, fmtNum, getOutsourcingPayment, moneyScale, moneyUnit } from '../api'
+import { computed, onMounted, ref, watch } from 'vue'
+import { fmtMoney, fmtNum, getOutsourcingPayment, moneyUnit } from '../api'
 
 const props = defineProps({ period: { type: String, default: 'all' }, unit: { type: String, default: 'wan' } })
 const d = ref(null)
 const error = ref('')
-const trendEl = ref(null)
-let trendChart
 const showUnmatchedTable = ref(true)
 const showSupplierDetailTable = ref(true)
 const exportBusy = ref(false)
@@ -35,10 +32,6 @@ function money(v, digits = 1) {
 
 function unitLabel() {
   return moneyUnit(props.unit)
-}
-
-function chartValue(v) {
-  return +(Number(v || 0) / moneyScale(props.unit)).toFixed(props.unit === 'yuan' ? 0 : 2)
 }
 
 function pct(v) {
@@ -250,78 +243,19 @@ async function exportSupplierDifferenceDetails() {
   URL.revokeObjectURL(url)
 }
 
-function render() {
-  if (!d.value) return
-  const monthly = d.value.monthly || []
-  trendChart = trendChart || echarts.init(trendEl.value)
-  trendChart.setOption({
-    tooltip: { trigger: 'axis', valueFormatter: (v) => fmtNum(v, props.unit === 'yuan' ? 0 : 1) + unitLabel() },
-    legend: { bottom: 0, textStyle: { fontSize: 11 } },
-    grid: { left: 64, right: 28, top: 24, bottom: 46 },
-    xAxis: { type: 'category', data: monthly.map((x) => x.ym) },
-    yAxis: { type: 'value', name: unitLabel() },
-    series: [
-      {
-        name: '应付加工费',
-        type: 'line',
-        smooth: true,
-        symbolSize: 7,
-        data: monthly.map((x) => chartValue(x.payable)),
-        lineStyle: { width: 3, color: '#2f6fed' },
-        itemStyle: { color: '#2f6fed' },
-        areaStyle: { color: 'rgba(47,111,237,.10)' }
-      },
-      {
-        name: '应扣货款',
-        type: 'line',
-        smooth: true,
-        symbolSize: 7,
-        data: monthly.map((x) => chartValue(x.deduct)),
-        lineStyle: { width: 3, color: '#ef4d63' },
-        itemStyle: { color: '#ef4d63' }
-      },
-      {
-        name: '净应付',
-        type: 'line',
-        smooth: true,
-        symbolSize: 7,
-        data: monthly.map((x) => chartValue(x.netPayable)),
-        lineStyle: { width: 3, color: '#22a06b' },
-        itemStyle: { color: '#22a06b' },
-        areaStyle: { color: 'rgba(34,160,107,.08)' }
-      }
-    ]
-  })
-}
-
-function onResize() {
-  trendChart && trendChart.resize()
-}
-
 async function load() {
   error.value = ''
   try {
     d.value = await getOutsourcingPayment(props.period)
     unmatchedPage.value = 1
-    await nextTick()
-    render()
   } catch (e) {
     error.value = '加载失败：' + (e?.response?.data?.detail || e.message)
   }
 }
 
-onMounted(() => {
-  window.addEventListener('resize', onResize)
-  load()
-})
-
-onBeforeUnmount(() => {
-  window.removeEventListener('resize', onResize)
-  trendChart && trendChart.dispose()
-})
+onMounted(load)
 
 watch(() => props.period, load)
-watch(() => props.unit, render)
 watch(unmatchedPageSize, () => { unmatchedPage.value = 1 })
 watch(unmatchedTotalPages, (v) => {
   if (unmatchedPage.value > v) unmatchedPage.value = v
@@ -351,14 +285,6 @@ watch(unmatchedTotalPages, (v) => {
         <div class="lab">委外报废率</div>
         <div class="val">{{ pct(d.scrapRate) }}</div>
         <div class="sub">报废 {{ fmtNum(d.scrapQty, 0) }} 件</div>
-      </div>
-    </div>
-
-    <div class="row">
-      <div class="card">
-        <h3>月度付款趋势</h3>
-        <div class="hint">按验收/退货日归月 · 有效价应付、报废应扣、净应付</div>
-        <div class="chart lg" ref="trendEl"></div>
       </div>
     </div>
 

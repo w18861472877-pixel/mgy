@@ -4,6 +4,7 @@ import { changePassword, clearStoredSession, getCompanies, getPeriods, getStored
 import Ai from './views/Ai.vue'
 import Login from './views/Login.vue'
 import ReportCenter from './views/ReportCenter.vue'
+import PandaAssistant from './components/PandaAssistant.vue'
 const Accounts = defineAsyncComponent(() => import('./views/Accounts.vue'))
 const BudgetApprove = defineAsyncComponent(() => import('./views/BudgetApprove.vue'))
 const BudgetCompose = defineAsyncComponent(() => import('./views/BudgetCompose.vue'))
@@ -315,9 +316,8 @@ onBeforeUnmount(() => {
   <div v-else class="app app-shell">
     <aside class="side side-light">
       <div class="brand brand-light">
-        <div class="brand-mark">◫</div>
         <div class="brand-copy">
-          <strong>经营管理驾驶仓</strong>
+          <strong><span>经营管理</span><span>驾驶仓</span></strong>
           <small>经营分析平台</small>
         </div>
       </div>
@@ -498,5 +498,12 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
+
+    <PandaAssistant
+      v-if="canAccess('ai')"
+      :period="period"
+      :company="company"
+      :page-name="cur.name"
+    />
   </div>
 </template>

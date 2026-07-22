@@ -1,0 +1,345 @@
+<script setup>
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { aiStream } from '../api'
+import { renderMd } from '../md'
+import pandaAnalyze from '../assets/panda/panda-analyze.png'
+import pandaCelebrate from '../assets/panda/panda-celebrate.png'
+import pandaWave from '../assets/panda/panda-wave.png'
+
+const props = defineProps({
+  period: { type: String, default: 'all' },
+  company: { type: String, default: 'all' },
+  pageName: { type: String, default: '经营概览' }
+})
+
+const STORAGE_KEY = 'finance-panda-assistant-position-v1'
+const HINT_KEY = 'finance-panda-assistant-hint-seen-v1'
+const poses = [pandaWave, pandaAnalyze, pandaCelebrate]
+const petEl = ref(null)
+const chatEl = ref(null)
+const questionInput = ref(null)
+const position = ref({ x: 0, y: 0 })
+const poseIndex = ref(0)
+const panelOpen = ref(false)
+const dragging = ref(false)
+const moved = ref(false)
+const busy = ref(false)
+const stopping = ref(false)
+const error = ref('')
+const question = ref('')
+const messages = ref([])
+const showHint = ref(true)
+let dragStart = null
+let requestController = null
+let poseTimer = null
+let celebrateTimer = null
+let hintTimer = null
+
+const currentPose = computed(() => busy.value ? pandaAnalyze : poses[poseIndex.value])
+const periodLabel = computed(() => {
+  if (props.period === 'all') return '全部期间'
+  if (props.period === 'none') return '未选择期间'
+  const values = String(props.period || '').split(',').map((item) => item.trim()).filter(Boolean)
+  if (values.length === 1) return values[0]
+  return values.length ? `已选 ${values.length} 个期间` : '全部期间'
+})
+const companyLabel = computed(() => props.company === 'all' ? '全部公司' : props.company)
+const petStyle = computed(() => ({ left: `${position.value.x}px`, top: `${position.value.y}px` }))
+
+function clampPosition(next) {
+  const width = petEl.value?.offsetWidth || 116
+  const height = petEl.value?.offsetHeight || 116
+  return {
+    x: Math.min(Math.max(8, Number(next.x) || 8), Math.max(8, window.innerWidth - width - 8)),
+    y: Math.min(Math.max(70, Number(next.y) || 70), Math.max(70, window.innerHeight - height - 8))
+  }
+}
+
+function savePosition() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(position.value)) } catch { /* storage may be unavailable */ }
+}
+
+function restorePosition() {
+  let saved = null
+  try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null') } catch { saved = null }
+  position.value = clampPosition(saved && Number.isFinite(Number(saved.x)) && Number.isFinite(Number(saved.y))
+    ? saved
+    : { x: window.innerWidth - 148, y: window.innerHeight - 166 })
+}
+
+function startDrag(event) {
+  if (event.button !== undefined && event.button !== 0) return
+  dragging.value = true
+  moved.value = false
+  dragStart = {
+    pointerX: event.clientX,
+    pointerY: event.clientY,
+    x: position.value.x,
+    y: position.value.y
+  }
+  event.currentTarget.setPointerCapture?.(event.pointerId)
+}
+
+function moveDrag(event) {
+  if (!dragging.value || !dragStart) return
+  const dx = event.clientX - dragStart.pointerX
+  const dy = event.clientY - dragStart.pointerY
+  if (Math.abs(dx) + Math.abs(dy) > 5) moved.value = true
+  position.value = clampPosition({ x: dragStart.x + dx, y: dragStart.y + dy })
+  event.preventDefault()
+}
+
+function finishDrag(event, cancelled = false) {
+  if (!dragging.value) return
+  dragging.value = false
+  dragStart = null
+  event.currentTarget.releasePointerCapture?.(event.pointerId)
+  if (moved.value) savePosition()
+  else if (!cancelled) togglePanel()
+}
+
+function initializeConversation() {
+  if (messages.value.length) return
+  messages.value = [{
+    role: 'assistant',
+    text: `你好，我是熊猫经营助手。你现在位于“${props.pageName}”，可以问我经营表现、利润变化、费用异常、SKU盈利、生产成本或改善建议。`
+  }]
+}
+
+async function togglePanel() {
+  showHint.value = false
+  try { localStorage.setItem(HINT_KEY, '1') } catch { /* storage may be unavailable */ }
+  panelOpen.value = !panelOpen.value
+  if (!panelOpen.value) return
+  initializeConversation()
+  await scrollChat()
+  questionInput.value?.focus()
+}
+
+function closePanel() {
+  panelOpen.value = false
+}
+
+function answerHtml(text) {
+  return renderMd(text || '')
+}
+
+async function scrollChat() {
+  await nextTick()
+  if (chatEl.value) chatEl.value.scrollTop = chatEl.value.scrollHeight
+}
+
+function stopAnswer() {
+  if (!busy.value || !requestController || stopping.value) return
+  stopping.value = true
+  requestController.abort()
+}
+
+function celebrate() {
+  window.clearTimeout(celebrateTimer)
+  poseIndex.value = 2
+  celebrateTimer = window.setTimeout(() => { poseIndex.value = 0 }, 5000)
+}
+
+async function askAssistant() {
+  const userQuestion = question.value.trim()
+  if (!userQuestion || busy.value) return
+  panelOpen.value = true
+  initializeConversation()
+  const controller = new AbortController()
+  requestController = controller
+  busy.value = true
+  stopping.value = false
+  error.value = ''
+  messages.value.push({ role: 'user', text: userQuestion })
+  question.value = ''
+  const answer = messages.value[messages.value.push({ role: 'assistant', text: '', model: '', streaming: true }) - 1]
+  await scrollChat()
+  const scopedQuestion = `当前页面：${props.pageName}。用户问题：${userQuestion}`
+  try {
+    await aiStream(scopedQuestion, props.period, props.company, null, {
+      onMeta: (meta) => { answer.model = meta.model || '' },
+      onDelta: async (text) => {
+        answer.text += text
+        await scrollChat()
+      },
+      signal: controller.signal
+    })
+    if (!answer.text) answer.text = '熊猫助手没有返回内容，请换个问题再试。'
+    celebrate()
+  } catch (requestError) {
+    if (controller.signal.aborted || requestError?.name === 'AbortError') {
+      answer.stopped = true
+      if (!answer.text) answer.text = '已停止本次分析，可以重新提问。'
+    } else {
+      error.value = '熊猫助手分析失败：' + (requestError?.response?.data?.detail || requestError?.response?.data?.message || requestError.message)
+      answer.text = error.value
+    }
+  } finally {
+    if (requestController === controller) requestController = null
+    answer.streaming = false
+    busy.value = false
+    stopping.value = false
+    await scrollChat()
+  }
+}
+
+function askPreset(value) {
+  if (busy.value) return
+  question.value = value
+  askAssistant()
+}
+
+function onResize() {
+  position.value = clampPosition(position.value)
+  savePosition()
+}
+
+function onKeydown(event) {
+  if (event.key === 'Escape' && panelOpen.value) closePanel()
+}
+
+onMounted(async () => {
+  await nextTick()
+  restorePosition()
+  try { showHint.value = localStorage.getItem(HINT_KEY) !== '1' } catch { showHint.value = true }
+  poseTimer = window.setInterval(() => {
+    if (!busy.value && !dragging.value) poseIndex.value = (poseIndex.value + 1) % poses.length
+  }, 6500)
+  hintTimer = window.setTimeout(() => { showHint.value = false }, 9000)
+  window.addEventListener('resize', onResize)
+  window.addEventListener('keydown', onKeydown)
+})
+
+onBeforeUnmount(() => {
+  requestController?.abort()
+  window.clearInterval(poseTimer)
+  window.clearTimeout(celebrateTimer)
+  window.clearTimeout(hintTimer)
+  window.removeEventListener('resize', onResize)
+  window.removeEventListener('keydown', onKeydown)
+})
+</script>
+
+<template>
+  <Teleport to="body">
+    <div class="panda-assistant-layer">
+      <div
+        ref="petEl"
+        class="panda-pet"
+        :class="{ dragging, busy }"
+        :style="petStyle"
+        role="button"
+        tabindex="0"
+        aria-label="打开熊猫经营助手，可拖动位置"
+        title="拖动熊猫调整位置，点击打开AI提问"
+        @pointerdown="startDrag"
+        @pointermove="moveDrag"
+        @pointerup="finishDrag"
+        @pointercancel="finishDrag($event, true)"
+        @keydown.enter.prevent="togglePanel"
+        @keydown.space.prevent="togglePanel"
+      >
+        <div v-if="showHint && !panelOpen" class="panda-tip">拖动我 · 点击提问</div>
+        <div class="panda-ground"></div>
+        <div class="panda-motion">
+          <Transition name="panda-pose" mode="out-in">
+            <img :key="currentPose" :src="currentPose" alt="熊猫经营助手" draggable="false" />
+          </Transition>
+        </div>
+        <span v-if="busy" class="panda-thinking"><i></i><i></i><i></i></span>
+      </div>
+
+      <Transition name="panda-panel">
+        <section v-if="panelOpen" class="panda-panel" role="dialog" aria-modal="false" aria-label="熊猫经营助手提问框">
+          <header class="panda-panel-head">
+            <div class="panda-panel-identity">
+              <img :src="pandaWave" alt="" />
+              <div>
+                <h3>熊猫经营助手</h3>
+                <p>{{ props.pageName }} · {{ periodLabel }} · {{ companyLabel }}</p>
+              </div>
+            </div>
+            <div class="panda-panel-actions">
+              <span v-if="busy" class="panda-status">{{ stopping ? '正在停止…' : '正在分析…' }}</span>
+              <button type="button" class="panda-close" aria-label="关闭提问框" @click="closePanel">×</button>
+            </div>
+          </header>
+
+          <div ref="chatEl" class="panda-chat">
+            <div v-for="(message, index) in messages" :key="index" class="panda-message" :class="message.role">
+              <div class="panda-message-avatar">
+                <img v-if="message.role === 'assistant'" :src="pandaWave" alt="" />
+                <span v-else>我</span>
+              </div>
+              <div class="panda-bubble">
+                <div v-if="message.role === 'assistant'" class="panda-answer" v-html="answerHtml(message.text || (message.streaming ? '正在分析…' : ''))"></div>
+                <div v-else>{{ message.text }}</div>
+                <small v-if="message.stopped">已停止 · 可继续提问</small>
+                <small v-else-if="message.model">{{ message.model }}</small>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="error" class="panda-error">{{ error }}</div>
+
+          <div class="panda-presets">
+            <button type="button" :disabled="busy" @click="askPreset('本期营业利润变化的主要原因是什么？')">利润变化</button>
+            <button type="button" :disabled="busy" @click="askPreset('当前页面有哪些异常需要重点关注？')">异常关注</button>
+            <button type="button" :disabled="busy" @click="askPreset('请给出本期经营改善建议。')">改善建议</button>
+          </div>
+
+          <div class="panda-input-row">
+            <input
+              ref="questionInput"
+              v-model="question"
+              :placeholder="busy ? '分析完成或停止后可继续提问…' : '输入经营问题，按 Enter 发送'"
+              @keyup.enter="askAssistant"
+            />
+            <button type="button" :class="{ stop: busy }" :disabled="busy ? stopping : !question.trim()" @click="busy ? stopAnswer() : askAssistant()">
+              {{ busy ? (stopping ? '停止中…' : '■ 停止') : '发送' }}
+            </button>
+          </div>
+        </section>
+      </Transition>
+    </div>
+  </Teleport>
+</template>
+
+<style scoped>
+.panda-assistant-layer{position:fixed;inset:0;z-index:1500;pointer-events:none;font-family:"Microsoft YaHei","微软雅黑",system-ui,sans-serif}
+.panda-pet{position:fixed;width:118px;height:118px;pointer-events:auto;touch-action:none;user-select:none;cursor:grab;outline:none;z-index:2;filter:drop-shadow(0 12px 14px rgba(18,43,77,.2));transition:filter .2s ease}
+.panda-pet:focus-visible{border-radius:34px;box-shadow:0 0 0 4px rgba(47,111,237,.24)}
+.panda-pet.dragging{cursor:grabbing;filter:drop-shadow(0 18px 18px rgba(18,43,77,.28))}
+.panda-motion{position:absolute;inset:0;display:grid;place-items:center;transform-origin:50% 88%;animation:panda-idle 3.2s ease-in-out infinite}
+.panda-pet.dragging .panda-motion{animation:none;transform:scale(1.04) rotate(-2deg)}
+.panda-pet.busy .panda-motion{animation:panda-think 1.5s ease-in-out infinite}
+.panda-motion img{width:100%;height:100%;object-fit:contain;display:block;pointer-events:none}
+.panda-ground{position:absolute;left:25%;right:25%;bottom:5px;height:13px;border-radius:50%;background:rgba(30,59,92,.14);filter:blur(5px);animation:panda-shadow 3.2s ease-in-out infinite}
+.panda-tip{position:absolute;right:88px;top:2px;min-width:142px;padding:9px 12px;border:1px solid #dbe8fb;border-radius:13px;background:rgba(255,255,255,.96);box-shadow:0 10px 28px rgba(39,84,145,.15);color:#244160;font-size:12px;font-weight:800;white-space:nowrap;animation:panda-tip-in .35s ease both}
+.panda-tip::after{content:"";position:absolute;right:-7px;top:23px;width:12px;height:12px;background:#fff;border-top:1px solid #dbe8fb;border-right:1px solid #dbe8fb;transform:rotate(45deg)}
+.panda-thinking{position:absolute;right:4px;top:4px;display:flex;gap:3px;padding:7px 8px;border-radius:14px;background:#fff;box-shadow:0 6px 18px rgba(35,80,140,.18)}
+.panda-thinking i{width:5px;height:5px;border-radius:50%;background:#2f6fed;animation:panda-dot 1s ease-in-out infinite}
+.panda-thinking i:nth-child(2){animation-delay:.15s}.panda-thinking i:nth-child(3){animation-delay:.3s}
+.panda-panel{position:fixed;right:24px;bottom:24px;width:min(440px,calc(100vw - 32px));max-height:min(680px,calc(100vh - 32px));display:flex;flex-direction:column;pointer-events:auto;overflow:hidden;border:1px solid rgba(185,207,239,.88);border-radius:22px;background:linear-gradient(180deg,#fff 0%,#f6faff 100%);box-shadow:0 24px 70px rgba(24,55,95,.24);z-index:4}
+.panda-panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid #e4edf9;background:linear-gradient(135deg,#f8fbff,#edf5ff)}
+.panda-panel-identity{display:flex;align-items:center;min-width:0;gap:10px}.panda-panel-identity>img{width:48px;height:48px;object-fit:contain}.panda-panel-identity div{min-width:0}
+.panda-panel-identity h3{margin:0;color:#172d4b;font-size:17px}.panda-panel-identity p{margin:3px 0 0;max-width:275px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#71839d;font-size:11px}
+.panda-panel-actions{display:flex;align-items:center;gap:8px}.panda-status{color:#2f6fed;font-size:11px;font-weight:800;white-space:nowrap}.panda-close{width:32px;height:32px;border:1px solid #dbe7f7;border-radius:10px;background:#fff;color:#647995;font-size:23px;line-height:1;cursor:pointer}.panda-close:hover{background:#edf5ff;color:#2f6fed}
+.panda-chat{min-height:250px;max-height:360px;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:12px;scrollbar-width:thin;scrollbar-color:#c9d9ef transparent}
+.panda-message{display:flex;align-items:flex-start;gap:8px}.panda-message.user{flex-direction:row-reverse}.panda-message-avatar{width:34px;height:34px;flex:0 0 34px;display:grid;place-items:center;border-radius:11px;background:#eaf3ff;color:#59718f;font-size:12px;font-weight:800;overflow:hidden}.panda-message-avatar img{width:36px;height:36px;object-fit:contain}
+.panda-bubble{max-width:calc(100% - 48px);padding:10px 12px;border:1px solid #e1eaf7;border-radius:14px;background:#fff;color:#253b58;font-size:13px;line-height:1.65;box-shadow:0 4px 14px rgba(39,84,145,.06)}.panda-message.user .panda-bubble{border-color:#2f6fed;background:#2f6fed;color:#fff}.panda-bubble small{display:block;margin-top:5px;color:#8394aa;font-size:10px}.panda-message.user .panda-bubble small{color:rgba(255,255,255,.72)}
+.panda-answer :deep(p){margin:0 0 7px}.panda-answer :deep(p:last-child){margin-bottom:0}.panda-answer :deep(ul),.panda-answer :deep(ol){margin:6px 0;padding-left:20px}.panda-answer :deep(strong){color:#153a6a}
+.panda-error{margin:0 16px 10px;padding:9px 11px;border-radius:10px;background:#fff1f3;color:#cc3651;font-size:12px}
+.panda-presets{display:flex;gap:7px;flex-wrap:wrap;padding:0 16px 10px}.panda-presets button{border:1px solid #cfe0f7;border-radius:999px;padding:7px 10px;background:#fff;color:#315579;font-size:11px;font-weight:700;cursor:pointer}.panda-presets button:hover{border-color:#8ebcff;background:#edf5ff;color:#1e5fc4}.panda-presets button:disabled{opacity:.55;cursor:not-allowed}
+.panda-input-row{display:grid;grid-template-columns:1fr 82px;gap:8px;padding:12px 16px 16px;border-top:1px solid #e5edf8;background:rgba(255,255,255,.82)}.panda-input-row input{min-width:0;border:1px solid #cfdef2;border-radius:12px;padding:10px 11px;background:#fff;color:#1b304d;font-size:13px;outline:none}.panda-input-row input:focus{border-color:#7db0f5;box-shadow:0 0 0 3px rgba(47,111,237,.12)}.panda-input-row button{border:0;border-radius:12px;background:linear-gradient(135deg,#2f6fed,#65a8ff);color:#fff;font-size:13px;font-weight:800;cursor:pointer;box-shadow:0 8px 18px rgba(47,111,237,.2)}.panda-input-row button.stop{border:1px solid #f2a7b2;background:#fff1f3;color:#d33550;box-shadow:none}.panda-input-row button:disabled{opacity:.55;cursor:not-allowed}
+.panda-pose-enter-active,.panda-pose-leave-active{transition:opacity .25s ease,transform .25s ease}.panda-pose-enter-from{opacity:0;transform:scale(.86) rotate(5deg)}.panda-pose-leave-to{opacity:0;transform:scale(.9) rotate(-5deg)}
+.panda-panel-enter-active,.panda-panel-leave-active{transition:opacity .22s ease,transform .28s cubic-bezier(.2,.8,.2,1)}.panda-panel-enter-from,.panda-panel-leave-to{opacity:0;transform:translateY(18px) scale(.96)}
+@keyframes panda-idle{0%,100%{transform:translateY(0) rotate(-1.5deg)}50%{transform:translateY(-7px) rotate(1.5deg)}}
+@keyframes panda-think{0%,100%{transform:translateY(0) rotate(-2deg)}50%{transform:translateY(-4px) rotate(2deg)}}
+@keyframes panda-shadow{0%,100%{transform:scaleX(1);opacity:.8}50%{transform:scaleX(.82);opacity:.5}}
+@keyframes panda-dot{0%,60%,100%{transform:translateY(0);opacity:.45}30%{transform:translateY(-3px);opacity:1}}
+@keyframes panda-tip-in{from{opacity:0;transform:translateX(8px) scale(.96)}to{opacity:1;transform:none}}
+@media(max-width:640px){.panda-pet{width:96px;height:96px}.panda-tip{right:76px;top:-4px}.panda-panel{left:10px;right:10px;bottom:10px;width:auto;max-height:calc(100vh - 20px);border-radius:18px}.panda-chat{min-height:220px;max-height:calc(100vh - 280px)}.panda-panel-identity p{max-width:190px}.panda-input-row{grid-template-columns:1fr 74px;padding:10px 12px 12px}.panda-presets{padding-left:12px;padding-right:12px}}
+@media(prefers-reduced-motion:reduce){.panda-motion,.panda-ground,.panda-thinking i{animation:none!important}.panda-pose-enter-active,.panda-pose-leave-active,.panda-panel-enter-active,.panda-panel-leave-active{transition:none!important}}
+</style>

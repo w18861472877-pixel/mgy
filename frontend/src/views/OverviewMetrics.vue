@@ -1,8 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
-import { aiStream, getOverview, fmtMoney, fmtNum, fmtPct, moneyUnit } from '../api'
-import { renderMd } from '../md'
+import { getOverview, fmtMoney, fmtNum, fmtPct, moneyUnit } from '../api'
 
 const props = defineProps({
   period: { type: String, default: 'all' },
@@ -18,15 +17,7 @@ const prevMonthData = ref(null)
 const prevYearData = ref(null)
 const loading = ref(false)
 const error = ref('')
-const aiOpen = ref(false)
-const aiBusy = ref(false)
-const aiError = ref('')
-const aiQuestion = ref('')
-const aiMessages = ref([])
-const aiChatEl = ref(null)
-const aiStopping = ref(false)
 const currentTime = ref(new Date())
-let aiRequestController = null
 let greetingTimer = null
 const expanded = ref({
   制造费用: false,
@@ -876,7 +867,6 @@ function render() {
 async function load() {
   loading.value = true
   error.value = ''
-  aiError.value = ''
   ytdData.value = null
   prevMonthData.value = null
   prevYearData.value = null
@@ -902,79 +892,6 @@ async function load() {
   }
 }
 
-function toggleAiPanel() {
-  aiOpen.value = !aiOpen.value
-  if (aiOpen.value && !aiMessages.value.length) {
-    aiMessages.value = [{
-      role: 'a',
-      text: `你好，我是小A。你可以问我关于${periodLabel.value}经营表现、利润变化、费用异常、产品线结构或改善建议的问题。`
-    }]
-  }
-  nextTick(scrollAiChat)
-}
-
-function aiMessageHtml(text) {
-  return renderMd(text || '')
-}
-
-async function scrollAiChat() {
-  await nextTick()
-  if (aiChatEl.value) aiChatEl.value.scrollTop = aiChatEl.value.scrollHeight
-}
-
-function stopSmallA() {
-  if (!aiBusy.value || !aiRequestController || aiStopping.value) return
-  aiStopping.value = true
-  aiRequestController.abort()
-}
-
-async function askSmallA() {
-  const question = aiQuestion.value.trim()
-  if (!question || aiBusy.value) return
-  aiOpen.value = true
-  if (aiBusy.value) return
-  const controller = new AbortController()
-  aiRequestController = controller
-  aiBusy.value = true
-  aiStopping.value = false
-  aiError.value = ''
-  aiMessages.value.push({ role: 'u', text: question })
-  aiQuestion.value = ''
-  const answer = aiMessages.value[aiMessages.value.push({ role: 'a', text: '', model: '', streaming: true }) - 1]
-  await scrollAiChat()
-  try {
-    await aiStream(question, props.period, props.company, null, {
-      onMeta: (meta) => { answer.model = meta.model || '' },
-      onDelta: async (text) => {
-        answer.text += text
-        await scrollAiChat()
-      },
-      signal: controller.signal
-    })
-    if (!answer.text) answer.text = '小A没有返回内容，请换个问题再试。'
-  } catch (e) {
-    if (controller.signal.aborted || e?.name === 'AbortError') {
-      answer.stopped = true
-      if (!answer.text) answer.text = '已停止本次分析，可以重新提问。'
-    } else {
-      aiError.value = '小A分析失败：' + (e?.response?.data?.detail || e?.response?.data?.message || e.message)
-      answer.text = aiError.value
-    }
-  } finally {
-    if (aiRequestController === controller) aiRequestController = null
-    answer.streaming = false
-    aiBusy.value = false
-    aiStopping.value = false
-    await scrollAiChat()
-  }
-}
-
-function askPreset(question) {
-  if (aiBusy.value) return
-  aiQuestion.value = question
-  askSmallA()
-}
-
 function onResize() {
   flowChart?.resize()
 }
@@ -987,7 +904,6 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  aiRequestController?.abort()
   if (greetingTimer) window.clearInterval(greetingTimer)
   window.removeEventListener('resize', onResize)
   flowChart?.dispose()
@@ -1017,9 +933,6 @@ watch(() => props.unit, render)
           <small>{{ todayLabel }}</small>
         </div>
       </div>
-      <button class="ai-action" :disabled="loading || !data" @click="toggleAiPanel">
-        {{ aiOpen ? '收起小A' : '问小A' }}
-      </button>
     </div>
 
     <div v-if="error" class="err">{{ error }}</div>
@@ -1033,47 +946,6 @@ watch(() => props.unit, render)
         <span v-if="data.salesQuality.costInvalidRows">成本快照缺失 {{ fmtNum(data.salesQuality.costInvalidRows) }} 行</span>
         <span v-if="data.salesQuality.standardCostUnmatchedRows">标准成本版本未匹配 {{ fmtNum(data.salesQuality.standardCostUnmatchedRows) }} 行</span>
       </div>
-      <section v-if="aiOpen" class="ai-panel card">
-        <div class="ai-panel-head">
-          <div>
-            <h3>小A经营分析</h3>
-            <span>{{ periodLabel }} · {{ props.company === 'all' ? '全部公司' : props.company }}</span>
-          </div>
-          <span v-if="aiBusy" class="ai-status">{{ aiStopping ? '正在停止...' : '分析中...' }}</span>
-        </div>
-
-        <div ref="aiChatEl" class="ai-chat">
-          <div v-for="(msg, index) in aiMessages" :key="index" class="ai-msg" :class="msg.role">
-            <div class="ai-avatar">{{ msg.role === 'a' ? '小A' : '我' }}</div>
-            <div class="ai-bubble">
-              <div v-if="msg.role === 'a'" class="ai-answer" v-html="aiMessageHtml(msg.text || (msg.streaming ? '正在分析...' : ''))"></div>
-              <div v-else>{{ msg.text }}</div>
-              <small v-if="msg.stopped">已停止 · 可在下方重新提问</small>
-              <small v-else-if="msg.model">{{ msg.model }}</small>
-            </div>
-          </div>
-        </div>
-
-        <div v-if="aiError" class="ai-error">{{ aiError }}</div>
-
-        <div class="ai-presets">
-          <button class="btn o sm" :disabled="aiBusy" @click="askPreset('本期营业利润变化的主要原因是什么？')">利润变化</button>
-          <button class="btn o sm" :disabled="aiBusy" @click="askPreset('营业利润前费用里有哪些异常项需要关注？')">费用异常</button>
-          <button class="btn o sm" :disabled="aiBusy" @click="askPreset('请给出本期经营改善建议。')">改善建议</button>
-        </div>
-
-        <div class="ai-input-row">
-          <input
-            v-model="aiQuestion"
-            :placeholder="aiBusy ? '可先输入下一条问题，停止后发送…' : '问小A，例如：本期毛利率为什么下降？'"
-            @keyup.enter="askSmallA"
-          />
-          <button class="btn" :class="aiBusy ? 'ai-stop' : 'p'" :disabled="aiBusy ? aiStopping : !aiQuestion.trim()" @click="aiBusy ? stopSmallA() : askSmallA()">
-            {{ aiBusy ? (aiStopping ? '停止中…' : '■ 停止') : '发送' }}
-          </button>
-        </div>
-      </section>
-
       <section class="summary-panel">
         <article v-for="card in summaryCards" :key="card.key" class="summary-stat">
           <div class="summary-head">
@@ -1240,42 +1112,13 @@ watch(() => props.unit, render)
 <style scoped>
 .overview-shell{display:flex;flex-direction:column;gap:18px}
 .sales-quality-note{display:flex;align-items:center;gap:9px;flex-wrap:wrap;padding:10px 13px;border:1px solid #ffd9a5;border-radius:12px;background:#fff8ed;color:#8a5a16;font-size:12px}.sales-quality-note b{color:#a05f00}.sales-quality-note span{padding-left:9px;border-left:1px solid #efc98f}
-.overview-head{display:grid;grid-template-columns:auto minmax(260px,1fr) auto;align-items:center;gap:28px}
+.overview-head{display:grid;grid-template-columns:auto minmax(260px,1fr);align-items:center;gap:28px}
 .overview-head h2{font-size:33px;line-height:1;color:#182b47;letter-spacing:-.02em}
 .overview-head p{margin-top:6px;color:#74859f;font-size:14px}
 .time-greeting{justify-self:start;display:flex;align-items:center;gap:12px;min-width:280px;padding:9px 18px 9px 12px;border:1px solid rgba(47,111,237,.12);border-radius:16px;background:linear-gradient(135deg,rgba(255,255,255,.86),rgba(234,243,255,.72));box-shadow:0 10px 24px rgba(47,111,237,.07)}
 .greeting-icon{display:flex;align-items:center;justify-content:center;width:38px;height:38px;border-radius:12px;background:linear-gradient(135deg,#e9f2ff,#d9e9ff);color:#2f6fed;font-size:21px;line-height:1;box-shadow:inset 0 0 0 1px rgba(47,111,237,.08)}
 .time-greeting strong{display:block;color:#284263;font-size:17px;line-height:1.25;font-weight:800;letter-spacing:.01em}
 .time-greeting small{display:block;margin-top:4px;color:#7b8da7;font-size:12px;line-height:1.2}
-.ai-action{border:1px solid rgba(47,111,237,.28);background:linear-gradient(135deg,#2f6fed,#65a8ff);color:#fff;border-radius:12px;padding:10px 16px;font-size:14px;font-weight:800;cursor:pointer;box-shadow:0 10px 22px rgba(47,111,237,.18);white-space:nowrap}
-.ai-action:disabled{opacity:.58;cursor:not-allowed;box-shadow:none}
-.ai-panel{padding:18px 20px;background:linear-gradient(180deg,#ffffff,#f7fbff)}
-.ai-panel-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px}
-.ai-panel-head h3{font-size:20px;color:#182b47;margin-bottom:4px}
-.ai-panel-head span{font-size:12px;color:#74859f}
-.ai-status{padding:5px 9px;border-radius:999px;background:#eaf3ff;color:#2f6fed;font-size:12px;font-weight:800}
-.ai-chat{height:260px;overflow:auto;padding:12px;border:1px solid #e5edf8;border-radius:14px;background:rgba(255,255,255,.72);display:flex;flex-direction:column;gap:12px}
-.ai-msg{display:flex;align-items:flex-start;gap:9px}
-.ai-msg.u{flex-direction:row-reverse}
-.ai-avatar{width:34px;height:34px;border-radius:10px;background:#eaf3ff;color:#2f6fed;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:800;flex-shrink:0}
-.ai-msg.u .ai-avatar{background:#f2f6fc;color:#74859f}
-.ai-bubble{max-width:min(760px,82%);padding:10px 12px;border-radius:14px;background:#fff;border:1px solid #e5edf8;color:#1b2b44;font-size:13px;line-height:1.75;box-shadow:0 8px 18px rgba(47,111,237,.05)}
-.ai-msg.u .ai-bubble{background:#2f6fed;color:#fff;border-color:#2f6fed}
-.ai-bubble small{display:block;margin-top:6px;color:#8c9bb0;font-size:11px}
-.ai-error{font-size:13px;line-height:1.8;color:#74859f;padding:8px 0}
-.ai-error{color:#ef4d63}
-.ai-answer{font-size:13px;line-height:1.85;color:#1b2b44}
-.ai-answer :deep(p){margin:8px 0}
-.ai-answer :deep(ul),.ai-answer :deep(ol){padding-left:20px;margin:8px 0}
-.ai-answer :deep(li){margin:4px 0}
-.ai-answer :deep(strong){color:#182b47}
-.ai-presets{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
-.ai-input-row{display:grid;grid-template-columns:1fr 88px;gap:10px;margin-top:10px}
-.ai-input-row input{width:100%;border:1px solid #dce8f8;border-radius:12px;padding:10px 12px;font-size:13px;color:#1b2b44;outline:none;background:#fff}
-.ai-input-row input:focus{border-color:#9bc2ff;box-shadow:0 0 0 3px rgba(47,111,237,.12)}
-.ai-input-row input:disabled{background:#f2f6fc;color:#8c9bb0}
-.ai-input-row .ai-stop{background:#fff1f2;border-color:#ef4d63;color:#d9364e}
-.ai-input-row .ai-stop:hover{background:#ffe5e8}
 .summary-panel{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:14px;margin-bottom:16px}
 .summary-stat{display:flex;flex-direction:column;justify-content:space-between;min-height:158px;padding:18px 18px 16px;border:1px solid #e5edf8;border-radius:22px;background:linear-gradient(180deg,#ffffff,#f7fbff);box-shadow:0 14px 30px rgba(47,111,237,.08)}
 .statement-panel,.flow-panel,.health-panel{background:#ffffff;border:1px solid #e5edf8;border-radius:22px;box-shadow:0 14px 30px rgba(47,111,237,.08)}
@@ -1367,10 +1210,6 @@ watch(() => props.unit, render)
 @media (max-width: 860px){
   .overview-head{grid-template-columns:1fr;align-items:start;gap:14px}
   .time-greeting{justify-self:stretch;min-width:0}
-  .ai-action{width:100%}
-  .ai-chat{height:320px}
-  .ai-bubble{max-width:86%}
-  .ai-input-row{grid-template-columns:1fr}
   .summary-panel{grid-template-columns:repeat(2,minmax(0,1fr))}
   .statement-head,.panel-head{flex-direction:column;align-items:flex-start}
   .health-hero{grid-template-columns:1fr;align-items:start}

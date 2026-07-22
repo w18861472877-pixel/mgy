@@ -72,6 +72,7 @@ public sealed class DataScopeGuard
                 if (path.StartsWithSegments("/api/detail")
                     || path.StartsWithSegments("/api/cashflow")
                     || path.StartsWithSegments("/api/sku-profitability")
+                    || path.StartsWithSegments("/api/sales-cost")
                     || path.StartsWithSegments("/api/ai"))
                 {
                     await Deny(context, policy, "DATA_SCOPE_DETAIL_FORBIDDEN", "当前账号仅可查看汇总数据。", "SUMMARY_ONLY");
@@ -162,7 +163,8 @@ public sealed class DataScopeGuard
         => path == "/api/overview"
            || path == "/api/cashflow"
            || path == "/api/cvp"
-           || path == "/api/sku-profitability";
+           || path.StartsWithSegments("/api/sku-profitability")
+           || path.StartsWithSegments("/api/sales-cost");
 
     static bool IsLegacyBudgetStatusEndpoint(PathString path)
     {

@@ -133,7 +133,23 @@ public sealed class AiInsightService
                    COALESCE(SUM(r.""材料成本""+r.""人工成本""+r.""加工费用""),0)::float8 AS Actual,
                    COALESCE(SUM(r.""生产入库""*c.""单位成本""),0)::float8 AS Standard
             FROM fact_finished_goods_receipt r
-            JOIN fact_standard_cost c ON r.""SKU2""=c.""SKU2""
+            JOIN LATERAL (
+                SELECT c.""单位成本""
+                FROM fact_standard_cost c
+                WHERE r.""SKU2""=c.""SKU2""
+                  AND COALESCE(c.""状态"",'启用')='启用'
+                  AND c.""生效日期""<=CASE
+                        WHEN r.""日期"" ~ '^\d{{8}}$' THEN to_date(r.""日期"",'YYYYMMDD')
+                        WHEN r.""日期"" ~ '^\d{{4}}-\d{{1,2}}-\d{{1,2}}' THEN to_date(substring(r.""日期"",1,10),'YYYY-MM-DD')
+                        WHEN r.""日期"" ~ '^\d{{4}}-\d{{1,2}}$' THEN to_date(r.""日期""||'-01','YYYY-MM-DD')
+                        ELSE NULL END
+                  AND (c.""失效日期"" IS NULL OR CASE
+                        WHEN r.""日期"" ~ '^\d{{8}}$' THEN to_date(r.""日期"",'YYYYMMDD')
+                        WHEN r.""日期"" ~ '^\d{{4}}-\d{{1,2}}-\d{{1,2}}' THEN to_date(substring(r.""日期"",1,10),'YYYY-MM-DD')
+                        WHEN r.""日期"" ~ '^\d{{4}}-\d{{1,2}}$' THEN to_date(r.""日期""||'-01','YYYY-MM-DD')
+                        ELSE NULL END<c.""失效日期"")
+                ORDER BY c.""生效日期"" DESC LIMIT 1
+            ) c ON true
             WHERE {PeriodFilter("日期", "r")}
             GROUP BY r.""SKU2""
             HAVING COALESCE(SUM(r.""生产入库""*c.""单位成本""),0) > 0

@@ -1026,6 +1026,13 @@ watch(() => props.unit, render)
     <div v-else-if="loading && !data" class="loading">正在加载...</div>
 
     <template v-else-if="data">
+      <div v-if="Number(data.salesQuality?.revenueInvalidRows || 0) || Number(data.salesQuality?.zeroRevenueRows || 0) || Number(data.salesQuality?.costInvalidRows || 0) || Number(data.salesQuality?.standardCostUnmatchedRows || 0)" class="sales-quality-note">
+        <b>销售盈利口径待核对</b>
+        <span v-if="data.salesQuality.revenueInvalidRows">未定价 {{ fmtNum(data.salesQuality.revenueInvalidRows) }} 行</span>
+        <span v-if="data.salesQuality.zeroRevenueRows">非零销量零收入 {{ fmtNum(data.salesQuality.zeroRevenueRows) }} 行</span>
+        <span v-if="data.salesQuality.costInvalidRows">成本快照缺失 {{ fmtNum(data.salesQuality.costInvalidRows) }} 行</span>
+        <span v-if="data.salesQuality.standardCostUnmatchedRows">标准成本版本未匹配 {{ fmtNum(data.salesQuality.standardCostUnmatchedRows) }} 行</span>
+      </div>
       <section v-if="aiOpen" class="ai-panel card">
         <div class="ai-panel-head">
           <div>
@@ -1232,6 +1239,7 @@ watch(() => props.unit, render)
 
 <style scoped>
 .overview-shell{display:flex;flex-direction:column;gap:18px}
+.sales-quality-note{display:flex;align-items:center;gap:9px;flex-wrap:wrap;padding:10px 13px;border:1px solid #ffd9a5;border-radius:12px;background:#fff8ed;color:#8a5a16;font-size:12px}.sales-quality-note b{color:#a05f00}.sales-quality-note span{padding-left:9px;border-left:1px solid #efc98f}
 .overview-head{display:grid;grid-template-columns:auto minmax(260px,1fr) auto;align-items:center;gap:28px}
 .overview-head h2{font-size:33px;line-height:1;color:#182b47;letter-spacing:-.02em}
 .overview-head p{margin-top:6px;color:#74859f;font-size:14px}

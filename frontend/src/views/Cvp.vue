@@ -43,6 +43,9 @@ watch(() => props.unit, render)
 <template>
   <div v-if="error" class="err">{{ error }}</div>
   <template v-if="d">
+    <div v-if="Number(d.salesQuality?.revenueInvalidRows || 0) || Number(d.salesQuality?.zeroRevenueRows || 0) || Number(d.salesQuality?.costInvalidRows || 0) || Number(d.salesQuality?.standardCostUnmatchedRows || 0)" class="err" style="margin-bottom:12px">
+      销售盈利口径待核对：未定价 {{ fmtNum(d.salesQuality?.revenueInvalidRows || 0) }} 行，非零销量零收入 {{ fmtNum(d.salesQuality?.zeroRevenueRows || 0) }} 行，成本快照缺失 {{ fmtNum(d.salesQuality?.costInvalidRows || 0) }} 行，标准成本版本未匹配 {{ fmtNum(d.salesQuality?.standardCostUnmatchedRows || 0) }} 行。
+    </div>
     <div class="kpis">
       <div class="kpi"><div class="lab">营业收入</div><div class="val">{{ money(d.revenue) }}<small>{{ unitLabel() }}</small></div><div class="sub">当前筛选口径</div></div>
       <div class="kpi"><div class="lab">变动成本</div><div class="val">{{ money(d.varCost) }}<small>{{ unitLabel() }}</small></div><div class="sub">销售四项成本 + 变动费用</div></div>

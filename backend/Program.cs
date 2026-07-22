@@ -199,6 +199,329 @@ using (var initDb = Db())
             imported_at timestamptz NOT NULL DEFAULT now())");
         await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_data_import_log_table_time ON app_data_import_log(table_name, imported_at DESC)");
         await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_data_import_log_hash ON app_data_import_log(table_name, file_sha256)");
+        // 销售价格历史与销售收入快照：真实收入优先，缺失时才按生效价格表自动补价。
+        await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS dim_product_price (
+            ""SKU"" text NOT NULL,
+            ""SKU2"" text,
+            ""公司"" text NOT NULL DEFAULT '全部',
+            ""未税单价"" numeric(18,6) NOT NULL CHECK (""未税单价"" >= 0),
+            ""生效日期"" date NOT NULL,
+            ""失效日期"" date,
+            ""价格版本"" text NOT NULL DEFAULT '',
+            ""状态"" text NOT NULL DEFAULT '启用',
+            ""备注"" text,
+            CONSTRAINT dim_product_price_pk PRIMARY KEY (""SKU"", ""公司"", ""生效日期""),
+            CONSTRAINT dim_product_price_date_ck CHECK (""失效日期"" IS NULL OR ""失效日期"" > ""生效日期"")
+        )");
+        await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_product_price_sku2_date ON dim_product_price(\"SKU2\",\"公司\",\"生效日期\" DESC)");
+        await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_product_price_active ON dim_product_price(\"SKU\",\"公司\",\"状态\",\"生效日期\" DESC)");
+        // 仅在升级旧库时将成品主数据中的历史价格一次性迁入价格历史；迁移后主数据不再保存价格。
+        var hasLegacyProductPrice = await initDb.ExecuteScalarAsync<bool>(@"
+            SELECT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema='public' AND table_name='dim_product' AND column_name='未税单价'
+            )");
+        if (hasLegacyProductPrice)
+            await initDb.ExecuteAsync(@"INSERT INTO dim_product_price(
+                    ""SKU"",""SKU2"",""公司"",""未税单价"",""生效日期"",""价格版本"",""状态"",""备注"")
+                SELECT btrim(""SKU""), NULLIF(btrim(""SKU2""),''), '全部', ""未税单价"", DATE '1900-01-01',
+                       'PRODUCT-INIT', '启用', '由成品SKU原未税单价迁移；正式启用后请维护实际生效日期'
+                FROM dim_product
+                WHERE COALESCE(btrim(""SKU""),'')<>'' AND ""未税单价"" IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM dim_product_price)
+                ON CONFLICT (""SKU"",""公司"",""生效日期"") DO NOTHING");
+        await initDb.ExecuteAsync(@"ALTER TABLE IF EXISTS dim_product
+            DROP COLUMN IF EXISTS ""未税单价"",
+            DROP COLUMN IF EXISTS ""易飞含税价""");
+        await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_sales ADD COLUMN IF NOT EXISTS \"收入来源\" text NOT NULL DEFAULT '历史导入'");
+        await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_sales ADD COLUMN IF NOT EXISTS \"价格版本\" text");
+        await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_sales ADD COLUMN IF NOT EXISTS \"价格匹配状态\" text NOT NULL DEFAULT '历史数据未追溯'");
+        // 标准成本按销售日期版本化；销售表继续保存四项成本快照，历史报表不随主数据改写。
+        await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_standard_cost ADD COLUMN IF NOT EXISTS \"生效日期\" date NOT NULL DEFAULT DATE '1900-01-01'");
+        await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_standard_cost ADD COLUMN IF NOT EXISTS \"失效日期\" date");
+        await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_standard_cost ADD COLUMN IF NOT EXISTS \"成本版本\" text NOT NULL DEFAULT 'STANDARD-INIT'");
+        await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_standard_cost ADD COLUMN IF NOT EXISTS \"状态\" text NOT NULL DEFAULT '启用'");
+        await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_standard_cost ADD COLUMN IF NOT EXISTS \"备注\" text");
+        await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_sales ADD COLUMN IF NOT EXISTS \"成本版本\" text");
+        await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_sales ADD COLUMN IF NOT EXISTS \"成本匹配状态\" text NOT NULL DEFAULT '历史数据未追溯'");
+        await initDb.ExecuteAsync(@"DO $$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='fact_standard_cost_date_ck') THEN
+                ALTER TABLE fact_standard_cost ADD CONSTRAINT fact_standard_cost_date_ck
+                    CHECK (""失效日期"" IS NULL OR ""失效日期"">""生效日期"");
+            END IF;
+        END $$");
+        await initDb.ExecuteAsync(@"CREATE UNIQUE INDEX IF NOT EXISTS idx_standard_cost_sku_date
+            ON fact_standard_cost(""SKU2"",""生效日期"") WHERE COALESCE(TRIM(""SKU2""),'')<>''");
+        await initDb.ExecuteAsync(@"CREATE INDEX IF NOT EXISTS idx_standard_cost_active
+            ON fact_standard_cost(""SKU2"",""状态"",""生效日期"" DESC)");
+        // 委外计价规则按委外进货品名匹配：空品名为工艺通用价，非空品名为品名专用价。
+        // 旧数据按单位自动识别为按重量；按件规则不再依赖子件重量表。
+        // 兼容上一版刚增加的“品号”字段：升级时原位改名，保留已经维护的值和字段顺序。
+        await initDb.ExecuteAsync(@"DO $$
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema='public' AND table_name='dim_outsourcing_price' AND column_name='品号'
+            ) AND NOT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema='public' AND table_name='dim_outsourcing_price' AND column_name='品名'
+            ) THEN
+                ALTER TABLE dim_outsourcing_price RENAME COLUMN ""品号"" TO ""品名"";
+            END IF;
+        END $$");
+        await initDb.ExecuteAsync(@"ALTER TABLE IF EXISTS dim_outsourcing_price
+            ADD COLUMN IF NOT EXISTS ""品名"" text,
+            ADD COLUMN IF NOT EXISTS ""计价方式"" text,
+            ADD COLUMN IF NOT EXISTS ""失效日期"" text,
+            ADD COLUMN IF NOT EXISTS ""价格版本"" text,
+            ADD COLUMN IF NOT EXISTS ""状态"" text,
+            ADD COLUMN IF NOT EXISTS ""备注"" text");
+        await initDb.ExecuteAsync(@"UPDATE dim_outsourcing_price
+            SET ""品名""=COALESCE(""品名"",''),
+                ""计价方式""=CASE
+                    WHEN COALESCE(btrim(""计价方式""),'')<>'' THEN btrim(""计价方式"")
+                    WHEN upper(replace(COALESCE(""单位"",''),' ','')) IN ('KG','公斤','千克','元/KG') THEN '按重量'
+                    WHEN upper(replace(COALESCE(""单位"",''),' ','')) IN ('件','PC','PCS','元/件') THEN '按件'
+                    ELSE '待配置' END,
+                ""价格版本""=COALESCE(NULLIF(btrim(""价格版本""),''),'OUTSOURCE-INIT'),
+                ""状态""=COALESCE(NULLIF(btrim(""状态""),''),'启用')");
+        await initDb.ExecuteAsync(@"ALTER TABLE dim_outsourcing_price
+            ALTER COLUMN ""品名"" SET DEFAULT '',
+            ALTER COLUMN ""计价方式"" SET DEFAULT '按重量', ALTER COLUMN ""计价方式"" SET NOT NULL,
+            ALTER COLUMN ""价格版本"" SET DEFAULT 'OUTSOURCE-INIT', ALTER COLUMN ""价格版本"" SET NOT NULL,
+            ALTER COLUMN ""状态"" SET DEFAULT '启用', ALTER COLUMN ""状态"" SET NOT NULL");
+        await initDb.ExecuteAsync(@"ALTER TABLE IF EXISTS dim_outsourcing_weight
+            ADD COLUMN IF NOT EXISTS ""品号"" text,
+            ADD COLUMN IF NOT EXISTS ""状态"" text,
+            ADD COLUMN IF NOT EXISTS ""备注"" text");
+        await initDb.ExecuteAsync(@"UPDATE dim_outsourcing_weight
+            SET ""品号""=COALESCE(""品号"",''),
+                ""状态""=COALESCE(NULLIF(btrim(""状态""),''),'启用')");
+        await initDb.ExecuteAsync(@"ALTER TABLE dim_outsourcing_weight
+            ALTER COLUMN ""品号"" SET DEFAULT '',
+            ALTER COLUMN ""状态"" SET DEFAULT '启用', ALTER COLUMN ""状态"" SET NOT NULL");
+        await initDb.ExecuteAsync(@"CREATE INDEX IF NOT EXISTS idx_outsourcing_price_match
+            ON dim_outsourcing_price(""工艺编号"",""委外供应商"",""品名"",""状态"")");
+        await initDb.ExecuteAsync(@"CREATE INDEX IF NOT EXISTS idx_outsourcing_weight_sku
+            ON dim_outsourcing_weight(""品号"",""状态"")");
+        await initDb.ExecuteAsync(@"CREATE INDEX IF NOT EXISTS idx_outsourcing_weight_name
+            ON dim_outsourcing_weight(""品名"",""状态"")");
+        await initDb.ExecuteAsync(@"CREATE OR REPLACE VIEW vw_outsourcing_payment_base AS
+            WITH receipt_base AS (
+                SELECT o.*,
+                       CASE
+                         WHEN o.""验收/退货日"" ~ '^\d{8}$' THEN to_date(o.""验收/退货日"",'YYYYMMDD')
+                         WHEN o.""验收/退货日"" ~ '^\d{4}-\d{1,2}-\d{1,2}' THEN to_date(substring(o.""验收/退货日"",1,10),'YYYY-MM-DD')
+                         WHEN o.""验收/退货日"" ~ '^\d{4}/\d{1,2}/\d{1,2}' THEN to_date(substring(o.""验收/退货日"",1,10),'YYYY/MM/DD')
+                         ELSE NULL END AS receipt_date
+                FROM fact_outsourcing_receipt o
+            ), process_names AS (
+                SELECT DISTINCT ON (""工艺编号"") ""工艺编号"",""项目名称""
+                FROM dim_outsourcing_price
+                WHERE COALESCE(NULLIF(btrim(""项目名称""),''),'')<>''
+                ORDER BY ""工艺编号"", to_date(""生效日期"",'YYYY-MM-DD') DESC
+            ), semi_cost AS (
+                SELECT ""元件品号"",MAX(""合计"")::float8 AS unit_cost
+                FROM fact_semi_finished_cost GROUP BY ""元件品号""
+            ), matched AS (
+                SELECT o.*,
+                       p.""项目名称"" AS matched_process_name,
+                       p.""单价""::float8 AS matched_price,
+                       p.""单位"" AS matched_price_unit,
+                       p.""计价方式"" AS matched_pricing_method,
+                       p.""生效日期"" AS matched_effective_date,
+                       p.""价格版本"" AS matched_price_version,
+                       p.""品名"" AS matched_price_sku,
+                       w.unit_weight,
+                       c.unit_cost AS scrap_unit_cost,
+                       pn.""项目名称"" AS latest_process_name,
+                       COALESCE(catalog.catalog_count,0) AS catalog_count,
+                       catalog.next_effective_date,
+                       CASE WHEN o.""异动别""='退货' THEN -1 ELSE 1 END AS direction
+                FROM receipt_base o
+                LEFT JOIN LATERAL (
+                    SELECT p.*
+                    FROM dim_outsourcing_price p
+                    WHERE p.""工艺编号""=o.""工艺""
+                      AND p.""委外供应商""=o.""委外供应商""
+                      AND COALESCE(p.""状态"",'启用')='启用'
+                      AND (COALESCE(btrim(p.""品名""),'')='' OR btrim(p.""品名"")=btrim(o.""品名""))
+                      AND o.receipt_date IS NOT NULL
+                      AND to_date(p.""生效日期"",'YYYY-MM-DD')<=o.receipt_date
+                      AND (COALESCE(btrim(p.""失效日期""),'')='' OR o.receipt_date<to_date(p.""失效日期"",'YYYY-MM-DD'))
+                    ORDER BY (COALESCE(btrim(p.""品名""),'')<>'') DESC,
+                             to_date(p.""生效日期"",'YYYY-MM-DD') DESC
+                    LIMIT 1
+                ) p ON true
+                LEFT JOIN LATERAL (
+                    SELECT w.""重量""::float8 AS unit_weight
+                    FROM dim_outsourcing_weight w
+                    WHERE COALESCE(w.""状态"",'启用')='启用'
+                      AND ((COALESCE(btrim(w.""品号""),'')<>'' AND btrim(w.""品号"")=btrim(o.""品号""))
+                        OR (COALESCE(btrim(w.""品号""),'')='' AND w.""品名""=o.""品名""))
+                    ORDER BY (COALESCE(btrim(w.""品号""),'')<>'') DESC
+                    LIMIT 1
+                ) w ON true
+                LEFT JOIN LATERAL (
+                    SELECT COUNT(*)::int AS catalog_count,
+                           MIN(to_date(cp.""生效日期"",'YYYY-MM-DD')) FILTER (
+                               WHERE o.receipt_date IS NOT NULL AND to_date(cp.""生效日期"",'YYYY-MM-DD')>o.receipt_date) AS next_effective_date
+                    FROM dim_outsourcing_price cp
+                    WHERE cp.""工艺编号""=o.""工艺""
+                      AND cp.""委外供应商""=o.""委外供应商""
+                      AND COALESCE(cp.""状态"",'启用')='启用'
+                      AND (COALESCE(btrim(cp.""品名""),'')='' OR btrim(cp.""品名"")=btrim(o.""品名""))
+                ) catalog ON true
+                LEFT JOIN process_names pn ON pn.""工艺编号""=o.""工艺""
+                LEFT JOIN semi_cost c ON c.""元件品号""=o.""品号""
+            ), normalized AS (
+                SELECT matched.*,
+                       COALESCE(NULLIF(btrim(matched_pricing_method),''),'按重量') AS pricing_method,
+                       COALESCE(NULLIF(btrim(matched_price_unit),''),CASE WHEN matched_pricing_method='按件' THEN '件' ELSE 'KG' END) AS pricing_unit,
+                       COALESCE(matched_price,""委外单价"",0)::float8 AS effective_price,
+                       COALESCE(NULLIF(""计价数量"",0),""验收/退货数量"",0)::float8 AS billing_qty,
+                       COALESCE(""验收/退货数量"",0)::float8 AS receipt_qty,
+                       matched_price IS NOT NULL AS price_matched
+                FROM matched
+            )
+            SELECT normalized.*,
+                   COALESCE(matched_process_name,latest_process_name,""工艺""::text) AS process_name,
+                   CASE WHEN matched_price IS NULL THEN '单据价兜底'
+                        WHEN COALESCE(btrim(matched_price_sku),'')<>'' THEN '品名专用价格'
+                        ELSE '工艺通用价格' END AS price_source,
+                   CASE WHEN pricing_method='按件' THEN billing_qty
+                        WHEN pricing_method='按重量' THEN COALESCE(unit_weight,0)*billing_qty
+                        ELSE 0 END::float8 AS charge_quantity,
+                   CASE WHEN pricing_method='按重量' THEN COALESCE(unit_weight,0)*billing_qty ELSE 0 END::float8 AS charge_weight,
+                   (pricing_method='按重量') AS weight_required,
+                   (pricing_method='按重量' AND unit_weight IS NULL) AS weight_missing,
+                   (pricing_method IN ('按重量','按件')) AS method_supported,
+                   (direction * CASE WHEN pricing_method='按件' THEN billing_qty
+                                     WHEN pricing_method='按重量' THEN COALESCE(unit_weight,0)*billing_qty
+                                     ELSE 0 END * effective_price)::float8 AS payable
+            FROM normalized");
+        // 经营概览、本量利和 SKU 盈利共用同一销售盈利底表。
+        // 收入优先保留销售事实快照，仅在快照为空时使用成交单价或销售日期有效价格补算；
+        // 四项成本始终使用销售事实中的版本快照，标准成本匹配仅用于完整性检查和追溯。
+        await initDb.ExecuteAsync(@"CREATE OR REPLACE VIEW vw_sales_profit_base AS
+            WITH sales_base AS (
+                SELECT s.*,
+                       CASE
+                           WHEN s.""订单时间"" ~ '^\d{8}$' THEN to_date(s.""订单时间"",'YYYYMMDD')
+                           WHEN s.""订单时间"" ~ '^\d{4}-\d{1,2}-\d{1,2}' THEN to_date(substring(s.""订单时间"",1,10),'YYYY-MM-DD')
+                           WHEN s.""订单时间"" ~ '^\d{4}/\d{1,2}/\d{1,2}' THEN to_date(substring(s.""订单时间"",1,10),'YYYY/MM/DD')
+                           WHEN s.""订单时间"" ~ '^\d{4}-\d{1,2}$' THEN to_date(s.""订单时间""||'-01','YYYY-MM-DD')
+                           ELSE NULL
+                       END AS sale_date
+                FROM fact_sales s
+            ), matched AS (
+                SELECT b.*,
+                       COALESCE(px.unit_price,p2.unit_price) AS baseline_price,
+                       COALESCE(px.price_version,p2.price_version) AS baseline_price_version,
+                       CASE WHEN px.unit_price IS NOT NULL THEN 'SKU'
+                            WHEN p2.unit_price IS NOT NULL THEN 'SKU2'
+                            ELSE NULL END AS baseline_match_level,
+                       std.cost_version AS matched_standard_cost_version
+                FROM sales_base b
+                LEFT JOIN LATERAL (
+                    SELECT p.""未税单价""::numeric AS unit_price,
+                           COALESCE(p.""价格版本"",'') AS price_version
+                    FROM dim_product_price p
+                    WHERE p.""SKU""=b.""SKU""
+                      AND p.""公司"" IN (b.""公司"",'全部','all')
+                      AND COALESCE(p.""状态"",'启用')='启用'
+                      AND b.sale_date IS NOT NULL
+                      AND p.""生效日期""<=b.sale_date
+                      AND (p.""失效日期"" IS NULL OR b.sale_date<p.""失效日期"")
+                    ORDER BY CASE WHEN p.""公司""=b.""公司"" THEN 0 ELSE 1 END,
+                             p.""生效日期"" DESC
+                    LIMIT 1
+                ) px ON true
+                LEFT JOIN LATERAL (
+                    SELECT p.""未税单价""::numeric AS unit_price,
+                           COALESCE(p.""价格版本"",'') AS price_version
+                    FROM dim_product_price p
+                    WHERE px.unit_price IS NULL
+                      AND COALESCE(NULLIF(btrim(b.""SKU2""),''),'')<>''
+                      AND p.""SKU2""=b.""SKU2""
+                      AND p.""公司"" IN (b.""公司"",'全部','all')
+                      AND COALESCE(p.""状态"",'启用')='启用'
+                      AND b.sale_date IS NOT NULL
+                      AND p.""生效日期""<=b.sale_date
+                      AND (p.""失效日期"" IS NULL OR b.sale_date<p.""失效日期"")
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM dim_product_price q
+                          WHERE q.""SKU2""=b.""SKU2""
+                            AND q.""公司"" IN (b.""公司"",'全部','all')
+                            AND COALESCE(q.""状态"",'启用')='启用'
+                            AND q.""生效日期""<=b.sale_date
+                            AND (q.""失效日期"" IS NULL OR b.sale_date<q.""失效日期"")
+                            AND q.""未税单价""<>p.""未税单价"")
+                    ORDER BY CASE WHEN p.""公司""=b.""公司"" THEN 0 ELSE 1 END,
+                             p.""生效日期"" DESC
+                    LIMIT 1
+                ) p2 ON true
+                LEFT JOIN LATERAL (
+                    SELECT COALESCE(c.""成本版本"",'') AS cost_version
+                    FROM fact_standard_cost c
+                    WHERE c.""SKU2""=b.""SKU2""
+                      AND COALESCE(c.""状态"",'启用')='启用'
+                      AND b.sale_date IS NOT NULL
+                      AND c.""生效日期""<=b.sale_date
+                      AND (c.""失效日期"" IS NULL OR b.sale_date<c.""失效日期"")
+                    ORDER BY c.""生效日期"" DESC
+                    LIMIT 1
+                ) std ON true
+            )
+            SELECT
+                ""订单时间"",""SKU"",""SKU2"",""产品类别"",""公司"",""数量"",
+                ""原单价"",""折扣"",""销售单价"",""销售价格"",
+                ""直接材料"",""委外加工"",""机加人工"",""包装人工"",
+                ""收入来源"",""价格版本"",""价格匹配状态"",""成本版本"",""成本匹配状态"",
+                sale_date AS ""销售日期"",
+                CASE WHEN ""销售价格"" IS NOT NULL THEN ""销售价格""
+                     WHEN ""销售单价"" IS NOT NULL AND ""数量"" IS NOT NULL THEN ""销售单价""*""数量""
+                     WHEN baseline_price IS NOT NULL AND ""数量"" IS NOT NULL THEN baseline_price*""数量""
+                     ELSE NULL END AS ""有效销售收入"",
+                CASE WHEN ""销售价格"" IS NOT NULL AND COALESCE(""数量"",0)<>0 THEN ""销售价格""/""数量""
+                     WHEN ""销售价格"" IS NOT NULL THEN COALESCE(""销售单价"",0)
+                     WHEN ""销售单价"" IS NOT NULL THEN ""销售单价""
+                     ELSE baseline_price END AS ""有效销售单价"",
+                CASE WHEN ""销售价格"" IS NOT NULL THEN COALESCE(NULLIF(btrim(""收入来源""),''),'历史导入')
+                     WHEN ""销售单价"" IS NOT NULL AND ""数量"" IS NOT NULL THEN '成交单价运行时补算'
+                     WHEN baseline_price IS NOT NULL AND ""数量"" IS NOT NULL THEN '价格表运行时补算'
+                     ELSE '未定价' END AS ""有效收入来源"",
+                CASE WHEN ""销售价格"" IS NOT NULL AND COALESCE(""数量"",0)<>0 AND ""销售价格""=0 THEN '零收入待核对'
+                     WHEN ""销售价格"" IS NOT NULL THEN '有效收入快照'
+                     WHEN ""销售单价"" IS NOT NULL AND ""数量"" IS NOT NULL THEN '成交单价运行时补算'
+                     WHEN baseline_price IS NOT NULL AND ""数量"" IS NOT NULL THEN '价格表运行时补算'
+                     ELSE '未定价' END AS ""收入计算状态"",
+                baseline_price AS ""收入基准价格"",
+                baseline_price_version AS ""收入价格版本"",
+                COALESCE(baseline_match_level,'未匹配') AS ""收入价格匹配层级"",
+                ""直接材料"" AS ""利润直接材料"",
+                ""委外加工"" AS ""利润委外加工"",
+                ""机加人工"" AS ""利润机加人工"",
+                ""包装人工"" AS ""利润包装人工"",
+                CASE WHEN ""直接材料"" IS NULL OR ""委外加工"" IS NULL OR ""机加人工"" IS NULL OR ""包装人工"" IS NULL
+                     THEN NULL ELSE ""直接材料""+""委外加工""+""机加人工""+""包装人工"" END AS ""利润直接成本"",
+                CASE WHEN ""直接材料"" IS NULL OR ""委外加工"" IS NULL OR ""机加人工"" IS NULL OR ""包装人工"" IS NULL
+                     THEN '成本快照缺失' ELSE '有效成本快照' END AS ""成本快照状态"",
+                matched_standard_cost_version AS ""匹配标准成本版本"",
+                CASE WHEN matched_standard_cost_version IS NULL THEN '未匹配标准成本' ELSE '已匹配标准成本' END AS ""标准成本匹配状态""
+            FROM matched");
+        await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS app_sales_cost_recalculation_log (
+            id bigserial PRIMARY KEY,
+            period text NOT NULL,
+            company text NOT NULL,
+            matched_rows bigint NOT NULL DEFAULT 0,
+            unmatched_rows bigint NOT NULL DEFAULT 0,
+            previous_cost numeric NOT NULL DEFAULT 0,
+            recalculated_cost numeric NOT NULL DEFAULT 0,
+            performed_by text NOT NULL DEFAULT '',
+            backup_file text NOT NULL DEFAULT '',
+            performed_at timestamptz NOT NULL DEFAULT now())");
         // 新版库龄导入模板在首列提供盘点日期；保留为文本以兼容 YYYY-M-D 与 YYYY-MM-DD。
         await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_inventory_aging ADD COLUMN IF NOT EXISTS \"日期\" text");
         // 薪资用工性质用于区分正式员工、劳务派遣等来源；历史数据按正式员工兼容。
@@ -338,7 +661,7 @@ static string NormCompany(string? c) => string.IsNullOrWhiteSpace(c) || c == "al
 static string CompanyAnd(string company, string col = "公司")
     => company == "all" ? "" : $" AND \"{col}\"='{company.Replace("'", "''")}'";
 
-app.MapGet("/", () => Results.Ok(new { ok = true, service = "FinanceApi v0.6.1" }));
+app.MapGet("/", () => Results.Ok(new { ok = true, service = "FinanceApi v0.7.0" }));
 app.MapGet("/api/health", async () =>
 {
     try { using var db = Db(); await db.ExecuteScalarAsync<int>("SELECT 1"); return Results.Ok(new { db = "ok" }); }
@@ -373,7 +696,11 @@ app.MapGet("/api/overview/companies", async () =>
 
 static string QuoteIdent(string ident) => "\"" + (ident ?? "").Replace("\"", "\"\"") + "\"";
 static string CashAmount(string col) => $"NULLIF(regexp_replace(COALESCE({QuoteIdent(col)}::text,''), ',', '', 'g'), '')::numeric";
-static string NormalizeCsvColumnName(string name) => Regex.Replace((name ?? "").Trim().TrimStart('\uFEFF'), @"[\s*＊]+", "");
+static string NormalizeCsvColumnName(string name)
+{
+    var normalized = Regex.Replace((name ?? "").Trim().TrimStart('\uFEFF'), @"[\s*＊]+", "");
+    return Regex.Replace(normalized, @"(?:（[hH]）|\([hH]\))$", "");
+}
 static string NormalizeLaborAllocationWorkbookColumnName(string name) =>
     NormalizeCsvColumnName(name).Replace("（自动）", "", StringComparison.Ordinal).Replace("(自动)", "", StringComparison.Ordinal);
 static string NormalizeEmploymentType(string? value)
@@ -602,6 +929,11 @@ static List<string>? ResolveCsvImportColumns(string table, IReadOnlyList<string>
         "fact_inventory_aging" => new HashSet<string>(["日期"], StringComparer.Ordinal),
         "fact_payroll" => new HashSet<string>(["用工性质"], StringComparer.Ordinal),
         "fact_labor_allocation" => new HashSet<string>(["用工性质", "SKU/工单/样品项目", "备注", "来源单据", "录入人", "更新时间"], StringComparer.Ordinal),
+        "fact_sales" => new HashSet<string>(["原单价", "折扣", "销售单价", "销售价格", "直接材料", "委外加工", "机加人工", "包装人工", "收入来源", "价格版本", "价格匹配状态", "成本版本", "成本匹配状态"], StringComparer.Ordinal),
+        "fact_standard_cost" => new HashSet<string>(["人工", "单位成本", "生效日期", "失效日期", "成本版本", "状态", "备注"], StringComparer.Ordinal),
+        "dim_product_price" => new HashSet<string>(["SKU2", "公司", "失效日期", "价格版本", "状态", "备注"], StringComparer.Ordinal),
+        "dim_outsourcing_price" => new HashSet<string>(["品名", "计价方式", "失效日期", "价格版本", "状态", "备注"], StringComparer.Ordinal),
+        "dim_outsourcing_weight" => new HashSet<string>(["品号", "状态", "备注"], StringComparer.Ordinal),
         _ => new HashSet<string>(StringComparer.Ordinal)
     };
     var targetByNormalized = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -621,6 +953,55 @@ static List<string>? ResolveCsvImportColumns(string table, IReadOnlyList<string>
         .Select(NormalizeCsvColumnName)
         .Any(column => !optionalColumns.Contains(column) && !supplied.Contains(column));
     return missingRequired ? null : resolved;
+}
+static string NormalizeOutsourcingPriceCsvForImport(string csvText, out bool normalized)
+{
+    normalized = false;
+    var records = ParseCsvRecords(csvText).ToList();
+    if (records.Count == 0) return csvText;
+    var headers = records[0].Select(value => value.Trim().TrimStart('\uFEFF')).ToList();
+    var itemCodeIndex = headers.FindIndex(value => NormalizeCsvColumnName(value) == NormalizeCsvColumnName("品号"));
+    var itemNameIndex = headers.FindIndex(value => NormalizeCsvColumnName(value) == NormalizeCsvColumnName("品名"));
+    if (itemCodeIndex >= 0 && itemNameIndex < 0)
+    {
+        // 兼容上一版短期使用过的模板；该列的值从现在起按委外进货“品名”解释。
+        headers[itemCodeIndex] = "品名";
+        normalized = true;
+    }
+    var unitIndex = headers.FindIndex(value => NormalizeCsvColumnName(value) == NormalizeCsvColumnName("单位"));
+    var methodIndex = headers.FindIndex(value => NormalizeCsvColumnName(value) == NormalizeCsvColumnName("计价方式"));
+    if (methodIndex < 0)
+    {
+        headers.Add("计价方式");
+        methodIndex = headers.Count - 1;
+        normalized = true;
+    }
+    for (var rowIndex = 1; rowIndex < records.Count; rowIndex++)
+    {
+        var row = records[rowIndex];
+        while (row.Count < headers.Count) row.Add("");
+        var method = row[methodIndex].Trim();
+        if (method is "重量" or "按KG" or "按公斤") method = "按重量";
+        else if (method is "单个" or "按个" or "按个数" or "按数量") method = "按件";
+        if (string.IsNullOrWhiteSpace(method))
+        {
+            var unit = unitIndex >= 0 ? row[unitIndex].Trim().Replace(" ", "").ToUpperInvariant() : "";
+            method = unit is "KG" or "公斤" or "千克" or "元/KG" ? "按重量"
+                : unit is "件" or "PC" or "PCS" or "元/件" ? "按件"
+                : "待配置";
+        }
+        if (row[methodIndex] != method) normalized = true;
+        row[methodIndex] = method;
+    }
+    var output = new StringBuilder();
+    output.AppendLine(string.Join(',', headers.Select(CsvCell)));
+    foreach (var row in records.Skip(1))
+    {
+        while (row.Count < headers.Count) row.Add("");
+        if (row.All(string.IsNullOrWhiteSpace)) continue;
+        output.AppendLine(string.Join(',', row.Take(headers.Count).Select(CsvCell)));
+    }
+    return output.ToString();
 }
 static string DecodeCsvBytes(byte[] bytes)
 {
@@ -685,6 +1066,685 @@ static IEnumerable<List<string>> ParseCsvRecords(string text)
         yield return row;
     }
 }
+static IReadOnlyList<string> DimProductImportColumns() =>
+[
+    "SKU", "SKU2", "品号", "中文名", "产品类别"
+];
+static IReadOnlyList<string> LegacyDimProductImportColumns() =>
+[
+    "SKU", "SKU2", "品号", "中文名", "未税单价", "易飞含税价", "产品类别"
+];
+static string DecodeLooseCsvCell(string value)
+{
+    var text = value ?? "";
+    return text.Length >= 2 && text[0] == '"' && text[^1] == '"'
+        ? text[1..^1].Replace("\"\"", "\"")
+        : text;
+}
+static bool IsDimProductPriceCell(string value)
+{
+    var text = DecodeLooseCsvCell(value).Trim();
+    return string.IsNullOrEmpty(text)
+        || decimal.TryParse(text, NumberStyles.Number, CultureInfo.InvariantCulture, out _);
+}
+static bool IsLooseCsvFieldComplete(string value)
+{
+    var text = (value ?? "").Trim();
+    return !text.StartsWith('"') || text.Length >= 2 && text.EndsWith('"');
+}
+static bool IsDimProductRecordStart(string line)
+{
+    var parts = line.Split(',');
+    return parts.Length >= 4 && parts.Take(2).All(value =>
+    {
+        var cell = DecodeLooseCsvCell(value).Trim();
+        return cell.Length > 0 && !cell.Any(char.IsWhiteSpace) && !cell.Contains('"');
+    });
+}
+static IEnumerable<(int Line, List<string> Cells)> ParseLooseDimProductRecords(string text)
+{
+    var lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+    var firstContentLine = Array.FindIndex(lines, line => !string.IsNullOrWhiteSpace(line));
+    if (firstContentLine < 0) yield break;
+    yield return (firstContentLine + 1, lines[firstContentLine].Split(',').ToList());
+
+    var buffer = new StringBuilder();
+    var rowStart = firstContentLine + 2;
+    for (var index = firstContentLine + 1; index < lines.Length; index++)
+    {
+        var physicalLine = lines[index];
+        if (buffer.Length == 0 && string.IsNullOrWhiteSpace(physicalLine)) continue;
+        if (buffer.Length > 0 && !string.IsNullOrWhiteSpace(physicalLine) && IsDimProductRecordStart(physicalLine))
+            throw new InvalidDataException($"成品 SKU CSV 第 {rowStart} 行记录缺少有效的价格尾列，无法在第 {index + 1} 行新 SKU 前闭合");
+        if (buffer.Length == 0) rowStart = index + 1;
+        else buffer.Append('\n');
+        buffer.Append(physicalLine);
+
+        var parts = buffer.ToString().Split(',').ToList();
+        if (parts.Count >= LegacyDimProductImportColumns().Count
+            && parts.Take(2).All(value => !string.IsNullOrWhiteSpace(DecodeLooseCsvCell(value)))
+            && IsDimProductPriceCell(parts[^3])
+            && IsDimProductPriceCell(parts[^2])
+            && IsLooseCsvFieldComplete(parts[^1]))
+        {
+            yield return (rowStart, parts);
+            buffer.Clear();
+        }
+    }
+    if (!string.IsNullOrWhiteSpace(buffer.ToString()))
+        throw new InvalidDataException($"成品 SKU CSV 第 {rowStart} 行记录缺少有效的价格尾列，文件末尾无法闭合");
+}
+static string NormalizeDimProductCsvForImport(string csvText, out bool normalized)
+{
+    var expectedColumns = DimProductImportColumns();
+    var legacyColumns = LegacyDimProductImportColumns();
+    try
+    {
+        var records = ParseCsvRecords(csvText).ToList();
+        if (records.Count > 0 && records.All(row => row.Count == expectedColumns.Count))
+        {
+            normalized = false;
+            return csvText;
+        }
+        if (records.Count > 0 && records.All(row => row.Count == legacyColumns.Count)
+            && records[0].Select(NormalizeCsvColumnName)
+                .SequenceEqual(legacyColumns.Select(NormalizeCsvColumnName), StringComparer.Ordinal))
+        {
+            var converted = new StringBuilder();
+            converted.AppendLine(string.Join(',', expectedColumns.Select(CsvCell)));
+            foreach (var row in records.Skip(1))
+                converted.AppendLine(string.Join(',', new[] { row[0], row[1], row[2], row[3], row[6] }.Select(CsvCell)));
+            normalized = true;
+            return converted.ToString();
+        }
+    }
+    catch (InvalidDataException)
+    {
+        // WPS may save inch marks as bare quotes, causing a strict CSV parser to merge later rows.
+    }
+
+    var looseRecords = ParseLooseDimProductRecords(csvText)
+        .Where(record => record.Cells.Any(cell => !string.IsNullOrWhiteSpace(cell)))
+        .ToList();
+    if (looseRecords.Count == 0) throw new InvalidDataException("成品 SKU CSV 内容为空");
+    var actualHeader = looseRecords[0].Cells
+        .Select(DecodeLooseCsvCell)
+        .Select((value, index) => index == 0 ? value.TrimStart('\uFEFF') : value)
+        .Select(NormalizeCsvColumnName)
+        .ToList();
+    if (!actualHeader.SequenceEqual(legacyColumns.Select(NormalizeCsvColumnName), StringComparer.Ordinal))
+        throw new InvalidDataException("成品 SKU CSV 表头应为：" + string.Join('、', expectedColumns) + "；旧版 7 列文件仍可兼容导入，但其中价格列会忽略，请另行维护成品销售价格历史");
+
+    var output = new StringBuilder();
+    output.AppendLine(string.Join(',', expectedColumns.Select(CsvCell)));
+    var dataRows = 0;
+    foreach (var record in looseRecords.Skip(1))
+    {
+        var parts = record.Cells;
+        if (parts.Count < legacyColumns.Count)
+            throw new InvalidDataException($"成品 SKU CSV 第 {record.Line} 行只有 {parts.Count} 列，无法恢复旧版 {legacyColumns.Count} 列记录");
+
+        var row = new List<string>(expectedColumns.Count)
+        {
+            DecodeLooseCsvCell(parts[0]),
+            DecodeLooseCsvCell(parts[1]),
+            DecodeLooseCsvCell(parts[2]),
+            DecodeLooseCsvCell(string.Join(',', parts.Skip(3).Take(parts.Count - 6))),
+            DecodeLooseCsvCell(parts[^1])
+        };
+        output.AppendLine(string.Join(',', row.Select(CsvCell)));
+        dataRows++;
+    }
+    if (dataRows == 0) throw new InvalidDataException("成品 SKU CSV 没有数据行");
+    normalized = true;
+    return output.ToString();
+}
+static bool TryParseSalesDate(string? value, out DateTime date)
+{
+    var text = (value ?? "").Trim();
+    string[] formats = ["yyyy-MM-dd", "yyyy-M-d", "yyyy/MM/dd", "yyyy/M/d", "yyyyMMdd", "yyyy-MM"];
+    if (DateTime.TryParseExact(text, formats, CultureInfo.InvariantCulture,
+            DateTimeStyles.AllowWhiteSpaces, out date))
+        return true;
+    return DateTime.TryParse(text, CultureInfo.GetCultureInfo("zh-CN"), DateTimeStyles.AllowWhiteSpaces, out date);
+}
+static decimal? ParseSalesDecimal(string? value, string column, int rowNumber)
+{
+    var text = (value ?? "").Trim();
+    if (string.IsNullOrEmpty(text)) return null;
+    text = text.Replace(",", "", StringComparison.Ordinal);
+    if (decimal.TryParse(text, NumberStyles.Number | NumberStyles.AllowLeadingSign,
+            CultureInfo.InvariantCulture, out var number))
+        return number;
+    throw new InvalidDataException($"销售明细第 {rowNumber} 行“{column}”不是有效数字：{value}");
+}
+static string SalesDecimal(decimal? value)
+    => value.HasValue ? value.Value.ToString("0.################", CultureInfo.InvariantCulture) : "";
+static ProductPriceRow? MatchProductPrice(
+    IReadOnlyList<ProductPriceRow> prices, string sku, string sku2, string company, DateTime orderDate)
+{
+    static bool Active(ProductPriceRow row, DateTime date) =>
+        row.EffectiveFrom.Date <= date.Date && (!row.EffectiveTo.HasValue || date.Date < row.EffectiveTo.Value.Date);
+    static int CompanyRank(ProductPriceRow row, string company) =>
+        string.Equals(row.Company, company, StringComparison.OrdinalIgnoreCase) ? 0
+        : row.Company is "全部" or "all" ? 1 : 2;
+
+    var exact = prices
+        .Where(row => string.Equals(row.Sku, sku, StringComparison.OrdinalIgnoreCase) && Active(row, orderDate))
+        .Where(row => CompanyRank(row, company) < 2)
+        .OrderBy(row => CompanyRank(row, company))
+        .ThenByDescending(row => row.EffectiveFrom)
+        .FirstOrDefault();
+    if (exact != null) return exact with { MatchLevel = "SKU" };
+
+    var fallback = prices
+        .Where(row => !string.IsNullOrWhiteSpace(sku2)
+            && string.Equals(row.Sku2, sku2, StringComparison.OrdinalIgnoreCase) && Active(row, orderDate))
+        .Where(row => CompanyRank(row, company) < 2)
+        .OrderBy(row => CompanyRank(row, company))
+        .ThenByDescending(row => row.EffectiveFrom)
+        .ToList();
+    if (fallback.Count == 0) return null;
+    var bestCompanyRank = CompanyRank(fallback[0], company);
+    var candidates = fallback
+        .Where(row => CompanyRank(row, company) == bestCompanyRank)
+        .GroupBy(row => row.Sku, StringComparer.OrdinalIgnoreCase)
+        .Select(group => group.OrderByDescending(row => row.EffectiveFrom).First())
+        .ToList();
+    return candidates.Select(row => row.UnitPrice).Distinct().Count() == 1
+        ? candidates.OrderByDescending(row => row.EffectiveFrom).First() with { MatchLevel = "SKU2" }
+        : null;
+}
+static StandardCostRow? MatchStandardCost(
+    IReadOnlyList<StandardCostRow> costs, string sku2, DateTime orderDate)
+    => costs
+        .Where(row => string.Equals(row.Sku2, sku2, StringComparison.OrdinalIgnoreCase)
+            && row.EffectiveFrom.Date <= orderDate.Date
+            && (!row.EffectiveTo.HasValue || orderDate.Date < row.EffectiveTo.Value.Date))
+        .OrderByDescending(row => row.EffectiveFrom)
+        .FirstOrDefault();
+static string SalesOrderDateSql(string alias) => $@"CASE
+    WHEN {alias}.""订单时间"" ~ '^\d{{8}}$' THEN to_date({alias}.""订单时间"",'YYYYMMDD')
+    WHEN {alias}.""订单时间"" ~ '^\d{{4}}-\d{{1,2}}-\d{{1,2}}' THEN to_date(substring({alias}.""订单时间"",1,10),'YYYY-MM-DD')
+    WHEN {alias}.""订单时间"" ~ '^\d{{4}}/\d{{1,2}}/\d{{1,2}}' THEN to_date(substring({alias}.""订单时间"",1,10),'YYYY/MM/DD')
+    WHEN {alias}.""订单时间"" ~ '^\d{{4}}-\d{{1,2}}$' THEN to_date({alias}.""订单时间""||'-01','YYYY-MM-DD')
+    ELSE NULL END";
+static string ProductionReceiptDateSql(string alias) => $@"CASE
+    WHEN {alias}.""日期"" ~ '^\d{{8}}$' THEN to_date({alias}.""日期"",'YYYYMMDD')
+    WHEN {alias}.""日期"" ~ '^\d{{4}}-\d{{1,2}}-\d{{1,2}}' THEN to_date(substring({alias}.""日期"",1,10),'YYYY-MM-DD')
+    WHEN {alias}.""日期"" ~ '^\d{{4}}/\d{{1,2}}/\d{{1,2}}' THEN to_date(substring({alias}.""日期"",1,10),'YYYY/MM/DD')
+    WHEN {alias}.""日期"" ~ '^\d{{4}}-\d{{1,2}}$' THEN to_date({alias}.""日期""||'-01','YYYY-MM-DD')
+    ELSE NULL END";
+static string ProductionPriceMatchCtes(string receiptFilter) => $@"
+    product_prices AS (
+        SELECT btrim(p.""SKU"") AS sku,
+               btrim(p.""SKU2"") AS sku2,
+               p.""未税单价""::float8 AS unit_price,
+               p.""生效日期"" AS effective_from,
+               p.""失效日期"" AS effective_to
+        FROM dim_product_price p
+        WHERE lower(btrim(COALESCE(p.""公司"",'全部'))) IN ('全部','all')
+          AND COALESCE(NULLIF(btrim(p.""状态""),''),'启用')='启用'
+    ), product_code_prices AS (
+        SELECT btrim(d.""品号"") AS product_code,
+               p.unit_price, p.effective_from, p.effective_to
+        FROM dim_product d
+        JOIN product_prices p ON p.sku=btrim(d.""SKU"")
+        WHERE COALESCE(btrim(d.""品号""),'')<>''
+    ), scoped_finished_receipts AS (
+        SELECT r.ctid AS receipt_row_id, r.*, {ProductionReceiptDateSql("r")} AS receipt_date
+        FROM fact_finished_goods_receipt r
+        WHERE {receiptFilter}
+    ), price_by_sku AS (
+        SELECT r.receipt_row_id, MAX(p.unit_price)::float8 AS unit_price
+        FROM scoped_finished_receipts r
+        JOIN product_prices p ON p.sku=btrim(r.""品名"")
+          AND p.effective_from<=r.receipt_date
+          AND (p.effective_to IS NULL OR r.receipt_date<p.effective_to)
+        GROUP BY r.receipt_row_id
+    ), price_by_code AS (
+        SELECT r.receipt_row_id, MAX(p.unit_price)::float8 AS unit_price
+        FROM scoped_finished_receipts r
+        JOIN product_code_prices p ON p.product_code=btrim(r.""产品品号"")
+          AND p.effective_from<=r.receipt_date
+          AND (p.effective_to IS NULL OR r.receipt_date<p.effective_to)
+        GROUP BY r.receipt_row_id
+    ), price_by_sku2 AS (
+        SELECT r.receipt_row_id, MAX(p.unit_price)::float8 AS unit_price
+        FROM scoped_finished_receipts r
+        JOIN product_prices p ON p.sku2=btrim(r.""SKU2"")
+          AND p.effective_from<=r.receipt_date
+          AND (p.effective_to IS NULL OR r.receipt_date<p.effective_to)
+        GROUP BY r.receipt_row_id
+    ), priced_finished AS (
+        SELECT r.*,
+               COALESCE(ps.unit_price, pc.unit_price, ps2.unit_price) AS TaxExclusivePrice
+        FROM scoped_finished_receipts r
+        LEFT JOIN price_by_sku ps ON ps.receipt_row_id=r.receipt_row_id
+        LEFT JOIN price_by_code pc ON pc.receipt_row_id=r.receipt_row_id
+        LEFT JOIN price_by_sku2 ps2 ON ps2.receipt_row_id=r.receipt_row_id
+    )";
+static string SkuPriceImpactCte(string salesFilter) => $@"
+    WITH sales_base AS (
+        SELECT s.*,
+               {YmExpr("订单时间").Replace("\"订单时间\"", "s.\"订单时间\"")} AS ym,
+               {SalesOrderDateSql("s")} AS sale_date
+        FROM vw_sales_profit_base s
+        WHERE {salesFilter}
+    ), sales_priced AS (
+        SELECT
+            COALESCE(NULLIF(b.""SKU2"",''),NULLIF(b.""SKU"",''),'未编码') AS sku,
+            b.""订单时间"" AS order_time,
+            b.sale_date,
+            b.ym,
+            b.""公司"" AS company,
+            b.""SKU"" AS sales_sku,
+            b.""SKU2"" AS sales_sku2,
+            COALESCE(b.""数量"",0)::float8 AS qty,
+            COALESCE(b.""有效销售收入"",0)::float8 AS revenue,
+            COALESCE(NULLIF(btrim(b.""有效收入来源""),''),'历史导入') AS revenue_source,
+            COALESCE(cp.unit_price,NULLIF(b.""原单价"",0))::float8 AS current_price,
+            COALESCE(pp.unit_price,cp.unit_price,NULLIF(b.""原单价"",0))::float8 AS previous_price,
+            NULLIF(cp.price_version,'') AS current_price_version,
+            NULLIF(pp.price_version,'') AS previous_price_version,
+            cp.effective_from AS current_effective_from,
+            pp.effective_from AS previous_effective_from,
+            CASE WHEN cp.unit_price IS NOT NULL THEN '成品销售价格历史'
+                 WHEN NULLIF(b.""原单价"",0) IS NOT NULL THEN '销售明细原单价兜底'
+                 ELSE '未匹配' END AS baseline_source
+        FROM sales_base b
+        LEFT JOIN LATERAL (
+            SELECT p.""SKU"",p.""公司"",p.""未税单价""::float8 AS unit_price,
+                   p.""生效日期"" AS effective_from,COALESCE(p.""价格版本"",'') AS price_version
+            FROM dim_product_price p
+            WHERE (p.""SKU""=b.""SKU"" OR (
+                      b.""收入价格匹配层级""='SKU2'
+                      AND COALESCE(NULLIF(b.""SKU2"",''),'')<>''
+                      AND p.""SKU2""=b.""SKU2""
+                      AND (COALESCE(NULLIF(b.""收入价格版本"",''),'')='' OR p.""价格版本""=b.""收入价格版本"")))
+              AND p.""公司"" IN (b.""公司"",'全部','all')
+              AND COALESCE(p.""状态"",'启用')='启用'
+              AND b.sale_date IS NOT NULL
+              AND p.""生效日期""<=b.sale_date
+              AND (p.""失效日期"" IS NULL OR b.sale_date<p.""失效日期"")
+            ORDER BY CASE WHEN p.""SKU""=b.""SKU"" THEN 0 ELSE 1 END,
+                     CASE WHEN p.""公司""=b.""公司"" THEN 0 ELSE 1 END,
+                     p.""生效日期"" DESC
+            LIMIT 1
+        ) cp ON true
+        LEFT JOIN LATERAL (
+            SELECT p.""未税单价""::float8 AS unit_price,
+                   p.""生效日期"" AS effective_from,COALESCE(p.""价格版本"",'') AS price_version
+            FROM dim_product_price p
+            WHERE p.""SKU""=cp.""SKU"" AND p.""公司""=cp.""公司""
+              AND COALESCE(p.""状态"",'启用')='启用'
+              AND p.""生效日期""<cp.effective_from
+            ORDER BY p.""生效日期"" DESC
+            LIMIT 1
+        ) pp ON true
+    )";
+static string SalesCostMatchCte(string salesFilter) => $@"
+    WITH scoped_sales AS (
+        SELECT s.ctid AS sale_row_id, s.*, {SalesOrderDateSql("s")} AS sale_date
+        FROM fact_sales s
+        WHERE {salesFilter}
+    ), cost_match AS (
+        SELECT s.*,
+               c.material AS standard_material,
+               c.outsourcing AS standard_outsourcing,
+               c.machining AS standard_machining,
+               c.packaging AS standard_packaging,
+               c.cost_version AS matched_cost_version
+        FROM scoped_sales s
+        LEFT JOIN LATERAL (
+            SELECT COALESCE(c.""直接材料"",0) AS material,
+                   COALESCE(c.""委外加工"",0) AS outsourcing,
+                   COALESCE(c.""机加人工"",0) AS machining,
+                   COALESCE(c.""包装人工"",0) AS packaging,
+                   COALESCE(c.""成本版本"",'') AS cost_version
+            FROM fact_standard_cost c
+            WHERE c.""SKU2""=s.""SKU2""
+              AND COALESCE(c.""状态"",'启用')='启用'
+              AND s.sale_date IS NOT NULL
+              AND c.""生效日期""<=s.sale_date
+              AND (c.""失效日期"" IS NULL OR s.sale_date<c.""失效日期"")
+            ORDER BY c.""生效日期"" DESC
+            LIMIT 1
+        ) c ON true
+    )";
+static string SalesMetricQualitySql(string salesFilter) => $@"
+    SELECT COUNT(*)::bigint AS ""RowCount"",
+           COUNT(*) FILTER (WHERE ""有效销售收入"" IS NULL)::bigint AS ""RevenueInvalidRows"",
+           COUNT(*) FILTER (WHERE COALESCE(""数量"",0)<>0 AND COALESCE(""有效销售收入"",0)=0)::bigint AS ""ZeroRevenueRows"",
+           COUNT(*) FILTER (WHERE ""收入计算状态"" IN ('成交单价运行时补算','价格表运行时补算'))::bigint AS ""RuntimeRevenueRows"",
+           COUNT(*) FILTER (WHERE ""成本快照状态""='成本快照缺失')::bigint AS ""CostInvalidRows"",
+           COUNT(*) FILTER (WHERE ""标准成本匹配状态""='未匹配标准成本')::bigint AS ""StandardCostUnmatchedRows"",
+           COALESCE(SUM(""有效销售收入""),0)::float8 AS ""KnownRevenue""
+    FROM vw_sales_profit_base
+    WHERE {salesFilter}";
+static object SalesMetricQualityPayload(SalesMetricQuality row) => new
+{
+    rowCount = row.RowCount,
+    revenueInvalidRows = row.RevenueInvalidRows,
+    zeroRevenueRows = row.ZeroRevenueRows,
+    runtimeRevenueRows = row.RuntimeRevenueRows,
+    costInvalidRows = row.CostInvalidRows,
+    standardCostUnmatchedRows = row.StandardCostUnmatchedRows,
+    knownRevenue = row.KnownRevenue,
+    revenueComplete = row.RevenueInvalidRows == 0,
+    costComplete = row.CostInvalidRows == 0,
+    calculation = "收入优先取销售事实快照；快照为空时依次按成交单价、销售日期有效价格补算，仍未定价的记录单独标记而不伪装为零收入。四项成本只取销售时保存的标准成本快照。"
+};
+static string SalesCostSummarySql(string salesFilter) => $@"
+    {SalesCostMatchCte(salesFilter)}
+    SELECT COUNT(*)::bigint AS ""RowCount"",
+           COUNT(*) FILTER (WHERE matched_cost_version IS NOT NULL)::bigint AS ""MatchedRows"",
+           COUNT(*) FILTER (WHERE matched_cost_version IS NULL)::bigint AS ""UnmatchedRows"",
+           COUNT(DISTINCT ""SKU2"") FILTER (WHERE matched_cost_version IS NOT NULL)::int AS ""MatchedSkuCount"",
+           COUNT(DISTINCT ""SKU2"") FILTER (WHERE matched_cost_version IS NULL)::int AS ""UnmatchedSkuCount"",
+           COALESCE(SUM(COALESCE(""直接材料"",0)+COALESCE(""委外加工"",0)+COALESCE(""机加人工"",0)+COALESCE(""包装人工"",0)),0)::float8 AS ""TotalPreviousCost"",
+           COALESCE(SUM(CASE WHEN matched_cost_version IS NOT NULL THEN COALESCE(""直接材料"",0) ELSE 0 END),0)::float8 AS ""PreviousMaterial"",
+           COALESCE(SUM(CASE WHEN matched_cost_version IS NOT NULL THEN COALESCE(""委外加工"",0) ELSE 0 END),0)::float8 AS ""PreviousOutsourcing"",
+           COALESCE(SUM(CASE WHEN matched_cost_version IS NOT NULL THEN COALESCE(""机加人工"",0) ELSE 0 END),0)::float8 AS ""PreviousMachining"",
+           COALESCE(SUM(CASE WHEN matched_cost_version IS NOT NULL THEN COALESCE(""包装人工"",0) ELSE 0 END),0)::float8 AS ""PreviousPackaging"",
+           COALESCE(SUM(CASE WHEN matched_cost_version IS NOT NULL THEN standard_material*COALESCE(""数量"",0) ELSE 0 END),0)::float8 AS ""RecalculatedMaterial"",
+           COALESCE(SUM(CASE WHEN matched_cost_version IS NOT NULL THEN standard_outsourcing*COALESCE(""数量"",0) ELSE 0 END),0)::float8 AS ""RecalculatedOutsourcing"",
+           COALESCE(SUM(CASE WHEN matched_cost_version IS NOT NULL THEN standard_machining*COALESCE(""数量"",0) ELSE 0 END),0)::float8 AS ""RecalculatedMachining"",
+           COALESCE(SUM(CASE WHEN matched_cost_version IS NOT NULL THEN standard_packaging*COALESCE(""数量"",0) ELSE 0 END),0)::float8 AS ""RecalculatedPackaging"",
+           COALESCE(SUM(CASE WHEN matched_cost_version IS NULL THEN COALESCE(""直接材料"",0)+COALESCE(""委外加工"",0)+COALESCE(""机加人工"",0)+COALESCE(""包装人工"",0) ELSE 0 END),0)::float8 AS ""UnmatchedPreviousCost"",
+           COUNT(DISTINCT NULLIF(matched_cost_version,''))::int AS ""CostVersionCount""
+    FROM cost_match";
+static object SalesCostSummaryPayload(SalesCostRecalculationSummary row) => new
+{
+    rowCount = row.RowCount,
+    matchedRows = row.MatchedRows,
+    unmatchedRows = row.UnmatchedRows,
+    matchedSkuCount = row.MatchedSkuCount,
+    unmatchedSkuCount = row.UnmatchedSkuCount,
+    matchRate = row.RowCount == 0 ? 0 : (double)row.MatchedRows / row.RowCount,
+    totalPreviousCost = row.TotalPreviousCost,
+    unmatchedPreviousCost = row.UnmatchedPreviousCost,
+    previousMatchedCost = row.PreviousMaterial + row.PreviousOutsourcing + row.PreviousMachining + row.PreviousPackaging,
+    recalculatedCost = row.RecalculatedMaterial + row.RecalculatedOutsourcing + row.RecalculatedMachining + row.RecalculatedPackaging,
+    delta = row.RecalculatedMaterial + row.RecalculatedOutsourcing + row.RecalculatedMachining + row.RecalculatedPackaging
+        - row.PreviousMaterial - row.PreviousOutsourcing - row.PreviousMachining - row.PreviousPackaging,
+    costVersionCount = row.CostVersionCount,
+    components = new[]
+    {
+        new { name = "直接材料", previous = row.PreviousMaterial, recalculated = row.RecalculatedMaterial, delta = row.RecalculatedMaterial-row.PreviousMaterial },
+        new { name = "委外加工", previous = row.PreviousOutsourcing, recalculated = row.RecalculatedOutsourcing, delta = row.RecalculatedOutsourcing-row.PreviousOutsourcing },
+        new { name = "机加人工", previous = row.PreviousMachining, recalculated = row.RecalculatedMachining, delta = row.RecalculatedMachining-row.PreviousMachining },
+        new { name = "包装人工", previous = row.PreviousPackaging, recalculated = row.RecalculatedPackaging, delta = row.RecalculatedPackaging-row.PreviousPackaging }
+    }
+};
+static async Task<SalesPricingNormalization> NormalizeSalesCsvForImportAsync(
+    NpgsqlConnection db, string csvText, IReadOnlyList<string> targetColumns, CancellationToken cancellationToken)
+{
+    var records = ParseCsvRecords(csvText)
+        .Where(row => row.Any(cell => !string.IsNullOrWhiteSpace(cell)))
+        .ToList();
+    if (records.Count < 2) throw new InvalidDataException("销售明细 CSV 没有数据行");
+
+    var targetByNormalized = targetColumns.ToDictionary(NormalizeCsvColumnName, value => value, StringComparer.Ordinal);
+    var headers = records[0]
+        .Select((header, index) => index == 0 ? header.TrimStart('\uFEFF') : header)
+        .Select(header => targetByNormalized.GetValueOrDefault(NormalizeCsvColumnName(header), header.Trim()))
+        .ToList();
+    if (headers.Select(NormalizeCsvColumnName).Distinct(StringComparer.Ordinal).Count() != headers.Count)
+        throw new InvalidDataException("销售明细 CSV 存在重复表头");
+
+    string[] required = ["订单时间", "SKU", "SKU2", "数量", "公司"];
+    var normalizedHeaders = headers.Select(NormalizeCsvColumnName).ToHashSet(StringComparer.Ordinal);
+    var missing = required.Where(column => !normalizedHeaders.Contains(NormalizeCsvColumnName(column))).ToList();
+    if (missing.Count > 0) throw new InvalidDataException("销售明细缺少自动定价必需字段：" + string.Join('、', missing));
+
+    string[] generated = ["原单价", "折扣", "销售单价", "销售价格", "直接材料", "委外加工", "机加人工", "包装人工", "收入来源", "价格版本", "价格匹配状态", "成本版本", "成本匹配状态"];
+    foreach (var column in generated)
+        if (!normalizedHeaders.Contains(NormalizeCsvColumnName(column)))
+        {
+            headers.Add(column);
+            normalizedHeaders.Add(NormalizeCsvColumnName(column));
+        }
+    var indexByColumn = headers
+        .Select((column, index) => (Column: NormalizeCsvColumnName(column), Index: index))
+        .ToDictionary(item => item.Column, item => item.Index, StringComparer.Ordinal);
+
+    var prices = (await db.QueryAsync<ProductPriceRow>(new CommandDefinition(@"
+        SELECT ""SKU"" AS Sku, COALESCE(""SKU2"",'') AS Sku2, COALESCE(""公司"",'全部') AS Company,
+               ""未税单价"" AS UnitPrice, ""生效日期"" AS EffectiveFrom, ""失效日期"" AS EffectiveTo,
+               COALESCE(""价格版本"",'') AS PriceVersion, '' AS MatchLevel
+        FROM dim_product_price
+        WHERE COALESCE(""状态"",'启用')='启用'
+        ORDER BY ""生效日期"" DESC", cancellationToken: cancellationToken))).ToList();
+    var standardCosts = (await db.QueryAsync<StandardCostRow>(new CommandDefinition(@"
+        SELECT ""SKU2"" AS Sku2,
+               COALESCE(""直接材料"",0) AS Material,
+               COALESCE(""委外加工"",0) AS Outsourcing,
+               COALESCE(""机加人工"",0) AS Machining,
+               COALESCE(""包装人工"",0) AS Packaging,
+               ""生效日期"" AS EffectiveFrom,
+               ""失效日期"" AS EffectiveTo,
+               COALESCE(""成本版本"",'') AS CostVersion
+        FROM fact_standard_cost
+        WHERE COALESCE(""状态"",'启用')='启用'
+        ORDER BY ""生效日期"" DESC", cancellationToken: cancellationToken))).ToList();
+
+    var output = new StringBuilder();
+    output.AppendLine(string.Join(',', headers.Select(CsvCell)));
+    var actualRevenueRows = 0;
+    var transactionPriceRows = 0;
+    var priceTableRows = 0;
+    var matchedRows = 0;
+    var unmatchedBaselineRows = 0;
+    var sku2FallbackRows = 0;
+    var unresolved = new List<string>();
+    var costMatchedRows = 0;
+    var unmatchedCosts = new List<SalesCostUnmatchedImportRow>();
+
+    for (var recordIndex = 1; recordIndex < records.Count; recordIndex++)
+    {
+        var rowNumber = recordIndex + 1;
+        var row = records[recordIndex].ToList();
+        if (row.Count > records[0].Count)
+            throw new InvalidDataException($"销售明细第 {rowNumber} 行列数超过表头，请检查逗号和双引号");
+        while (row.Count < headers.Count) row.Add("");
+
+        string Get(string column) => row[indexByColumn[NormalizeCsvColumnName(column)]];
+        void Set(string column, string value) => row[indexByColumn[NormalizeCsvColumnName(column)]] = value;
+
+        var sku = Get("SKU").Trim();
+        var sku2 = Get("SKU2").Trim();
+        var company = Get("公司").Trim();
+        var orderDateText = Get("订单时间");
+        if (!TryParseSalesDate(orderDateText, out var orderDate))
+            throw new InvalidDataException($"销售明细第 {rowNumber} 行订单时间无法用于价格匹配：{orderDateText}");
+        var qty = ParseSalesDecimal(Get("数量"), "数量", rowNumber)
+            ?? throw new InvalidDataException($"销售明细第 {rowNumber} 行数量为空");
+        var providedRevenue = ParseSalesDecimal(Get("销售价格"), "销售价格", rowNumber);
+        var providedUnitPrice = ParseSalesDecimal(Get("销售单价"), "销售单价", rowNumber);
+        var providedOriginalPrice = ParseSalesDecimal(Get("原单价"), "原单价", rowNumber);
+        var price = MatchProductPrice(prices, sku, sku2, company, orderDate);
+        var standardCost = MatchStandardCost(standardCosts, sku2, orderDate);
+        if (price != null)
+        {
+            matchedRows++;
+            if (price.MatchLevel == "SKU2") sku2FallbackRows++;
+        }
+        else unmatchedBaselineRows++;
+
+        decimal revenue;
+        decimal unitPrice;
+        string incomeSource;
+        if (providedRevenue.HasValue)
+        {
+            revenue = providedRevenue.Value;
+            unitPrice = qty == 0 ? providedUnitPrice ?? 0 : revenue / qty;
+            incomeSource = "实际收入";
+            actualRevenueRows++;
+        }
+        else if (providedUnitPrice.HasValue)
+        {
+            unitPrice = providedUnitPrice.Value;
+            revenue = unitPrice * qty;
+            incomeSource = "成交单价计算";
+            transactionPriceRows++;
+        }
+        else if (price != null)
+        {
+            unitPrice = price.UnitPrice;
+            revenue = unitPrice * qty;
+            incomeSource = "价格表估算";
+            priceTableRows++;
+        }
+        else
+        {
+            unresolved.Add($"第{rowNumber}行 {sku}/{sku2} {orderDate:yyyy-MM-dd}");
+            continue;
+        }
+
+        var originalPrice = providedOriginalPrice ?? price?.UnitPrice;
+        var discount = originalPrice.HasValue && originalPrice.Value != 0
+            ? unitPrice / originalPrice.Value
+            : ParseSalesDecimal(Get("折扣"), "折扣", rowNumber);
+        Set("原单价", SalesDecimal(originalPrice));
+        Set("折扣", SalesDecimal(discount));
+        Set("销售单价", SalesDecimal(unitPrice));
+        Set("销售价格", SalesDecimal(revenue));
+        Set("收入来源", incomeSource);
+        Set("价格版本", price?.PriceVersion ?? "");
+        Set("价格匹配状态", price == null ? "未匹配基准价" : price.MatchLevel == "SKU2" ? "已匹配SKU2" : "已匹配SKU");
+        if (standardCost == null)
+        {
+            Set("直接材料", "");
+            Set("委外加工", "");
+            Set("机加人工", "");
+            Set("包装人工", "");
+            Set("成本版本", "");
+            Set("成本匹配状态", "未匹配标准成本");
+            unmatchedCosts.Add(new(rowNumber, orderDate.ToString("yyyy-MM-dd"), sku, sku2, company, "销售日期没有生效的标准成本版本"));
+        }
+        else
+        {
+            Set("直接材料", SalesDecimal(standardCost.Material * qty));
+            Set("委外加工", SalesDecimal(standardCost.Outsourcing * qty));
+            Set("机加人工", SalesDecimal(standardCost.Machining * qty));
+            Set("包装人工", SalesDecimal(standardCost.Packaging * qty));
+            Set("成本版本", standardCost.CostVersion);
+            Set("成本匹配状态", "已匹配标准成本");
+            costMatchedRows++;
+        }
+        output.AppendLine(string.Join(',', row.Select(CsvCell)));
+    }
+
+    if (unresolved.Count > 0)
+        throw new InvalidDataException(
+            $"有 {unresolved.Count} 行既没有实际收入/成交单价，也没有匹配到生效价格，无法计算销售收入："
+            + string.Join("；", unresolved.Take(10))
+            + (unresolved.Count > 10 ? "；其余请导出后核对" : ""));
+
+    return new SalesPricingNormalization(output.ToString(), new SalesPricingSummary(
+        actualRevenueRows, transactionPriceRows, priceTableRows, matchedRows,
+        unmatchedBaselineRows, sku2FallbackRows, costMatchedRows, unmatchedCosts.Count), unmatchedCosts);
+}
+static async Task ValidateImportedTableAsync(NpgsqlConnection db, NpgsqlTransaction tx, string table,
+    CancellationToken cancellationToken)
+{
+    if (string.Equals(table, "dim_outsourcing_price", StringComparison.OrdinalIgnoreCase))
+    {
+        await db.ExecuteAsync(new CommandDefinition(@"
+            UPDATE dim_outsourcing_price
+            SET ""品名""=COALESCE(""品名"",''),
+                ""价格版本""=COALESCE(NULLIF(btrim(""价格版本""),''),'OUTSOURCE-IMPORT'),
+                ""状态""=COALESCE(NULLIF(btrim(""状态""),''),'启用')", transaction: tx, cancellationToken: cancellationToken));
+        var invalid = await db.ExecuteScalarAsync<string?>(new CommandDefinition(@"
+            SELECT CONCAT('工艺=',COALESCE(""工艺编号""::text,''),', 供应商=',COALESCE(""委外供应商"",''),', 品名=',COALESCE(""品名"",''))
+            FROM dim_outsourcing_price
+            WHERE ""工艺编号"" IS NULL OR COALESCE(btrim(""委外供应商""),'')=''
+               OR ""单价"" IS NULL OR ""单价""<0
+               OR COALESCE(btrim(""生效日期""),'')!~'^\d{4}-\d{1,2}-\d{1,2}$'
+               OR (COALESCE(btrim(""失效日期""),'')<>'' AND COALESCE(btrim(""失效日期""),'')!~'^\d{4}-\d{1,2}-\d{1,2}$')
+               OR (COALESCE(btrim(""失效日期""),'')<>'' AND to_date(""失效日期"",'YYYY-MM-DD')<=to_date(""生效日期"",'YYYY-MM-DD'))
+            LIMIT 1", transaction: tx, cancellationToken: cancellationToken));
+        if (!string.IsNullOrEmpty(invalid))
+            throw new InvalidDataException($"委外工艺单价校验失败：{invalid}；请检查工艺、供应商、非负单价和生效/失效日期");
+        var overlap = await db.ExecuteScalarAsync<string?>(new CommandDefinition(@"
+            SELECT CONCAT('工艺=',p.""工艺编号"",', 供应商=',p.""委外供应商"",', 品名=',COALESCE(NULLIF(p.""品名"",''),'通用'))
+            FROM dim_outsourcing_price p
+            JOIN dim_outsourcing_price x ON x.ctid>p.ctid
+             AND x.""工艺编号""=p.""工艺编号"" AND x.""委外供应商""=p.""委外供应商""
+             AND COALESCE(btrim(x.""品名""),'')=COALESCE(btrim(p.""品名""),'')
+             AND COALESCE(x.""状态"",'启用')='启用' AND COALESCE(p.""状态"",'启用')='启用'
+             AND daterange(to_date(x.""生效日期"",'YYYY-MM-DD'),CASE WHEN COALESCE(btrim(x.""失效日期""),'')='' THEN NULL ELSE to_date(x.""失效日期"",'YYYY-MM-DD') END,'[)')
+                 && daterange(to_date(p.""生效日期"",'YYYY-MM-DD'),CASE WHEN COALESCE(btrim(p.""失效日期""),'')='' THEN NULL ELSE to_date(p.""失效日期"",'YYYY-MM-DD') END,'[)')
+            LIMIT 1", transaction: tx, cancellationToken: cancellationToken));
+        if (!string.IsNullOrEmpty(overlap))
+            throw new InvalidDataException($"委外工艺单价生效期间重叠：{overlap}");
+        return;
+    }
+    if (string.Equals(table, "dim_outsourcing_weight", StringComparison.OrdinalIgnoreCase))
+    {
+        await db.ExecuteAsync(new CommandDefinition(@"
+            UPDATE dim_outsourcing_weight
+            SET ""品号""=COALESCE(""品号"",''),""状态""=COALESCE(NULLIF(btrim(""状态""),''),'启用')", transaction: tx, cancellationToken: cancellationToken));
+        var invalid = await db.ExecuteScalarAsync<string?>(new CommandDefinition(@"
+            SELECT CONCAT('品号=',COALESCE(""品号"",''),', 品名=',COALESCE(""品名"",''))
+            FROM dim_outsourcing_weight
+            WHERE (COALESCE(btrim(""品号""),'')='' AND COALESCE(btrim(""品名""),'')='')
+            LIMIT 1", transaction: tx, cancellationToken: cancellationToken));
+        if (!string.IsNullOrEmpty(invalid))
+            throw new InvalidDataException($"委外子件重量校验失败：{invalid}；品号和品名至少填写一项");
+        return;
+    }
+    if (string.Equals(table, "dim_product_price", StringComparison.OrdinalIgnoreCase))
+    {
+        var overlap = await db.QueryFirstOrDefaultAsync<ProductPriceOverlapRow>(new CommandDefinition(@"
+        SELECT p.""SKU"" AS Sku, p.""公司"" AS Company,
+               p.""生效日期"" AS FirstEffectiveFrom, p.""失效日期"" AS FirstEffectiveTo,
+               x.""生效日期"" AS SecondEffectiveFrom, x.""失效日期"" AS SecondEffectiveTo
+        FROM dim_product_price p
+        JOIN dim_product_price x
+          ON x.ctid > p.ctid
+         AND x.""SKU""=p.""SKU"" AND x.""公司""=p.""公司""
+         AND COALESCE(x.""状态"",'启用')='启用' AND COALESCE(p.""状态"",'启用')='启用'
+         AND daterange(x.""生效日期"",x.""失效日期"",'[)') && daterange(p.""生效日期"",p.""失效日期"",'[)')
+        LIMIT 1", transaction: tx, cancellationToken: cancellationToken));
+        if (overlap != null)
+            throw new InvalidDataException(
+                $"销售价格期间重叠：{overlap.Sku}/{overlap.Company} 的 "
+                + $"{overlap.FirstEffectiveFrom:yyyy-MM-dd}~{overlap.FirstEffectiveTo?.ToString("yyyy-MM-dd") ?? "长期"} 与 "
+                + $"{overlap.SecondEffectiveFrom:yyyy-MM-dd}~{overlap.SecondEffectiveTo?.ToString("yyyy-MM-dd") ?? "长期"} 重叠");
+        return;
+    }
+    if (!string.Equals(table, "fact_standard_cost", StringComparison.OrdinalIgnoreCase)) return;
+    var costOverlap = await db.QueryFirstOrDefaultAsync<StandardCostOverlapRow>(new CommandDefinition(@"
+        SELECT p.""SKU2"" AS Sku2,
+               p.""生效日期"" AS FirstEffectiveFrom, p.""失效日期"" AS FirstEffectiveTo,
+               x.""生效日期"" AS SecondEffectiveFrom, x.""失效日期"" AS SecondEffectiveTo
+        FROM fact_standard_cost p
+        JOIN fact_standard_cost x
+          ON x.ctid > p.ctid
+         AND x.""SKU2""=p.""SKU2""
+         AND COALESCE(x.""状态"",'启用')='启用' AND COALESCE(p.""状态"",'启用')='启用'
+         AND daterange(x.""生效日期"",x.""失效日期"",'[)') && daterange(p.""生效日期"",p.""失效日期"",'[)')
+        LIMIT 1", transaction: tx, cancellationToken: cancellationToken));
+    if (costOverlap != null)
+        throw new InvalidDataException(
+            $"标准成本期间重叠：{costOverlap.Sku2} 的 "
+            + $"{costOverlap.FirstEffectiveFrom:yyyy-MM-dd}~{costOverlap.FirstEffectiveTo?.ToString("yyyy-MM-dd") ?? "长期"} 与 "
+            + $"{costOverlap.SecondEffectiveFrom:yyyy-MM-dd}~{costOverlap.SecondEffectiveTo?.ToString("yyyy-MM-dd") ?? "长期"} 重叠");
+    var imbalance = await db.QueryFirstOrDefaultAsync<StandardCostBalanceRow>(new CommandDefinition(@"
+        SELECT ""SKU2"" AS Sku2, ""单位成本""::float8 AS UnitCost,
+               (COALESCE(""直接材料"",0)+COALESCE(""委外加工"",0)+COALESCE(""机加人工"",0)+COALESCE(""包装人工"",0))::float8 AS ComponentCost
+        FROM fact_standard_cost
+        WHERE COALESCE(TRIM(""SKU2""),'')=''
+           OR COALESCE(TRIM(""成本版本""),'')=''
+           OR ""单位成本"" IS NULL
+           OR ABS(COALESCE(""单位成本"",0)-(COALESCE(""直接材料"",0)+COALESCE(""委外加工"",0)+COALESCE(""机加人工"",0)+COALESCE(""包装人工"",0)))
+              > GREATEST(0.02,ABS(COALESCE(""单位成本"",0))*0.001)
+        LIMIT 1", transaction: tx, cancellationToken: cancellationToken));
+    if (imbalance != null)
+        throw new InvalidDataException($"标准成本校验失败：{imbalance.Sku2} 的单位成本 {imbalance.UnitCost:N4} 与四项成本合计 {imbalance.ComponentCost:N4} 不一致，或缺少 SKU2/成本版本");
+}
 static async Task<long> SimulateCsvImportAsync(NpgsqlConnection db, string table, IReadOnlyList<string> columns,
     string csvText, string mode, CancellationToken cancellationToken)
 {
@@ -699,6 +1759,7 @@ static async Task<long> SimulateCsvImportAsync(NpgsqlConnection db, string table
     {
         await writer.WriteAsync(csvText.AsMemory(), cancellationToken);
     }
+    await ValidateImportedTableAsync(db, tx, table, cancellationToken);
     var finalRows = await db.ExecuteScalarAsync<long>(new CommandDefinition(
         $"SELECT COUNT(*) FROM {QuoteIdent(table)}", transaction: tx, cancellationToken: cancellationToken));
     await tx.RollbackAsync(cancellationToken);
@@ -754,6 +1815,7 @@ static string TableCnName(string table) => table switch
 {
     "fact_sales" => "销售明细",
     "fact_standard_cost" => "标准成本",
+    "dim_product_price" => "成品销售价格历史",
     "fact_finished_goods_receipt" => "成品入库(实际)",
     "fact_semi_finished_receipt" => "半成品入库",
     "fact_semi_finished_cost" => "半成品成本BOM",
@@ -922,10 +1984,86 @@ app.MapGet("/api/detail/preview", async (string table, int? page, int? pageSize)
     });
 });
 
+app.MapGet("/api/detail/export", async (HttpContext ctx, string table) =>
+{
+    if (string.IsNullOrWhiteSpace(table))
+    {
+        ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+        await ctx.Response.WriteAsJsonAsync(new { message = "请选择数据表" }, ctx.RequestAborted);
+        return;
+    }
+    if (!IsDetailDataTable(table))
+    {
+        ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+        await ctx.Response.WriteAsJsonAsync(new { message = $"未找到可导出的数据表：{table}" }, ctx.RequestAborted);
+        return;
+    }
+
+    await using var db = Db();
+    await db.OpenAsync(ctx.RequestAborted);
+    var columns = (await db.QueryAsync<string>(new CommandDefinition(@"
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = @table
+        ORDER BY CASE WHEN @table='fact_inventory_aging' AND column_name='日期' THEN 0 ELSE ordinal_position END,
+                 ordinal_position", new { table }, cancellationToken: ctx.RequestAborted))).ToList();
+    if (columns.Count == 0)
+    {
+        ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+        await ctx.Response.WriteAsJsonAsync(new { message = $"未找到数据表：{table}" }, ctx.RequestAborted);
+        return;
+    }
+
+    var fileName = $"{table}_{DateTime.Now:yyyyMMdd_HHmmss}.csv";
+    ctx.Response.ContentType = "text/csv; charset=utf-8";
+    ctx.Response.Headers.ContentDisposition = $"attachment; filename=\"{fileName}\"";
+    ctx.Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+    await ctx.Response.Body.WriteAsync(Encoding.UTF8.GetPreamble(), ctx.RequestAborted);
+
+    var quotedColumns = string.Join(",", columns.Select(QuoteIdent));
+    using var reader = await db.BeginTextExportAsync(
+        $"COPY (SELECT {quotedColumns} FROM {QuoteIdent(table)}) TO STDOUT WITH (FORMAT csv, HEADER true)",
+        ctx.RequestAborted);
+    await using var writer = new StreamWriter(ctx.Response.Body, new UTF8Encoding(false), 81920, leaveOpen: true);
+    var buffer = new char[81920];
+    int read;
+    while ((read = await reader.ReadAsync(buffer.AsMemory(), ctx.RequestAborted)) > 0)
+        await writer.WriteAsync(buffer.AsMemory(0, read), ctx.RequestAborted);
+    await writer.FlushAsync(ctx.RequestAborted);
+});
+
 app.MapGet("/api/detail/import-template", (HttpContext ctx, string table) =>
 {
     var isLaborAllocation = string.Equals(table, "fact_labor_allocation", StringComparison.OrdinalIgnoreCase);
     var isPayroll = string.Equals(table, "fact_payroll", StringComparison.OrdinalIgnoreCase);
+    var isSales = string.Equals(table, "fact_sales", StringComparison.OrdinalIgnoreCase);
+    var isProduct = string.Equals(table, "dim_product", StringComparison.OrdinalIgnoreCase);
+    var isProductPrice = string.Equals(table, "dim_product_price", StringComparison.OrdinalIgnoreCase);
+    var isStandardCost = string.Equals(table, "fact_standard_cost", StringComparison.OrdinalIgnoreCase);
+    var isOutsourcingPrice = string.Equals(table, "dim_outsourcing_price", StringComparison.OrdinalIgnoreCase);
+    var isOutsourcingWeight = string.Equals(table, "dim_outsourcing_weight", StringComparison.OrdinalIgnoreCase);
+    if (isSales || isProduct || isProductPrice || isStandardCost || isOutsourcingPrice || isOutsourcingWeight)
+    {
+        var columns = isSales
+            ? new[] { "产品类别", "订单时间", "SKU", "SKU2", "原单价", "折扣", "销售单价", "数量", "销售价格", "公司" }
+            : isProduct
+                ? DimProductImportColumns().ToArray()
+            : isProductPrice
+                ? new[] { "SKU", "SKU2", "公司", "未税单价", "生效日期", "失效日期", "价格版本", "状态", "备注" }
+            : isStandardCost
+                ? new[] { "SKU2", "直接材料", "委外加工", "机加人工", "包装人工", "人工", "单位成本", "生效日期", "失效日期", "成本版本", "状态", "备注" }
+            : isOutsourcingPrice
+                ? new[] { "工艺编号", "项目名称", "委外供应商", "品名", "计价方式", "单位", "单价", "生效日期", "失效日期" }
+                : new[] { "品号", "品名", "重量", "单位" };
+        var generatedTemplateName = isSales ? "销售明细导入模板.csv"
+            : isProduct ? "成品SKU主数据导入模板.csv"
+            : isProductPrice ? "成品销售价格历史导入模板.csv"
+            : isStandardCost ? "标准成本历史导入模板.csv"
+            : isOutsourcingPrice ? "委外工艺单价导入模板.csv"
+            : "委外子件重量导入模板.csv";
+        var content = "\uFEFF" + string.Join(',', columns.Select(CsvCell)) + "\r\n";
+        return Results.File(Encoding.UTF8.GetBytes(content), "text/csv; charset=utf-8", generatedTemplateName);
+    }
     if (!isLaborAllocation && !isPayroll)
         return Results.NotFound(new { message = "该数据表暂未配置导入模板" });
     var fileName = isLaborAllocation ? "人工工时分摊导入模板.xlsx" : "薪资明细导入模板.csv";
@@ -1005,6 +2143,30 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
             : isLaborAllocation && isCsv
                 ? ConvertLaborAllocationCsvToCsv(decodedText)
                 : decodedText;
+        var csvNormalized = false;
+        if (isCsv && string.Equals(table, "dim_product", StringComparison.OrdinalIgnoreCase))
+            csvText = NormalizeDimProductCsvForImport(csvText, out csvNormalized);
+        if (isCsv && string.Equals(table, "dim_outsourcing_price", StringComparison.OrdinalIgnoreCase))
+        {
+            csvText = NormalizeOutsourcingPriceCsvForImport(csvText, out var outsourcingPriceNormalized);
+            csvNormalized |= outsourcingPriceNormalized;
+        }
+        SalesPricingSummary? salesPricing = null;
+        if (isCsv && string.Equals(table, "fact_sales", StringComparison.OrdinalIgnoreCase))
+        {
+            var normalizedSales = await NormalizeSalesCsvForImportAsync(db, csvText, columns, ctx.RequestAborted);
+            if (normalizedSales.UnmatchedCosts.Count > 0)
+                return Results.Json(new
+                {
+                    ok = false,
+                    code = "STANDARD_COST_UNMATCHED",
+                    message = $"销售导入预检发现 {normalizedSales.UnmatchedCosts.Count:N0} 行没有匹配到销售日期对应的标准成本，已停止导入。请先维护标准成本版本并导出核对明细。",
+                    salesPricing = normalizedSales.Summary,
+                    unmatchedCosts = normalizedSales.UnmatchedCosts
+                }, statusCode: StatusCodes.Status422UnprocessableEntity);
+            csvText = normalizedSales.CsvText;
+            salesPricing = normalizedSales.Summary;
+        }
         var fileSha256 = Convert.ToHexString(SHA256.HashData(fileBytes)).ToLowerInvariant();
         if (string.IsNullOrWhiteSpace(csvText)) return Results.BadRequest(new { message = "导入文件内容为空" });
 
@@ -1053,13 +2215,17 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
                 finalRows = mode == "replace" ? importedRows : existingRows + importedRows,
                 columns = importColumns.Count,
                 omittedColumns,
+                csvNormalized,
+                salesPricing,
                 duplicateFile = duplicate != null,
                 previousImport = duplicate,
-                message = duplicate != null
+                message = (csvNormalized ? "已自动规范化 WPS CSV；" : "")
+                    + (salesPricing != null ? $"销售收入已自动处理：实际收入 {salesPricing.ActualRevenueRows:N0} 行、成交单价计算 {salesPricing.TransactionPriceRows:N0} 行、价格表估算 {salesPricing.PriceTableRows:N0} 行；四项成本已按标准成本自动计算 {salesPricing.CostMatchedRows:N0} 行；" : "")
+                    + (duplicate != null
                     ? $"检测到相同内容曾于 {duplicate.ImportedAt} 导入（文件：{duplicate.FileName}）"
                     : mode == "replace"
                     ? $"校验通过；确认后将用 {importedRows:N0} 条数据覆盖现有 {existingRows:N0} 条数据"
-                    : $"校验通过；确认后将在现有 {existingRows:N0} 条数据后追加 {importedRows:N0} 条数据"
+                    : $"校验通过；确认后将在现有 {existingRows:N0} 条数据后追加 {importedRows:N0} 条数据")
             });
         }
 
@@ -1078,6 +2244,7 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
         {
             await writer.WriteAsync(csvText.AsMemory(), cancellationToken);
         }
+        await ValidateImportedTableAsync(db, tx, table, cancellationToken);
         var rowCount = await db.ExecuteScalarAsync<long>(new CommandDefinition(
             $"SELECT COUNT(*) FROM {QuoteIdent(table)}", transaction: tx, cancellationToken: cancellationToken));
         var importedCount = mode == "replace" ? rowCount : Math.Max(0, rowCount - existingRows);
@@ -1113,9 +2280,15 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
             rows = rowCount,
             columns = importColumns.Count,
             omittedColumns,
+            csvNormalized,
+            salesPricing,
             importedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
             backup
         });
+    }
+    catch (InvalidDataException ex)
+    {
+        return Results.BadRequest(new { message = ex.Message });
     }
     catch (PostgresException ex)
     {
@@ -1125,6 +2298,167 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
     {
         return Results.Problem(ex.ToString());
     }
+});
+
+// ============ 销售标准成本快照 ============
+// 利润页面继续读取 fact_sales 四项成本；这里只在销售导入或用户明确执行指定月份重算时刷新快照。
+app.MapGet("/api/sales-cost/recalculation-preview", async (string? period, string? company) =>
+{
+    var selectedPeriod = (period ?? "").Trim();
+    if (!Regex.IsMatch(selectedPeriod, @"^\d{4}-\d{2}$"))
+        return Results.BadRequest(new { message = "请选择一个明确月份（YYYY-MM）后再预检标准成本" });
+    var selectedCompany = NormCompany(company);
+    var salesFilter = Where(selectedPeriod, "订单时间").Replace("\"订单时间\"", "s.\"订单时间\"")
+        + CompanyAnd(selectedCompany).Replace("\"公司\"", "s.\"公司\"");
+    await using var db = Db();
+    var summary = await db.QuerySingleAsync<SalesCostRecalculationSummary>(SalesCostSummarySql(salesFilter));
+    var history = await db.QueryAsync(@"
+        SELECT period, company, matched_rows AS ""matchedRows"", unmatched_rows AS ""unmatchedRows"",
+               previous_cost::float8 AS ""previousCost"", recalculated_cost::float8 AS ""recalculatedCost"",
+               performed_by AS ""performedBy"",
+               to_char(performed_at AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD HH24:MI:SS') AS ""performedAt""
+        FROM app_sales_cost_recalculation_log
+        WHERE period=@selectedPeriod AND company=@selectedCompany
+        ORDER BY performed_at DESC LIMIT 5", new { selectedPeriod, selectedCompany });
+    return Results.Ok(new
+    {
+        period = selectedPeriod,
+        company = selectedCompany,
+        calculation = "销售四项成本=销售数量×销售日期对应的标准成本版本；重算只更新指定月份，未匹配时整批停止，历史月份不会自动回写。",
+        summary = SalesCostSummaryPayload(summary),
+        history
+    });
+});
+
+app.MapGet("/api/sales-cost/unmatched-standard-export", async (HttpContext ctx, string? period, string? company) =>
+{
+    var selectedPeriod = (period ?? "").Trim();
+    if (!Regex.IsMatch(selectedPeriod, @"^\d{4}-\d{2}$"))
+    {
+        ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+        await ctx.Response.WriteAsJsonAsync(new { message = "请选择一个明确月份（YYYY-MM）后再导出" }, ctx.RequestAborted);
+        return;
+    }
+    var selectedCompany = NormCompany(company);
+    var salesFilter = Where(selectedPeriod, "订单时间").Replace("\"订单时间\"", "s.\"订单时间\"")
+        + CompanyAnd(selectedCompany).Replace("\"公司\"", "s.\"公司\"");
+    var cte = SalesCostMatchCte(salesFilter);
+    await using var db = Db();
+    await db.OpenAsync(ctx.RequestAborted);
+    ctx.Response.ContentType = "text/csv; charset=utf-8";
+    ctx.Response.Headers.ContentDisposition = $"attachment; filename=unmatched_standard_cost_{selectedPeriod}_{DateTime.Now:yyyyMMdd_HHmmss}.csv";
+    ctx.Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+    await ctx.Response.Body.WriteAsync(Encoding.UTF8.GetPreamble(), ctx.RequestAborted);
+    using var reader = await db.BeginTextExportAsync($@"
+        COPY (
+            {cte}
+            SELECT ""订单时间"",""SKU"",""SKU2"",""公司"",""数量"",
+                   ""直接材料"",""委外加工"",""机加人工"",""包装人工"",""成本版本"",""成本匹配状态"",
+                   CASE WHEN COALESCE(TRIM(""SKU2""),'')='' THEN 'SKU2为空'
+                        WHEN sale_date IS NULL THEN '订单时间无法转换为日期'
+                        ELSE '销售日期没有生效的标准成本版本' END AS ""未匹配原因""
+            FROM cost_match
+            WHERE matched_cost_version IS NULL
+            ORDER BY ""订单时间"",""SKU2""
+        ) TO STDOUT WITH (FORMAT csv, HEADER true)", ctx.RequestAborted);
+    await using var writer = new StreamWriter(ctx.Response.Body, new UTF8Encoding(false), 81920, leaveOpen: true);
+    var buffer = new char[81920];
+    int read;
+    while ((read = await reader.ReadAsync(buffer.AsMemory(), ctx.RequestAborted)) > 0)
+        await writer.WriteAsync(buffer.AsMemory(0, read), ctx.RequestAborted);
+    await writer.FlushAsync(ctx.RequestAborted);
+});
+
+app.MapPost("/api/sales-cost/recalculate", async (HttpContext ctx, SalesCostRecalculationDto request) =>
+{
+    if (!ctx.User.IsInRole("admin") && !ctx.User.IsInRole("成本会计"))
+        return Results.Json(new { message = "仅财务总监或成本会计可执行销售标准成本重算" }, statusCode: 403);
+    var selectedPeriod = (request.Period ?? "").Trim();
+    if (!Regex.IsMatch(selectedPeriod, @"^\d{4}-\d{2}$"))
+        return Results.BadRequest(new { message = "重算必须指定一个明确月份（YYYY-MM），不允许使用全部期间或多选月份" });
+    var selectedCompany = NormCompany(request.Company);
+    var scopePolicy = DataScopeGuard.Current(ctx);
+    if (scopePolicy.Kind == DataScopeKind.Company)
+    {
+        if (selectedCompany != "all" && !string.Equals(selectedCompany, scopePolicy.Value, StringComparison.OrdinalIgnoreCase))
+            return Results.Json(new { code = "DATA_SCOPE_FORBIDDEN", message = "请求的公司超出当前账号的数据范围。" }, statusCode: 403);
+        selectedCompany = scopePolicy.Value!;
+    }
+    var salesFilter = Where(selectedPeriod, "订单时间").Replace("\"订单时间\"", "s.\"订单时间\"")
+        + CompanyAnd(selectedCompany).Replace("\"公司\"", "s.\"公司\"");
+    var cancellationToken = ctx.RequestAborted;
+    await using var db = Db();
+    await db.OpenAsync(cancellationToken);
+    await using var tx = await db.BeginTransactionAsync(cancellationToken);
+    await db.ExecuteAsync(new CommandDefinition("LOCK TABLE fact_sales IN SHARE ROW EXCLUSIVE MODE", transaction: tx, cancellationToken: cancellationToken));
+    var summary = await db.QuerySingleAsync<SalesCostRecalculationSummary>(new CommandDefinition(
+        SalesCostSummarySql(salesFilter), transaction: tx, cancellationToken: cancellationToken));
+    if (summary.RowCount == 0)
+    {
+        await tx.RollbackAsync(cancellationToken);
+        return Results.BadRequest(new { message = $"{selectedPeriod}/{selectedCompany} 没有可重算的销售记录" });
+    }
+    if (summary.UnmatchedRows > 0)
+    {
+        await tx.RollbackAsync(cancellationToken);
+        return Results.Json(new
+        {
+            code = "STANDARD_COST_UNMATCHED",
+            message = $"有 {summary.UnmatchedRows:N0} 行（{summary.UnmatchedSkuCount:N0} 个 SKU2）未匹配标准成本，本次未修改任何销售成本。请先导出明细并补齐标准成本。",
+            period = selectedPeriod,
+            company = selectedCompany,
+            summary = SalesCostSummaryPayload(summary)
+        }, statusCode: StatusCodes.Status409Conflict);
+    }
+
+    var columns = (await db.QueryAsync<string>(new CommandDefinition(@"
+        SELECT column_name FROM information_schema.columns
+        WHERE table_schema='public' AND table_name='fact_sales'
+        ORDER BY ordinal_position", transaction: tx, cancellationToken: cancellationToken))).ToList();
+    var backupDirectory = Path.Combine(builder.Environment.ContentRootPath, "import-backups");
+    var totalRows = await db.ExecuteScalarAsync<long>(new CommandDefinition("SELECT COUNT(*) FROM fact_sales", transaction: tx, cancellationToken: cancellationToken));
+    var backup = await CreateImportBackupAsync(db, tx, "fact_sales", columns, backupDirectory,
+        $"sales-cost-recalculate_{selectedPeriod}_{selectedCompany}.system", ctx.User.Identity?.Name ?? "", totalRows, cancellationToken);
+
+    var cte = SalesCostMatchCte(salesFilter);
+    var updatedRows = await db.ExecuteAsync(new CommandDefinition($@"
+        {cte}
+        UPDATE fact_sales s
+        SET ""直接材料""=m.standard_material*COALESCE(m.""数量"",0),
+            ""委外加工""=m.standard_outsourcing*COALESCE(m.""数量"",0),
+            ""机加人工""=m.standard_machining*COALESCE(m.""数量"",0),
+            ""包装人工""=m.standard_packaging*COALESCE(m.""数量"",0),
+            ""成本版本""=m.matched_cost_version,
+            ""成本匹配状态""='已匹配标准成本'
+        FROM cost_match m
+        WHERE s.ctid=m.sale_row_id AND m.matched_cost_version IS NOT NULL", transaction: tx, cancellationToken: cancellationToken));
+    var previousMatchedCost = summary.PreviousMaterial + summary.PreviousOutsourcing + summary.PreviousMachining + summary.PreviousPackaging;
+    var recalculatedCost = summary.RecalculatedMaterial + summary.RecalculatedOutsourcing + summary.RecalculatedMachining + summary.RecalculatedPackaging;
+    await db.ExecuteAsync(new CommandDefinition(@"
+        INSERT INTO app_sales_cost_recalculation_log(
+            period,company,matched_rows,unmatched_rows,previous_cost,recalculated_cost,performed_by,backup_file)
+        VALUES(@selectedPeriod,@selectedCompany,@matchedRows,0,@previousCost,@recalculatedCost,@performedBy,@backupFile)",
+        new
+        {
+            selectedPeriod,
+            selectedCompany,
+            matchedRows = updatedRows,
+            previousCost = previousMatchedCost,
+            recalculatedCost,
+            performedBy = ctx.User.Identity?.Name ?? "",
+            backupFile = backup.RelativePath
+        }, transaction: tx, cancellationToken: cancellationToken));
+    await tx.CommitAsync(cancellationToken);
+    return Results.Ok(new
+    {
+        ok = true,
+        period = selectedPeriod,
+        company = selectedCompany,
+        updatedRows,
+        summary = SalesCostSummaryPayload(summary),
+        backup,
+        message = $"已按销售日期对应的标准成本版本重算 {updatedRows:N0} 行；重算前已保存 fact_sales 快照。"
+    });
 });
 
 // ============ 经营概览 ============
@@ -1196,10 +2530,11 @@ async Task<Dictionary<string, object>> ComputeOverview(NpgsqlConnection db, stri
     var sw = Where(period, "订单时间"); var ew = Where(period, "月份");
     var sc = CompanyAnd(company); var ec = CompanyAnd(company);   // fact_sales / fact_expense 均有「公司」列
     var s = await db.QuerySingleAsync($@"SELECT
-        COALESCE(SUM(""销售价格""),0)::float8 revenue, COALESCE(SUM(""直接材料""),0)::float8 material,
-        COALESCE(SUM(""委外加工""),0)::float8 outsourcing, COALESCE(SUM(""机加人工""),0)::float8 machining,
-        COALESCE(SUM(""包装人工""),0)::float8 packaging, COALESCE(SUM(""数量""),0)::bigint qty
-        FROM fact_sales WHERE {sw}{sc}");
+        COALESCE(SUM(""有效销售收入""),0)::float8 revenue, COALESCE(SUM(""利润直接材料""),0)::float8 material,
+        COALESCE(SUM(""利润委外加工""),0)::float8 outsourcing, COALESCE(SUM(""利润机加人工""),0)::float8 machining,
+        COALESCE(SUM(""利润包装人工""),0)::float8 packaging, COALESCE(SUM(""数量""),0)::bigint qty
+        FROM vw_sales_profit_base WHERE {sw}{sc}");
+    var salesQuality = await db.QuerySingleAsync<SalesMetricQuality>(SalesMetricQualitySql(sw + sc));
     double rev = s.revenue, mat = s.material, os = s.outsourcing, mac = s.machining, pak = s.packaging;
     double salesDirectCost = mat + os + mac + pak;
     var exp = (await db.QueryAsync<ExpRow>($@"SELECT COALESCE(""一级科目"",'其他') Cat, COALESCE(SUM(""金额""),0)::float8 Amt FROM fact_expense WHERE {ew}{ec} GROUP BY ""一级科目""")).ToList();
@@ -1235,8 +2570,8 @@ async Task<Dictionary<string, object>> ComputeOverview(NpgsqlConnection db, stri
     double expenseScore = MetricScore(expenseRatio, expenseTarget);
     double outsourcingScore = MetricScore(outsourcingRatio, outsourcingTarget);
     double healthScore = grossScore + netScore + expenseScore + outsourcingScore;
-    var pl = (await db.QueryAsync<NameVal>($@"SELECT COALESCE(NULLIF(""产品类别"",''),'未分类') Name, COALESCE(SUM(""销售价格""),0)::float8 Value FROM fact_sales WHERE {sw}{sc} GROUP BY ""产品类别"" ORDER BY Value DESC")).Select(r => new { name = r.Name, value = r.Value });
-    var co = (await db.QueryAsync<NameVal>($@"SELECT COALESCE(NULLIF(""公司"",''),'未分类') Name, COALESCE(SUM(""销售价格""),0)::float8 Value FROM fact_sales WHERE {sw}{sc} GROUP BY ""公司"" ORDER BY Value DESC")).Select(r => new { name = r.Name, value = r.Value });
+    var pl = (await db.QueryAsync<NameVal>($@"SELECT COALESCE(NULLIF(""产品类别"",''),'未分类') Name, COALESCE(SUM(""有效销售收入""),0)::float8 Value FROM vw_sales_profit_base WHERE {sw}{sc} GROUP BY ""产品类别"" ORDER BY Value DESC")).Select(r => new { name = r.Name, value = r.Value });
+    var co = (await db.QueryAsync<NameVal>($@"SELECT COALESCE(NULLIF(""公司"",''),'未分类') Name, COALESCE(SUM(""有效销售收入""),0)::float8 Value FROM vw_sales_profit_base WHERE {sw}{sc} GROUP BY ""公司"" ORDER BY Value DESC")).Select(r => new { name = r.Name, value = r.Value });
     var expenseBreakdown = expDetail
         .GroupBy(x => x.Cat)
         .ToDictionary(
@@ -1253,6 +2588,7 @@ async Task<Dictionary<string, object>> ComputeOverview(NpgsqlConnection db, stri
     return new()
     {
         ["period"] = period, ["revenue"] = rev, ["qty"] = (long)s.qty,
+        ["salesQuality"] = SalesMetricQualityPayload(salesQuality),
         ["cost"] = new { material = mat, outsourcing = os, machining = mac, packaging = pak, manufacturing = mfg, directTotal = salesDirectCost, total = cost },
         ["grossProfit"] = gross, ["grossMargin"] = grossMargin,
         ["expense"] = new Dictionary<string, double> { ["制造费用"] = mfg, ["营业税金及附加"] = tax, ["管理费用"] = adm, ["销售费用"] = sell, ["财务费用"] = fin, ["资产减值损失"] = impair, ["营业外收入"] = nonOpIncome, ["营业外支出"] = nonOpExpense, ["total"] = expTot },
@@ -1758,9 +3094,10 @@ async Task<CvpResult> ComputeCvp(NpgsqlConnection db, string? requestedPeriod, s
     var sw = Where(period, "订单时间"); var ew = Where(period, "月份");
     var sc = CompanyAnd(company); var ec = CompanyAnd(company);
     var expenseWhere = ew.Replace("\"月份\"", "e.\"月份\"") + ec.Replace("\"公司\"", "e.\"公司\"");
-    var s = await db.QuerySingleAsync($@"SELECT COALESCE(SUM(""销售价格""),0)::float8 rev,
-        COALESCE(SUM(""直接材料""+""委外加工""+""包装人工""+""机加人工""),0)::float8 var, COALESCE(SUM(""数量""),0)::bigint qty
-        FROM fact_sales WHERE {sw}{sc}");
+    var s = await db.QuerySingleAsync($@"SELECT COALESCE(SUM(""有效销售收入""),0)::float8 rev,
+        COALESCE(SUM(""利润直接成本""),0)::float8 var, COALESCE(SUM(""数量""),0)::bigint qty
+        FROM vw_sales_profit_base WHERE {sw}{sc}");
+    var salesQuality = await db.QuerySingleAsync<SalesMetricQuality>(SalesMetricQualitySql(sw + sc));
     double rev = s.rev, salesVar = s.var; long qty = s.qty;
     var costSplit = await db.QuerySingleAsync<CvpCostSplit>($@"
         SELECT
@@ -1777,8 +3114,8 @@ async Task<CvpResult> ComputeCvp(NpgsqlConnection db, string? requestedPeriod, s
     double beQty = uCm == 0 ? 0 : fixedCost / uCm;
     double op = contrib - fixedCost;
     var skus = (await db.QueryAsync<SkuRow>($@"SELECT ""SKU2"" Sku2, SUM(""数量"")::bigint Qty,
-        SUM(""销售价格"")::float8 Rev, SUM(""直接材料""+""委外加工""+""包装人工""+""机加人工"")::float8 Var
-        FROM fact_sales WHERE {sw}{sc} GROUP BY ""SKU2"" ORDER BY Rev DESC LIMIT 12"))
+        COALESCE(SUM(""有效销售收入""),0)::float8 Rev, COALESCE(SUM(""利润直接成本""),0)::float8 Var
+        FROM vw_sales_profit_base WHERE {sw}{sc} GROUP BY ""SKU2"" ORDER BY Rev DESC LIMIT 12"))
         .Select(r =>
         {
             var allocatedVarExpense = rev == 0 ? 0 : variableExpense * r.Rev / rev;
@@ -1791,7 +3128,7 @@ async Task<CvpResult> ComputeCvp(NpgsqlConnection db, string? requestedPeriod, s
         beRev, beQty, rev == 0 ? 0 : (rev - beRev) / rev, price, uVar, uCm,
         op == 0 ? 0 : contrib / op, op, skus,
         "边际贡献率=(销售收入-销售四项成本-变动费用池)/销售收入；变动费用池来自 fact_expense 关联 dim_expense_structure 后的变动成本/变动费用",
-        ["fact_sales", "fact_expense", "dim_expense_structure"]);
+        ["vw_sales_profit_base", "fact_expense", "dim_expense_structure"], SalesMetricQualityPayload(salesQuality));
 }
 
 app.MapGet("/api/cvp", async (string? period, string? company) =>
@@ -1818,6 +3155,73 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
         var ew = Where(period, "月份");
         var sc = CompanyAnd(company2);
         var ec = CompanyAnd(company2);
+        var salesQuality = await db.QuerySingleAsync<SalesMetricQuality>(SalesMetricQualitySql(sw + sc));
+
+        var productMatch = await db.QuerySingleAsync<SkuProductMatchSummary>($@"
+            SELECT
+                COUNT(*)::bigint AS RowCount,
+                COUNT(DISTINCT s.""SKU2"")::int AS SkuCount
+            FROM fact_sales s
+            WHERE {sw.Replace("\"订单时间\"", "s.\"订单时间\"")}{sc.Replace("\"公司\"", "s.\"公司\"")}
+              AND COALESCE(TRIM(s.""SKU2""),'')<>''
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM dim_product p
+                  WHERE p.""SKU2""=s.""SKU2"")");
+
+        var priceSalesWhere = sw.Replace("\"订单时间\"", "s.\"订单时间\"")
+            + sc.Replace("\"公司\"", "s.\"公司\"");
+        var priceImpactCte = SkuPriceImpactCte(priceSalesWhere);
+        var priceImpactSql = $@"
+            {priceImpactCte}
+            SELECT
+                sku AS ""Sku"",
+                COALESCE(SUM(ABS(qty)),0)::float8 AS ""WeightedQty"",
+                COALESCE(SUM(CASE WHEN current_price IS NOT NULL THEN ABS(qty)*current_price ELSE 0 END),0)::float8 AS ""CurrentPriceAmount"",
+                COALESCE(SUM(CASE WHEN current_price IS NOT NULL THEN ABS(qty)*previous_price ELSE 0 END),0)::float8 AS ""PreviousPriceAmount"",
+                COALESCE(SUM(CASE WHEN current_price IS NOT NULL THEN (current_price-previous_price)*qty ELSE 0 END),0)::float8 AS ""PriceChangeImpact"",
+                COALESCE(SUM(CASE WHEN current_price IS NOT NULL THEN current_price*qty-revenue ELSE 0 END),0)::float8 AS ""DiscountImpact"",
+                COALESCE(SUM(CASE WHEN current_price IS NOT NULL THEN revenue-previous_price*qty ELSE 0 END),0)::float8 AS ""NetPriceImpact"",
+                COALESCE(SUM(CASE WHEN current_price IS NOT NULL THEN revenue ELSE 0 END),0)::float8 AS ""SalesDetailRevenue"",
+                COALESCE(SUM(CASE WHEN current_price IS NOT NULL THEN current_price*qty ELSE 0 END),0)::float8 AS ""CurrentBaselineRevenue"",
+                COALESCE(SUM(CASE WHEN current_price IS NOT NULL THEN previous_price*qty ELSE 0 END),0)::float8 AS ""PreviousBaselineRevenue"",
+                COALESCE(SUM(CASE WHEN current_price IS NOT NULL THEN ABS(revenue) ELSE 0 END),0)::float8 AS ""MatchedRevenue"",
+                COALESCE(SUM(ABS(revenue)),0)::float8 AS ""AbsoluteRevenue"",
+                COUNT(*) FILTER (WHERE current_price IS NOT NULL)::bigint AS ""MatchedRows"",
+                COUNT(*)::bigint AS ""RowCount"",
+                COUNT(*) FILTER (WHERE baseline_source='成品销售价格历史')::bigint AS ""PriceHistoryBaselineRows"",
+                COUNT(*) FILTER (WHERE baseline_source='销售明细原单价兜底')::bigint AS ""OriginalPriceFallbackRows"",
+                COUNT(DISTINCT current_price_version)::int AS ""PriceVersionCount""
+            FROM sales_priced
+            GROUP BY sku
+            ORDER BY ABS(COALESCE(SUM(CASE WHEN current_price IS NOT NULL THEN revenue-previous_price*qty ELSE 0 END),0)) DESC;
+
+            {priceImpactCte}
+            SELECT
+                ym AS ""Ym"",
+                COALESCE(SUM(CASE WHEN current_price IS NOT NULL THEN (current_price-previous_price)*qty ELSE 0 END),0)::float8 AS ""PriceChangeImpact"",
+                COALESCE(SUM(CASE WHEN current_price IS NOT NULL THEN current_price*qty-revenue ELSE 0 END),0)::float8 AS ""DiscountImpact"",
+                COALESCE(SUM(CASE WHEN current_price IS NOT NULL THEN revenue-previous_price*qty ELSE 0 END),0)::float8 AS ""NetPriceImpact"",
+                COALESCE(SUM(CASE WHEN current_price IS NOT NULL THEN ABS(revenue) ELSE 0 END),0)::float8 AS ""MatchedRevenue"",
+                COALESCE(SUM(ABS(revenue)),0)::float8 AS ""AbsoluteRevenue""
+            FROM sales_priced
+            WHERE ym ~ '^\d{{4}}-\d{{2}}$'
+            GROUP BY ym
+            ORDER BY ym;
+
+            {priceImpactCte}
+            SELECT revenue_source AS ""Source"",
+                   COUNT(*)::bigint AS ""RowCount"",
+                   COALESCE(SUM(revenue),0)::float8 AS ""Revenue"",
+                   COALESCE(SUM(ABS(revenue)),0)::float8 AS ""AbsoluteRevenue""
+            FROM sales_priced
+            GROUP BY revenue_source
+            ORDER BY ABS(COALESCE(SUM(revenue),0)) DESC";
+        using var priceGrid = await db.QueryMultipleAsync(priceImpactSql);
+        var priceImpactRows = (await priceGrid.ReadAsync<SkuPriceImpactBase>()).ToList();
+        var priceImpactTrend = (await priceGrid.ReadAsync<SkuPriceImpactTrend>()).ToList();
+        var priceRevenueSources = (await priceGrid.ReadAsync<PriceImpactRevenueSource>()).ToList();
+        var priceImpactBySku = priceImpactRows.ToDictionary(x => x.Sku, StringComparer.OrdinalIgnoreCase);
 
         var baseRows = (await db.QueryAsync<SkuProfitBase>($@"
             WITH product AS (
@@ -1827,26 +3231,33 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
                     MAX(NULLIF(NULLIF(TRIM(""产品类别""),''),'#REF!')) AS product_category
                 FROM dim_product
                 GROUP BY ""SKU2""
-            ), standard AS (
-                SELECT ""SKU2"", MAX(""单位成本"")::float8 AS standard_unit_cost
-                FROM fact_standard_cost
-                GROUP BY ""SKU2""
             ), sales AS (
                 SELECT
                     COALESCE(NULLIF(""SKU2"",''), NULLIF(""SKU"",''), '未编码') AS sku,
                     MAX(NULLIF(NULLIF(TRIM(""产品类别""),''),'#REF!')) AS category,
                     SUM(COALESCE(""数量"",0))::float8 AS qty,
-                    SUM(COALESCE(""销售价格"",0))::float8 AS revenue,
+                    SUM(COALESCE(""有效销售收入"",0))::float8 AS revenue,
                     SUM(COALESCE(""原单价"",0) * COALESCE(""数量"",0))::float8 AS original_revenue,
-                    SUM(COALESCE(""直接材料"",0))::float8 AS material,
-                    SUM(COALESCE(""委外加工"",0))::float8 AS outsourcing,
-                    SUM(COALESCE(""机加人工"",0))::float8 AS machining,
-                    SUM(COALESCE(""包装人工"",0))::float8 AS packaging,
-                    MIN(COALESCE(""销售单价"",0))::float8 AS min_price,
-                    MAX(COALESCE(""销售单价"",0))::float8 AS max_price,
+                    SUM(COALESCE(""利润直接材料"",0))::float8 AS material,
+                    SUM(COALESCE(""利润委外加工"",0))::float8 AS outsourcing,
+                    SUM(COALESCE(""利润机加人工"",0))::float8 AS machining,
+                    SUM(COALESCE(""利润包装人工"",0))::float8 AS packaging,
+                    MIN(COALESCE(""有效销售单价"",0))::float8 AS min_price,
+                    MAX(COALESCE(""有效销售单价"",0))::float8 AS max_price,
+                    (SUM(CASE WHEN std.standard_unit_cost IS NOT NULL THEN ABS(COALESCE(""数量"",0))*std.standard_unit_cost ELSE 0 END)
+                        / NULLIF(SUM(CASE WHEN std.standard_unit_cost IS NOT NULL THEN ABS(COALESCE(""数量"",0)) ELSE 0 END),0))::float8 AS standard_unit_cost,
                     COUNT(*)::bigint AS row_count,
                     COUNT(DISTINCT {YmExpr("订单时间")})::int AS active_months
-                FROM fact_sales
+                FROM vw_sales_profit_base fs
+                LEFT JOIN LATERAL (
+                    SELECT (COALESCE(c.""直接材料"",0)+COALESCE(c.""委外加工"",0)+COALESCE(c.""机加人工"",0)+COALESCE(c.""包装人工"",0)) AS standard_unit_cost
+                    FROM fact_standard_cost c
+                    WHERE c.""SKU2""=fs.""SKU2""
+                      AND COALESCE(c.""状态"",'启用')='启用'
+                      AND c.""生效日期""<={SalesOrderDateSql("fs")}
+                      AND (c.""失效日期"" IS NULL OR {SalesOrderDateSql("fs")}<c.""失效日期"")
+                    ORDER BY c.""生效日期"" DESC LIMIT 1
+                ) std ON true
                 WHERE {sw}{sc}
                 GROUP BY COALESCE(NULLIF(""SKU2"",''), NULLIF(""SKU"",''), '未编码')
             )
@@ -1863,12 +3274,11 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
                 s.packaging AS Packaging,
                 s.min_price AS MinPrice,
                 s.max_price AS MaxPrice,
-                st.standard_unit_cost AS StandardUnitCost,
+                s.standard_unit_cost AS StandardUnitCost,
                 s.row_count AS RowCount,
                 s.active_months AS ActiveMonths
             FROM sales s
             LEFT JOIN product p ON p.""SKU2"" = s.sku
-            LEFT JOIN standard st ON st.""SKU2"" = s.sku
             ORDER BY s.revenue DESC")).ToList();
 
         var expense = await db.QuerySingleAsync<SkuProfitExpense>($@"
@@ -1884,6 +3294,7 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
 
         var rows = baseRows.Select(x =>
         {
+            priceImpactBySku.TryGetValue(x.Sku, out var priceImpact);
             var directCost = x.Material + x.Outsourcing + x.Machining + x.Packaging;
             var revenueShare = totalRevenue == 0 ? 0 : x.Revenue / totalRevenue;
             var costShare = totalDirectCost == 0 ? revenueShare : directCost / totalDirectCost;
@@ -1904,6 +3315,19 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
                 revenue = x.Revenue,
                 originalRevenue = x.OriginalRevenue,
                 discountImpact = x.OriginalRevenue - x.Revenue,
+                currentReferencePrice = priceImpact == null || priceImpact.WeightedQty == 0 ? (double?)null : priceImpact.CurrentPriceAmount / priceImpact.WeightedQty,
+                previousReferencePrice = priceImpact == null || priceImpact.WeightedQty == 0 ? (double?)null : priceImpact.PreviousPriceAmount / priceImpact.WeightedQty,
+                priceMatchedQty = priceImpact?.WeightedQty ?? 0,
+                salesDetailRevenue = priceImpact?.SalesDetailRevenue ?? 0,
+                currentBaselineRevenue = priceImpact?.CurrentBaselineRevenue ?? 0,
+                previousBaselineRevenue = priceImpact?.PreviousBaselineRevenue ?? 0,
+                priceChangeImpact = priceImpact?.PriceChangeImpact ?? 0,
+                discountRevenueImpact = -(priceImpact?.DiscountImpact ?? 0),
+                netPriceImpact = priceImpact?.NetPriceImpact ?? 0,
+                priceBaselineCoverage = priceImpact == null || priceImpact.AbsoluteRevenue == 0 ? 0 : priceImpact.MatchedRevenue / priceImpact.AbsoluteRevenue,
+                priceVersionCount = priceImpact?.PriceVersionCount ?? 0,
+                priceHistoryBaselineRows = priceImpact?.PriceHistoryBaselineRows ?? 0,
+                originalPriceFallbackRows = priceImpact?.OriginalPriceFallbackRows ?? 0,
                 directCost,
                 material = x.Material,
                 outsourcing = x.Outsourcing,
@@ -1933,15 +3357,15 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
         var monthlySales = (await db.QueryAsync<SkuProfitMonthlyBase>($@"
             SELECT
                 {YmExpr("订单时间")} AS Ym,
-                SUM(COALESCE(""销售价格"",0))::float8 AS Revenue,
+                SUM(COALESCE(""有效销售收入"",0))::float8 AS Revenue,
                 SUM(COALESCE(""数量"",0))::float8 AS Qty,
-                SUM(COALESCE(""直接材料"",0)+COALESCE(""委外加工"",0)+COALESCE(""机加人工"",0)+COALESCE(""包装人工"",0))::float8 AS DirectCost,
+                SUM(COALESCE(""利润直接成本"",0))::float8 AS DirectCost,
                 COUNT(DISTINCT COALESCE(NULLIF(""SKU2"",''), NULLIF(""SKU"",'')))::int AS SkuCount
-            FROM fact_sales
+            FROM vw_sales_profit_base
             WHERE {sw}{sc}
             GROUP BY {YmExpr("订单时间")}
             HAVING {YmExpr("订单时间")} ~ '^\d{{4}}-\d{{2}}$'
-            ORDER BY Ym")).ToList();
+            ORDER BY Ym")).ToDictionary(x => x.Ym, StringComparer.OrdinalIgnoreCase);
         var monthlyExpenses = (await db.QueryAsync<SkuProfitMonthlyExpense>($@"
             SELECT
                 {YmExpr("月份")} AS Ym,
@@ -1950,9 +3374,14 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
             FROM fact_expense
             WHERE {ew}{ec}
             GROUP BY {YmExpr("月份")}")).ToDictionary(x => x.Ym, StringComparer.OrdinalIgnoreCase);
-        var trend = monthlySales.Select(x =>
+        var trend = monthlySales.Keys
+        .Union(monthlyExpenses.Keys, StringComparer.OrdinalIgnoreCase)
+        .OrderBy(ym => ym, StringComparer.OrdinalIgnoreCase)
+        .Select(ym =>
         {
-            monthlyExpenses.TryGetValue(x.Ym, out var e);
+            monthlySales.TryGetValue(ym, out var x);
+            monthlyExpenses.TryGetValue(ym, out var e);
+            x ??= new SkuProfitMonthlyBase(ym, 0, 0, 0, 0);
             var manufacturing = e?.Manufacturing ?? 0;
             var periodExpense = e?.PeriodExpense ?? 0;
             var operatingProfit = x.Revenue - x.DirectCost - manufacturing - periodExpense;
@@ -1972,11 +3401,23 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
 
         var allocatedManufacturingTotal = rows.Sum(x => x.allocatedManufacturing);
         var allocatedPeriodExpenseTotal = rows.Sum(x => x.allocatedPeriodExpense);
+        var unallocatedManufacturing = expense.Manufacturing - allocatedManufacturingTotal;
+        var unallocatedPeriodExpense = expense.PeriodExpense - allocatedPeriodExpenseTotal;
         var totalDirectContribution = totalRevenue - totalDirectCost;
-        var totalGrossProfit = rows.Sum(x => x.grossProfit);
-        var totalOperatingProfit = rows.Sum(x => x.operatingProfit);
+        var allocatedGrossProfit = rows.Sum(x => x.grossProfit);
+        var allocatedOperatingProfit = rows.Sum(x => x.operatingProfit);
+        var totalGrossProfit = allocatedGrossProfit - unallocatedManufacturing;
+        var totalOperatingProfit = allocatedOperatingProfit - unallocatedManufacturing - unallocatedPeriodExpense;
         var positiveProfit = rows.Where(x => x.operatingProfit > 0).Sum(x => x.operatingProfit);
         var top10Positive = rows.Where(x => x.operatingProfit > 0).Take(10).Sum(x => x.operatingProfit);
+        var totalPriceChangeImpact = priceImpactRows.Sum(x => x.PriceChangeImpact);
+        var totalDiscountImpact = priceImpactRows.Sum(x => x.DiscountImpact);
+        var totalNetPriceImpact = priceImpactRows.Sum(x => x.NetPriceImpact);
+        var totalSalesDetailRevenue = priceImpactRows.Sum(x => x.SalesDetailRevenue);
+        var totalCurrentBaselineRevenue = priceImpactRows.Sum(x => x.CurrentBaselineRevenue);
+        var totalPreviousBaselineRevenue = priceImpactRows.Sum(x => x.PreviousBaselineRevenue);
+        var totalPriceMatchedRevenue = priceImpactRows.Sum(x => x.MatchedRevenue);
+        var totalPriceAbsoluteRevenue = priceImpactRows.Sum(x => x.AbsoluteRevenue);
         return Results.Ok(new
         {
             period,
@@ -1984,7 +3425,53 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
             allocation = new
             {
                 manufacturing = "制造费用按SKU直接成本占比分摊",
-                periodExpense = "营业税金及附加、管理费用、销售费用、财务费用按SKU收入占比分摊"
+                periodExpense = "营业税金及附加、管理费用、销售费用、财务费用按SKU收入占比分摊",
+                unallocated = "没有可分摊销售或分摊基数为零时，费用仍计入汇总经营利润，并单独列为未分摊费用"
+            },
+            salesQuality = SalesMetricQualityPayload(salesQuality),
+            productMatch = new
+            {
+                unmatchedRowCount = productMatch.RowCount,
+                unmatchedSkuCount = productMatch.SkuCount
+            },
+            priceImpact = new
+            {
+                calculation = "销售明细收入统一取 vw_sales_profit_base.有效销售收入，并按有效收入来源区分收入快照、成交单价补算和价格表补算：优先保留收入快照，快照为空时依次按成交单价、销售日期有效价格补算；本期基准收入=销售日期有效的本期基准价×销量；调价影响=本期基准收入-上一版基准收入；折扣/溢价影响=销售明细收入-本期基准收入；净价格影响=销售明细收入-上一版基准收入。价格历史未匹配时才用销售明细原单价兜底；首版价格没有上一版时按本期基准处理。",
+                dataSources = new[] { "vw_sales_profit_base.有效销售收入/有效收入来源/订单时间/SKU/SKU2/原单价/数量", "dim_product_price.SKU/公司/未税单价/生效日期/失效日期/价格版本" },
+                revenueSources = priceRevenueSources.Select(x => new
+                {
+                    source = x.Source,
+                    rowCount = x.RowCount,
+                    revenue = x.Revenue,
+                    absoluteRevenue = x.AbsoluteRevenue
+                }).ToList(),
+                summary = new
+                {
+                    salesDetailRevenue = totalSalesDetailRevenue,
+                    currentBaselineRevenue = totalCurrentBaselineRevenue,
+                    previousBaselineRevenue = totalPreviousBaselineRevenue,
+                    unmatchedSalesDetailRevenue = totalRevenue - totalSalesDetailRevenue,
+                    priceChangeImpact = totalPriceChangeImpact,
+                    discountImpact = totalDiscountImpact,
+                    discountRevenueImpact = -totalDiscountImpact,
+                    netPriceImpact = totalNetPriceImpact,
+                    matchedRevenue = totalPriceMatchedRevenue,
+                    absoluteRevenue = totalPriceAbsoluteRevenue,
+                    baselineCoverage = totalPriceAbsoluteRevenue == 0 ? 0 : totalPriceMatchedRevenue / totalPriceAbsoluteRevenue,
+                    matchedRows = priceImpactRows.Sum(x => x.MatchedRows),
+                    rowCount = priceImpactRows.Sum(x => x.RowCount),
+                    priceHistoryBaselineRows = priceImpactRows.Sum(x => x.PriceHistoryBaselineRows),
+                    originalPriceFallbackRows = priceImpactRows.Sum(x => x.OriginalPriceFallbackRows)
+                },
+                trend = priceImpactTrend.Select(x => new
+                {
+                    ym = x.Ym,
+                    priceChangeImpact = x.PriceChangeImpact,
+                    discountImpact = x.DiscountImpact,
+                    discountRevenueImpact = -x.DiscountImpact,
+                    netPriceImpact = x.NetPriceImpact,
+                    baselineCoverage = x.AbsoluteRevenue == 0 ? 0 : x.MatchedRevenue / x.AbsoluteRevenue
+                }).ToList()
             },
             summary = new
             {
@@ -1998,12 +3485,13 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
                 directMargin = totalRevenue == 0 ? 0 : totalDirectContribution / totalRevenue,
                 manufacturing = allocatedManufacturingTotal,
                 sourceManufacturing = expense.Manufacturing,
-                unallocatedManufacturing = expense.Manufacturing - allocatedManufacturingTotal,
+                unallocatedManufacturing,
                 grossProfit = totalGrossProfit,
                 grossMargin = totalRevenue == 0 ? 0 : totalGrossProfit / totalRevenue,
                 periodExpense = allocatedPeriodExpenseTotal,
                 sourcePeriodExpense = expense.PeriodExpense,
-                unallocatedPeriodExpense = expense.PeriodExpense - allocatedPeriodExpenseTotal,
+                unallocatedPeriodExpense,
+                allocatedOperatingProfit,
                 operatingProfit = totalOperatingProfit,
                 operatingMargin = totalRevenue == 0 ? 0 : totalOperatingProfit / totalRevenue,
                 lossAmount = -rows.Where(x => x.operatingProfit < 0).Sum(x => x.operatingProfit),
@@ -2014,6 +3502,122 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
         });
     }
     catch (Exception ex) { return Results.Problem(ex.ToString()); }
+});
+
+app.MapGet("/api/sku-profitability/price-impact-export", async (HttpContext ctx, string? period, string? company, string? type) =>
+{
+    period = NormPeriod(period);
+    var company2 = NormCompany(company);
+    var exportType = (type ?? "all").Trim().ToLowerInvariant();
+    var exportConfig = exportType switch
+    {
+        "all" => (Filter: "TRUE", Suffix: "all"),
+        "price-change" or "price_change" => (Filter: "current_price IS NOT NULL AND ABS((current_price-previous_price)*qty)>0.000001", Suffix: "price_change"),
+        "discount" => (Filter: "current_price IS NOT NULL AND ABS(revenue-current_price*qty)>0.000001", Suffix: "discount_premium"),
+        "net" => (Filter: "current_price IS NOT NULL AND ABS(revenue-previous_price*qty)>0.000001", Suffix: "net_price"),
+        "unmatched" => (Filter: "current_price IS NULL", Suffix: "unmatched_baseline"),
+        _ => (Filter: "", Suffix: "")
+    };
+    if (string.IsNullOrEmpty(exportConfig.Filter))
+    {
+        ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+        await ctx.Response.WriteAsJsonAsync(new { message = "价格影响明细类型必须为 all、price-change（兼容 price_change）、discount、net 或 unmatched" }, ctx.RequestAborted);
+        return;
+    }
+    var salesFilter = Where(period, "订单时间").Replace("\"订单时间\"", "s.\"订单时间\"")
+        + CompanyAnd(company2).Replace("\"公司\"", "s.\"公司\"");
+
+    await using var db = Db();
+    await db.OpenAsync(ctx.RequestAborted);
+    var fileName = $"sales_price_impact_{exportConfig.Suffix}_{DateTime.Now:yyyyMMdd_HHmmss}.csv";
+    ctx.Response.ContentType = "text/csv; charset=utf-8";
+    ctx.Response.Headers.ContentDisposition = $"attachment; filename=\"{fileName}\"";
+    ctx.Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+    await ctx.Response.Body.WriteAsync(Encoding.UTF8.GetPreamble(), ctx.RequestAborted);
+
+    using var reader = await db.BeginTextExportAsync($@"
+        COPY (
+            {SkuPriceImpactCte(salesFilter)}
+            SELECT
+                order_time AS ""订单时间"",
+                company AS ""公司"",
+                sales_sku AS ""SKU"",
+                sales_sku2 AS ""SKU2"",
+                qty AS ""销量"",
+                revenue_source AS ""销售明细收入来源"",
+                revenue AS ""销售明细收入"",
+                previous_price AS ""上一版基准单价"",
+                CASE WHEN current_price IS NOT NULL THEN previous_price*qty END AS ""上一版基准收入"",
+                previous_effective_from AS ""上一版生效日期"",
+                previous_price_version AS ""上一版价格版本"",
+                current_price AS ""本期基准单价"",
+                CASE WHEN current_price IS NOT NULL THEN current_price*qty END AS ""本期基准收入"",
+                current_effective_from AS ""本期生效日期"",
+                current_price_version AS ""本期价格版本"",
+                CASE WHEN current_price IS NOT NULL THEN (current_price-previous_price)*qty END AS ""调价影响"",
+                CASE WHEN current_price IS NOT NULL THEN revenue-current_price*qty END AS ""折扣溢价影响"",
+                CASE WHEN current_price IS NOT NULL THEN revenue-previous_price*qty END AS ""净价格影响"",
+                baseline_source AS ""基准价来源""
+            FROM sales_priced
+            WHERE {exportConfig.Filter}
+            ORDER BY sale_date, sales_sku, sales_sku2
+        ) TO STDOUT WITH (FORMAT csv, HEADER true)", ctx.RequestAborted);
+    await using var writer = new StreamWriter(ctx.Response.Body, new UTF8Encoding(false), 81920, leaveOpen: true);
+    var buffer = new char[81920];
+    int read;
+    while ((read = await reader.ReadAsync(buffer.AsMemory(), ctx.RequestAborted)) > 0)
+        await writer.WriteAsync(buffer.AsMemory(0, read), ctx.RequestAborted);
+    await writer.FlushAsync(ctx.RequestAborted);
+});
+
+app.MapGet("/api/sku-profitability/unmatched-product-export", async (HttpContext ctx, string? period, string? company) =>
+{
+    period = NormPeriod(period);
+    var company2 = NormCompany(company);
+    var sw = Where(period, "订单时间").Replace("\"订单时间\"", "s.\"订单时间\"");
+    var sc = CompanyAnd(company2).Replace("\"公司\"", "s.\"公司\"");
+
+    await using var db = Db();
+    await db.OpenAsync(ctx.RequestAborted);
+    var fileName = $"sales_sku2_unmatched_product_{DateTime.Now:yyyyMMdd_HHmmss}.csv";
+    ctx.Response.ContentType = "text/csv; charset=utf-8";
+    ctx.Response.Headers.ContentDisposition = $"attachment; filename=\"{fileName}\"";
+    ctx.Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+    await ctx.Response.Body.WriteAsync(Encoding.UTF8.GetPreamble(), ctx.RequestAborted);
+
+    using var reader = await db.BeginTextExportAsync($@"
+        COPY (
+            SELECT
+                s.""订单时间"",
+                s.""公司"",
+                s.""SKU"",
+                s.""SKU2"",
+                s.""产品类别"",
+                s.""原单价"",
+                s.""折扣"",
+                s.""销售单价"",
+                s.""数量"",
+                s.""销售价格"",
+                s.""直接材料"",
+                s.""委外加工"",
+                s.""机加人工"",
+                s.""包装人工"",
+                '成品维度缺少销售SKU2' AS ""未匹配原因""
+            FROM fact_sales s
+            WHERE {sw}{sc}
+              AND COALESCE(TRIM(s.""SKU2""),'')<>''
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM dim_product p
+                  WHERE p.""SKU2""=s.""SKU2"")
+            ORDER BY s.""订单时间"", s.""SKU2"", s.""SKU""
+        ) TO STDOUT WITH (FORMAT csv, HEADER true)", ctx.RequestAborted);
+    await using var writer = new StreamWriter(ctx.Response.Body, new UTF8Encoding(false), 81920, leaveOpen: true);
+    var buffer = new char[81920];
+    int read;
+    while ((read = await reader.ReadAsync(buffer.AsMemory(), ctx.RequestAborted)) > 0)
+        await writer.WriteAsync(buffer.AsMemory(0, read), ctx.RequestAborted);
+    await writer.FlushAsync(ctx.RequestAborted);
 });
 
 // ============ 生产成本分析 ============
@@ -2323,28 +3927,8 @@ app.MapGet("/api/production", async (string? period) =>
             WHEN COALESCE(""生产入库"",0) + COALESCE(""委外进货"",0) > 0
             THEN COALESCE(""生产入库"",0)::float8 / (COALESCE(""生产入库"",0) + COALESCE(""委外进货"",0))
             ELSE 0 END";
-        const string productPriceCtes = @"
-            product_by_sku AS (
-                SELECT ""SKU"", MAX(""未税单价"")::float8 UnitPrice
-                FROM dim_product WHERE COALESCE(""SKU"",'')<>'' GROUP BY ""SKU""
-            ), product_by_code AS (
-                SELECT ""品号"", MAX(""未税单价"")::float8 UnitPrice
-                FROM dim_product WHERE COALESCE(""品号"",'')<>'' GROUP BY ""品号""
-            ), product_by_sku2 AS (
-                SELECT ""SKU2"", MAX(""未税单价"")::float8 UnitPrice
-                FROM dim_product WHERE COALESCE(""SKU2"",'')<>'' GROUP BY ""SKU2""
-            )";
-
         var finished = await db.QuerySingleAsync<ProductionReceiptSummary>($@"
-            WITH {productPriceCtes}, priced AS (
-                SELECT r.*,
-                       COALESCE(ps.UnitPrice, pc.UnitPrice, ps2.UnitPrice) AS TaxExclusivePrice
-                FROM fact_finished_goods_receipt r
-                LEFT JOIN product_by_sku ps ON r.""品名""=ps.""SKU""
-                LEFT JOIN product_by_code pc ON r.""产品品号""=pc.""品号""
-                LEFT JOIN product_by_sku2 ps2 ON r.""SKU2""=ps2.""SKU2""
-                WHERE {fw.Replace("\"日期\"", "r.\"日期\"")}
-            )
+            WITH {ProductionPriceMatchCtes(fw.Replace("\"日期\"", "r.\"日期\""))}
             SELECT
                 COALESCE(SUM(COALESCE(""生产入库"",0) * COALESCE(TaxExclusivePrice,0)),0)::float8 OutputValue,
                 COALESCE(SUM(""生产入库""),0)::float8 ReceiptQty,
@@ -2354,7 +3938,7 @@ app.MapGet("/api/production", async (string? period) =>
                 0::float8 MachiningLabor,
                 COALESCE(SUM(CASE WHEN TaxExclusivePrice IS NOT NULL THEN ""生产入库"" ELSE 0 END),0)::float8 PriceMatchedQty,
                 COALESCE(SUM(CASE WHEN TaxExclusivePrice IS NULL THEN ""生产入库"" ELSE 0 END),0)::float8 PriceUnmatchedQty
-            FROM priced");
+            FROM priced_finished");
 
         var semiFinished = await db.QuerySingleAsync<ProductionReceiptSummary>($@"
             SELECT
@@ -2386,6 +3970,29 @@ app.MapGet("/api/production", async (string? period) =>
               AND COALESCE(r.""生产入库"",0)>0
             GROUP BY 1
             ORDER BY 1")).ToList();
+        var unmatchedStandardHourSkus = (await db.QueryAsync($@"
+            WITH unit_hours AS (
+                SELECT btrim(""元件品号"") ComponentCode
+                FROM dim_standard_hours
+                WHERE COALESCE(btrim(""元件品号""),'')<>''
+                GROUP BY btrim(""元件品号"")
+            )
+            SELECT {YmExpr("日期").Replace("\"日期\"", "r.\"日期\"")} AS ""ym"",
+                   btrim(r.""产品品号"") AS ""productCode"",
+                   COALESCE(MAX(NULLIF(btrim(r.""品名""),'')),'') AS ""productName"",
+                   COALESCE(MAX(NULLIF(btrim(r.""规格""),'')),'') AS ""spec"",
+                   COALESCE(SUM(r.""生产入库""),0)::float8 AS ""unmatchedReceiptQty"",
+                   COUNT(DISTINCT NULLIF(btrim(r.""工单编号""),''))::int AS ""workOrderCount"",
+                   MIN(r.""日期"") AS ""minReceiptDate"",
+                   MAX(r.""日期"") AS ""maxReceiptDate"",
+                   '标准工时表缺少元件品号' AS ""reason""
+            FROM fact_semi_finished_receipt r
+            LEFT JOIN unit_hours h ON btrim(r.""产品品号"")=h.ComponentCode
+            WHERE {fw.Replace("\"日期\"", "r.\"日期\"")}
+              AND COALESCE(r.""生产入库"",0)>0
+              AND h.ComponentCode IS NULL
+            GROUP BY 1, btrim(r.""产品品号"")
+            ORDER BY 1, ""unmatchedReceiptQty"" DESC, ""productCode""")).ToList();
         var standardHours = efficiencyBase.Sum(x => x.StandardHours);
         var standardMatchedQty = efficiencyBase.Sum(x => x.MatchedQty);
         var standardUnmatchedQty = efficiencyBase.Sum(x => x.UnmatchedQty);
@@ -2471,15 +4078,7 @@ app.MapGet("/api/production", async (string? period) =>
             .ToList();
 
         var trendBase = (await db.QueryAsync<ProductionValueTrend>($@"
-            WITH {productPriceCtes}, priced_finished AS (
-                SELECT r.*,
-                       COALESCE(ps.UnitPrice, pc.UnitPrice, ps2.UnitPrice) AS TaxExclusivePrice
-                FROM fact_finished_goods_receipt r
-                LEFT JOIN product_by_sku ps ON r.""品名""=ps.""SKU""
-                LEFT JOIN product_by_code pc ON r.""产品品号""=pc.""品号""
-                LEFT JOIN product_by_sku2 ps2 ON r.""SKU2""=ps2.""SKU2""
-                WHERE {fw.Replace("\"日期\"", "r.\"日期\"")}
-            ), finished AS (
+            WITH {ProductionPriceMatchCtes(fw.Replace("\"日期\"", "r.\"日期\""))}, finished AS (
                 SELECT {YmExpr("日期")} Ym,
                        SUM(COALESCE(""生产入库"",0) * COALESCE(TaxExclusivePrice,0))::float8 FinishedOutputValue,
                        SUM(COALESCE(""材料成本"",0) * ({share}))::float8 FinishedDirectMaterial,
@@ -2525,7 +4124,9 @@ app.MapGet("/api/production", async (string? period) =>
                 packagingLabor,
                 priceMatchedQty = finished.PriceMatchedQty,
                 priceUnmatchedQty = finished.PriceUnmatchedQty,
-                priceMatchRate = finished.ReceiptQty == 0 ? 0 : finished.PriceMatchedQty / finished.ReceiptQty
+                priceMatchRate = finished.ReceiptQty == 0 ? 0 : finished.PriceMatchedQty / finished.ReceiptQty,
+                priceSource = "dim_product_price",
+                priceScope = "按入库日期匹配公司=全部/all的启用价格；依次按SKU、品号映射SKU、SKU2匹配"
             },
             semiFinished = new
             {
@@ -2546,6 +4147,7 @@ app.MapGet("/api/production", async (string? period) =>
                 matchedReceiptQty = standardMatchedQty,
                 unmatchedReceiptQty = standardUnmatchedQty,
                 standardMatchRate = semiFinished.ReceiptQty == 0 ? 0 : standardMatchedQty / semiFinished.ReceiptQty,
+                unmatchedSkus = unmatchedStandardHourSkus,
                 trend = efficiencyTrend
             },
             laborAllocation = new
@@ -2599,7 +4201,7 @@ app.MapGet("/api/production", async (string? period) =>
             },
             trend,
             payrollMonthYearAmbiguous,
-            calculation = "成品与半成品入库数量均只取生产入库列，委外进货不计入；机加人工先取薪资表中机加组、生产-直接人工的企业负担总额。人工工时分摊按月份＋用工性质逐池勾稽，只有分摊工时与同池薪资出勤工时差异不超过 MAX(1小时,2%) 的池才生效并按小时人工成本重分配：机加正常生产/返工计入半成品机加人工，机加组包装支援转入成品包装人工，打样及其他工时单独披露；未维护、未勾稽完整或缺少薪资的池整池回退旧口径，不允许跨月份或用工性质抵消。包装组本组正常生产使用 PACKAGING_NORMAL，成本属于包装组薪资基础额，仅作去向与逐池勾稽展示，不重复增加包装人工。生产效率=标准应耗工时÷已勾稽分摊池的机加作业工时加回退池的薪资出勤工时。材料/加工等入库成本按生产入库数量占生产入库+委外进货的比例归集"
+            calculation = "成品生产入库产值=生产入库数量×成品销售价格历史中入库日期有效的未税单价；生产入库表无公司字段，因此只匹配公司=全部/all的启用价格，依次按SKU、品号映射SKU、SKU2匹配。成品与半成品入库数量均只取生产入库列，委外进货不计入；机加人工先取薪资表中机加组、生产-直接人工的企业负担总额。人工工时分摊按月份＋用工性质逐池勾稽，只有分摊工时与同池薪资出勤工时差异不超过 MAX(1小时,2%) 的池才生效并按小时人工成本重分配：机加正常生产/返工计入半成品机加人工，机加组包装支援转入成品包装人工，打样及其他工时单独披露；未维护、未勾稽完整或缺少薪资的池整池回退旧口径，不允许跨月份或用工性质抵消。包装组本组正常生产使用 PACKAGING_NORMAL，成本属于包装组薪资基础额，仅作去向与逐池勾稽展示，不重复增加包装人工。生产效率=标准应耗工时÷已勾稽分摊池的机加作业工时加回退池的薪资出勤工时。材料/加工等入库成本按生产入库数量占生产入库+委外进货的比例归集"
         });
     }
     catch (Exception ex) { return Results.Problem(ex.ToString()); }
@@ -2619,243 +4221,136 @@ app.MapGet("/api/outsourcing-payment", async (HttpContext httpCtx, string? perio
         var ow = Where(period, "验收/退货日").Replace("\"验收/退货日\"", "o.\"验收/退货日\"") + siteAnd;
 
         var rows = (await db.QueryAsync($@"
-            WITH cost AS (
-                SELECT ""元件品号"", MAX(""合计"")::float8 unit_cost
-                FROM fact_semi_finished_cost
-                GROUP BY ""元件品号""
-            ),
-            unit_weights AS (
-                SELECT ""品名"", MAX(""重量"")::float8 AS unit_weight
-                FROM dim_outsourcing_weight
-                GROUP BY ""品名""
-            ),
-            process_names AS (
-                SELECT DISTINCT ON (""工艺编号"")
-                    ""工艺编号"",
-                    ""项目名称""
-                FROM dim_outsourcing_price
-                WHERE NULLIF(""项目名称"", '') IS NOT NULL
-                ORDER BY ""工艺编号"", to_date(""生效日期"", 'YYYY-MM-DD') DESC
-            ),
-            priced AS (
-                SELECT
-                    {YmExpr("验收/退货日").Replace("\"验收/退货日\"", "o.\"验收/退货日\"")} AS ym,
-                    o.""委外供应商"" AS supplier_code,
-                    COALESCE(NULLIF(o.""供应商简称"", ''), o.""委外供应商"") AS supplier_name,
-                    o.""工艺""::text AS process_code,
-                    COALESCE(pn.""项目名称"", p.""项目名称"", o.""工艺""::text) AS process_name,
-                    COALESCE(p.""单价"", o.""委外单价"", 0)::float8 AS effective_price,
-                    o.""委外单价""::float8 AS document_price,
-                    COALESCE(o.""计价数量"", 0)::float8 AS bill_qty,
-                    COALESCE(o.""验收/退货数量"", 0)::float8 AS receipt_qty,
-                    COALESCE(o.""原币金额合计"", 0)::float8 AS original_amount_with_tax,
-                    COALESCE(w.unit_weight, 0)::float8 AS unit_weight,
-                    COALESCE(o.""报废数量"", 0)::float8 AS scrap_qty,
-                    COALESCE(c.unit_cost, 0)::float8 AS scrap_unit_cost,
-                    CASE WHEN o.""异动别""='退货' THEN -1 ELSE 1 END AS sign
-                FROM fact_outsourcing_receipt o
-                LEFT JOIN LATERAL (
-                    SELECT p.""项目名称"", p.""单价"", p.""生效日期""
-                    FROM dim_outsourcing_price p
-                    WHERE p.""工艺编号"" = o.""工艺""
-                      AND p.""委外供应商"" = o.""委外供应商""
-                      AND to_date(p.""生效日期"", 'YYYY-MM-DD') <= to_date(o.""验收/退货日"", 'YYYY-MM-DD')
-                    ORDER BY to_date(p.""生效日期"", 'YYYY-MM-DD') DESC
-                    LIMIT 1
-                ) p ON true
-                LEFT JOIN process_names pn ON pn.""工艺编号"" = o.""工艺""
-                LEFT JOIN unit_weights w ON w.""品名"" = o.""品名""
-                LEFT JOIN cost c ON o.""品号"" = c.""元件品号""
-                WHERE {ow}
-            )
             SELECT
-                ym,
-                supplier_code AS ""supplierCode"",
-                supplier_name AS ""supplierName"",
-                process_code AS ""processCode"",
-                process_name AS ""processName"",
-                COALESCE(SUM(sign * bill_qty),0)::float8 AS ""billQty"",
-                COALESCE(SUM(sign * receipt_qty),0)::float8 AS ""receiptQty"",
-                COALESCE(SUM(sign * unit_weight * receipt_qty),0)::float8 AS ""chargeWeight"",
-                COALESCE(SUM(scrap_qty),0)::float8 AS ""scrapQty"",
-                COALESCE(SUM(sign * unit_weight * effective_price * receipt_qty),0)::float8 AS ""payable"",
-                COALESCE(SUM(sign * original_amount_with_tax),0)::float8 AS ""originalAmountWithTax"",
-                COALESCE(SUM(scrap_qty * scrap_unit_cost),0)::float8 AS ""deduct"",
-                COALESCE(SUM(sign * unit_weight * effective_price * receipt_qty) - SUM(scrap_qty * scrap_unit_cost),0)::float8 AS ""netPayable"",
-                COALESCE(AVG(NULLIF(effective_price,0)),0)::float8 AS ""avgEffectivePrice"",
-                COALESCE(AVG(NULLIF(document_price,0)),0)::float8 AS ""avgDocumentPrice"",
+                {YmExpr("验收/退货日").Replace("\"验收/退货日\"", "o.\"验收/退货日\"")} AS ym,
+                o.""委外供应商"" AS ""supplierCode"",
+                COALESCE(NULLIF(o.""供应商简称"",''),o.""委外供应商"") AS ""supplierName"",
+                o.""工艺""::text AS ""processCode"",
+                o.process_name AS ""processName"",
+                COALESCE(SUM(o.direction*o.billing_qty),0)::float8 AS ""billQty"",
+                COALESCE(SUM(o.direction*o.receipt_qty),0)::float8 AS ""receiptQty"",
+                COALESCE(SUM(o.direction*o.charge_weight),0)::float8 AS ""chargeWeight"",
+                COALESCE(SUM(o.""报废数量""),0)::float8 AS ""scrapQty"",
+                COALESCE(SUM(o.payable),0)::float8 AS ""payable"",
+                COALESCE(SUM(o.direction*COALESCE(o.""原币金额合计"",0)),0)::float8 AS ""originalAmountWithTax"",
+                COALESCE(SUM(COALESCE(o.""报废数量"",0)*COALESCE(o.scrap_unit_cost,0)),0)::float8 AS ""deduct"",
+                COALESCE(SUM(o.payable)-SUM(COALESCE(o.""报废数量"",0)*COALESCE(o.scrap_unit_cost,0)),0)::float8 AS ""netPayable"",
+                COALESCE(AVG(NULLIF(o.effective_price,0)),0)::float8 AS ""avgEffectivePrice"",
+                COALESCE(AVG(NULLIF(o.""委外单价"",0)),0)::float8 AS ""avgDocumentPrice"",
+                STRING_AGG(DISTINCT o.pricing_method, '、' ORDER BY o.pricing_method) AS ""pricingMethods"",
                 COUNT(*)::int AS ""rowCount""
-            FROM priced
-            GROUP BY ym, supplier_code, supplier_name, process_code, process_name
-            ORDER BY ym DESC, ""payable"" DESC, supplier_name, process_name", scopeParams)).ToList();
+            FROM vw_outsourcing_payment_base o
+            WHERE {ow}
+            GROUP BY ym,o.""委外供应商"",COALESCE(NULLIF(o.""供应商简称"",''),o.""委外供应商""),o.""工艺"",o.process_name
+            ORDER BY ym DESC,""payable"" DESC,""supplierName"",o.process_name", scopeParams)).ToList();
 
         var unmatchedPrices = (await db.QueryAsync($@"
-            WITH process_names AS (
-                SELECT DISTINCT ON (""工艺编号"")
-                    ""工艺编号"",
-                    ""项目名称""
-                FROM dim_outsourcing_price
-                WHERE NULLIF(""项目名称"", '') IS NOT NULL
-                ORDER BY ""工艺编号"", to_date(""生效日期"", 'YYYY-MM-DD') DESC
-            ),
-            unit_weights AS (
-                SELECT ""品名"", MAX(""重量"")::float8 AS unit_weight
-                FROM dim_outsourcing_weight
-                GROUP BY ""品名""
-            ),
-            unmatched AS (
-                SELECT
-                    {YmExpr("验收/退货日").Replace("\"验收/退货日\"", "o.\"验收/退货日\"")} AS ym,
-                    o.""品号"" AS sku_code,
-                    COALESCE(NULLIF(o.""品名"", ''), o.""品号"") AS sku_name,
-                    COALESCE(NULLIF(o.""规格"", ''), '') AS spec,
-                    o.""委外供应商"" AS supplier_code,
-                    COALESCE(NULLIF(o.""供应商简称"", ''), o.""委外供应商"") AS supplier_name,
-                    o.""工艺""::text AS process_code,
-                    COALESCE(pn.""项目名称"", o.""工艺""::text) AS process_name,
-                    o.""验收/退货日"" AS receipt_date,
-                    COALESCE(o.""计价数量"", 0)::float8 AS bill_qty,
-                    COALESCE(o.""验收/退货数量"", 0)::float8 AS receipt_qty,
-                    COALESCE(w.unit_weight, 0)::float8 AS unit_weight,
-                    CASE WHEN w.unit_weight IS NULL THEN 1 ELSE 0 END AS missing_weight,
-                    COALESCE(o.""委外单价"", 0)::float8 AS document_price,
-                    CASE WHEN o.""异动别""='退货' THEN -1 ELSE 1 END AS sign,
-                    COALESCE(catalog.catalog_count, 0) AS catalog_count,
-                    catalog.next_effective_date
-                FROM fact_outsourcing_receipt o
-                LEFT JOIN LATERAL (
-                    SELECT p.""单价""
-                    FROM dim_outsourcing_price p
-                    WHERE p.""工艺编号"" = o.""工艺""
-                      AND p.""委外供应商"" = o.""委外供应商""
-                      AND to_date(p.""生效日期"", 'YYYY-MM-DD') <= to_date(o.""验收/退货日"", 'YYYY-MM-DD')
-                    ORDER BY to_date(p.""生效日期"", 'YYYY-MM-DD') DESC
-                    LIMIT 1
-                ) p ON true
-                LEFT JOIN LATERAL (
-                    SELECT
-                        COUNT(*)::int AS catalog_count,
-                        MIN(to_date(cp.""生效日期"", 'YYYY-MM-DD')) FILTER (
-                            WHERE to_date(cp.""生效日期"", 'YYYY-MM-DD') > to_date(o.""验收/退货日"", 'YYYY-MM-DD')
-                        ) AS next_effective_date
-                    FROM dim_outsourcing_price cp
-                    WHERE cp.""工艺编号"" = o.""工艺""
-                      AND cp.""委外供应商"" = o.""委外供应商""
-                ) catalog ON true
-                LEFT JOIN process_names pn ON pn.""工艺编号"" = o.""工艺""
-                LEFT JOIN unit_weights w ON w.""品名"" = o.""品名""
-                WHERE {ow}
-                  AND (p.""单价"" IS NULL OR w.unit_weight IS NULL)
-            )
             SELECT
-                ym,
-                sku_code AS ""skuCode"",
-                sku_name AS ""skuName"",
-                spec AS ""spec"",
-                supplier_code AS ""supplierCode"",
-                supplier_name AS ""supplierName"",
-                process_code AS ""processCode"",
-                process_name AS ""processName"",
-                COALESCE(SUM(sign * bill_qty),0)::float8 AS ""billQty"",
-                COALESCE(SUM(sign * receipt_qty),0)::float8 AS ""receiptQty"",
-                COALESCE(AVG(NULLIF(unit_weight,0)),0)::float8 AS ""unitWeight"",
-                COALESCE(SUM(sign * unit_weight * receipt_qty),0)::float8 AS ""chargeWeight"",
-                COALESCE(AVG(NULLIF(document_price,0)),0)::float8 AS ""avgDocumentPrice"",
-                COALESCE(SUM(sign * unit_weight * document_price * receipt_qty),0)::float8 AS ""documentAmount"",
+                {YmExpr("验收/退货日").Replace("\"验收/退货日\"", "o.\"验收/退货日\"")} AS ""ym"",
+                o.""品号"" AS ""skuCode"",
+                COALESCE(NULLIF(o.""品名"",''),o.""品号"") AS ""skuName"",
+                COALESCE(NULLIF(o.""规格"",''),'') AS ""spec"",
+                o.""委外供应商"" AS ""supplierCode"",
+                COALESCE(NULLIF(o.""供应商简称"",''),o.""委外供应商"") AS ""supplierName"",
+                o.""工艺""::text AS ""processCode"",
+                o.process_name AS ""processName"",
+                COALESCE(SUM(o.direction*o.billing_qty),0)::float8 AS ""billQty"",
+                COALESCE(SUM(o.direction*o.receipt_qty),0)::float8 AS ""receiptQty"",
+                COALESCE(MAX(o.unit_weight),0)::float8 AS ""unitWeight"",
+                COALESCE(SUM(o.direction*o.charge_weight),0)::float8 AS ""chargeWeight"",
+                COALESCE(SUM(o.direction*o.charge_quantity),0)::float8 AS ""chargeQuantity"",
+                COALESCE(AVG(NULLIF(o.""委外单价"",0)),0)::float8 AS ""avgDocumentPrice"",
+                COALESCE(SUM(o.direction*o.charge_quantity*COALESCE(o.""委外单价"",0)),0)::float8 AS ""documentAmount"",
+                STRING_AGG(DISTINCT o.pricing_method, '、' ORDER BY o.pricing_method) AS ""pricingMethod"",
                 COUNT(*)::int AS ""rowCount"",
-                MIN(receipt_date) AS ""minReceiptDate"",
-                MAX(receipt_date) AS ""maxReceiptDate"",
+                MIN(o.""验收/退货日"") AS ""minReceiptDate"",
+                MAX(o.""验收/退货日"") AS ""maxReceiptDate"",
                 CASE
-                    WHEN MAX(missing_weight) = 1 AND MAX(catalog_count) = 0 THEN '缺少SKU单位重量；价格表缺少该供应商工艺'
-                    WHEN MAX(missing_weight) = 1 AND MIN(next_effective_date) IS NOT NULL THEN '缺少SKU单位重量；价格生效日晚于验收日'
-                    WHEN MAX(missing_weight) = 1 THEN '缺少SKU单位重量'
-                    WHEN MAX(catalog_count) = 0 THEN '价格表缺少该供应商工艺'
-                    WHEN MIN(next_effective_date) IS NOT NULL THEN '价格生效日晚于验收日'
+                    WHEN BOOL_OR(NOT o.method_supported) THEN '计价方式未配置或暂不支持，请在委外工艺单价表维护按重量/按件'
+                    WHEN BOOL_OR(NOT o.price_matched) AND BOOL_OR(o.weight_missing) AND MAX(o.catalog_count)=0 THEN '缺少SKU单位重量；价格表缺少该供应商工艺/品名'
+                    WHEN BOOL_OR(NOT o.price_matched) AND BOOL_OR(o.weight_missing) AND MIN(o.next_effective_date) IS NOT NULL THEN '缺少SKU单位重量；价格生效日晚于验收日'
+                    WHEN BOOL_OR(o.weight_missing) THEN '按重量计价但缺少SKU单位重量'
+                    WHEN MAX(o.catalog_count)=0 THEN '价格表缺少该供应商工艺/品名'
+                    WHEN MIN(o.next_effective_date) IS NOT NULL THEN '价格生效日晚于验收日'
                     ELSE '缺少验收日前有效价'
                 END AS ""reason""
-            FROM unmatched
-            GROUP BY ym, sku_code, sku_name, spec, supplier_code, supplier_name, process_code, process_name
-            ORDER BY ym DESC, ""documentAmount"" DESC, supplier_name, process_name, sku_code
+            FROM vw_outsourcing_payment_base o
+            WHERE {ow}
+              AND (NOT o.price_matched OR o.weight_missing OR NOT o.method_supported)
+            GROUP BY ym,o.""品号"",o.""品名"",o.""规格"",o.""委外供应商"",
+                     COALESCE(NULLIF(o.""供应商简称"",''),o.""委外供应商""),o.""工艺"",o.process_name
+            ORDER BY ym DESC,""documentAmount"" DESC,""supplierName"",o.process_name,""skuCode""
             LIMIT 200", scopeParams)).ToList();
 
-        var supplierSkuDetails = includeDetails == true ? (await db.QueryAsync($@"
-            WITH process_names AS (
-                SELECT DISTINCT ON (""工艺编号"")
-                    ""工艺编号"",
-                    ""项目名称""
-                FROM dim_outsourcing_price
-                WHERE NULLIF(""项目名称"", '') IS NOT NULL
-                ORDER BY ""工艺编号"", to_date(""生效日期"", 'YYYY-MM-DD') DESC
-            ),
-            unit_weights AS (
-                SELECT ""品名"", MAX(""重量"")::float8 AS unit_weight
-                FROM dim_outsourcing_weight
-                GROUP BY ""品名""
-            ),
-            priced AS (
-                SELECT
-                    {YmExpr("验收/退货日").Replace("\"验收/退货日\"", "o.\"验收/退货日\"")} AS ym,
-                    o.""品号"" AS sku_code,
-                    COALESCE(NULLIF(o.""品名"", ''), o.""品号"") AS sku_name,
-                    COALESCE(NULLIF(o.""规格"", ''), '') AS spec,
-                    o.""委外供应商"" AS supplier_code,
-                    COALESCE(NULLIF(o.""供应商简称"", ''), o.""委外供应商"") AS supplier_name,
-                    o.""工艺""::text AS process_code,
-                    COALESCE(pn.""项目名称"", p.""项目名称"", o.""工艺""::text) AS process_name,
-                    o.""验收/退货日"" AS receipt_date,
-                    o.""进货/退货单号"" AS document_no,
-                    o.""工单单号"" AS work_order_no,
-                    o.""异动别"" AS movement_type,
-                    COALESCE(o.""计价数量"", 0)::float8 AS bill_qty,
-                    COALESCE(o.""验收/退货数量"", 0)::float8 AS receipt_qty,
-                    COALESCE(o.""原币金额合计"", 0)::float8 AS original_amount_with_tax,
-                    COALESCE(w.unit_weight, 0)::float8 AS unit_weight,
-                    COALESCE(p.""单价"", o.""委外单价"", 0)::float8 AS effective_price,
-                    COALESCE(o.""委外单价"", 0)::float8 AS document_price,
-                    p.""生效日期"" AS matched_effective_date,
-                    CASE WHEN p.""单价"" IS NULL THEN '单据价兜底' ELSE '价格表有效价' END AS price_source,
-                    CASE WHEN o.""异动别""='退货' THEN -1 ELSE 1 END AS sign
-                FROM fact_outsourcing_receipt o
-                LEFT JOIN LATERAL (
-                    SELECT p.""项目名称"", p.""单价"", p.""生效日期""
-                    FROM dim_outsourcing_price p
-                    WHERE p.""工艺编号"" = o.""工艺""
-                      AND p.""委外供应商"" = o.""委外供应商""
-                      AND to_date(p.""生效日期"", 'YYYY-MM-DD') <= to_date(o.""验收/退货日"", 'YYYY-MM-DD')
-                    ORDER BY to_date(p.""生效日期"", 'YYYY-MM-DD') DESC
-                    LIMIT 1
-                ) p ON true
-                LEFT JOIN process_names pn ON pn.""工艺编号"" = o.""工艺""
-                LEFT JOIN unit_weights w ON w.""品名"" = o.""品名""
-                WHERE {ow}
-            )
+        var missingWeightSummary = await db.QuerySingleAsync($@"
             SELECT
-                ym,
-                supplier_code AS ""supplierCode"",
-                supplier_name AS ""supplierName"",
-                process_code AS ""processCode"",
-                process_name AS ""processName"",
-                sku_code AS ""skuCode"",
-                sku_name AS ""skuName"",
-                spec AS ""spec"",
-                receipt_date AS ""receiptDate"",
-                document_no AS ""documentNo"",
-                work_order_no AS ""workOrderNo"",
-                movement_type AS ""movementType"",
-                unit_weight AS ""unitWeight"",
-                effective_price AS ""effectivePrice"",
-                document_price AS ""documentPrice"",
-                matched_effective_date AS ""matchedEffectiveDate"",
-                price_source AS ""priceSource"",
-                (sign * bill_qty)::float8 AS ""billQty"",
-                (sign * receipt_qty)::float8 AS ""receiptQty"",
-                (sign * unit_weight * receipt_qty)::float8 AS ""chargeWeight"",
-                (sign * unit_weight * effective_price * receipt_qty)::float8 AS ""payable"",
-                (sign * original_amount_with_tax)::float8 AS ""originalAmountWithTax"",
-                1::int AS ""rowCount""
-            FROM priced
-            ORDER BY ym DESC, supplier_name, process_name, sku_code, to_date(receipt_date, 'YYYY-MM-DD'), document_no", scopeParams)).ToList() : new List<dynamic>();
+                COUNT(*)::int AS ""rowCount"",
+                COUNT(DISTINCT COALESCE(NULLIF(btrim(o.""品号""),''),NULLIF(btrim(o.""品名""),'')))::int AS ""skuCount"",
+                COALESCE(SUM(o.direction*o.receipt_qty),0)::float8 AS ""receiptQty"",
+                COUNT(DISTINCT NULLIF(btrim(o.""委外供应商""),''))::int AS ""supplierCount""
+            FROM vw_outsourcing_payment_base o
+            WHERE {ow} AND o.weight_required AND o.weight_missing", scopeParams);
 
+        var unmatchedWeightDetails = includeDetails == true ? (await db.QueryAsync($@"
+            SELECT
+                {YmExpr("验收/退货日").Replace("\"验收/退货日\"", "o.\"验收/退货日\"")} AS ""ym"",
+                o.""验收/退货日"" AS ""receiptDate"",
+                o.""异动别"" AS ""movementType"",
+                o.""进货/退货单号"" AS ""documentNo"",
+                o.""工单单号"" AS ""workOrderNo"",
+                o.""品号"" AS ""skuCode"",
+                COALESCE(NULLIF(o.""品名"",''),o.""品号"") AS ""skuName"",
+                COALESCE(NULLIF(o.""规格"",''),'') AS ""spec"",
+                o.""委外供应商"" AS ""supplierCode"",
+                COALESCE(NULLIF(o.""供应商简称"",''),o.""委外供应商"") AS ""supplierName"",
+                o.""工艺""::text AS ""processCode"",
+                o.process_name AS ""processName"",
+                COALESCE(o.""仓库名称"",'') AS ""warehouseName"",
+                o.pricing_method AS ""pricingMethod"",
+                o.pricing_unit AS ""pricingUnit"",
+                o.billing_qty::float8 AS ""billQty"",
+                o.receipt_qty::float8 AS ""receiptQty"",
+                COALESCE(o.""委外单价"",0)::float8 AS ""documentPrice"",
+                COALESCE(o.""原币金额合计"",0)::float8 AS ""originalAmountWithTax"",
+                CASE WHEN COALESCE(btrim(o.""品号""),'')='' THEN '委外进货品号为空'
+                     ELSE '按重量计价，但委外子件重量表未匹配该品号/品名' END AS ""reason""
+            FROM vw_outsourcing_payment_base o
+            WHERE {ow} AND o.weight_required AND o.weight_missing
+            ORDER BY ym DESC,o.receipt_date DESC,""supplierName"",""skuName"",""documentNo""", scopeParams)).ToList() : new List<dynamic>();
+
+        var supplierSkuDetails = includeDetails == true ? (await db.QueryAsync($@"
+            SELECT
+                {YmExpr("验收/退货日").Replace("\"验收/退货日\"", "o.\"验收/退货日\"")} AS ""ym"",
+                o.""委外供应商"" AS ""supplierCode"",
+                COALESCE(NULLIF(o.""供应商简称"",''),o.""委外供应商"") AS ""supplierName"",
+                o.""工艺""::text AS ""processCode"",
+                o.process_name AS ""processName"",
+                o.""品号"" AS ""skuCode"",
+                COALESCE(NULLIF(o.""品名"",''),o.""品号"") AS ""skuName"",
+                COALESCE(NULLIF(o.""规格"",''),'') AS ""spec"",
+                o.""验收/退货日"" AS ""receiptDate"",
+                o.""进货/退货单号"" AS ""documentNo"",
+                o.""工单单号"" AS ""workOrderNo"",
+                o.""异动别"" AS ""movementType"",
+                COALESCE(o.unit_weight,0)::float8 AS ""unitWeight"",
+                o.pricing_method AS ""pricingMethod"",
+                o.pricing_unit AS ""pricingUnit"",
+                o.effective_price::float8 AS ""effectivePrice"",
+                COALESCE(o.""委外单价"",0)::float8 AS ""documentPrice"",
+                o.matched_effective_date AS ""matchedEffectiveDate"",
+                o.matched_price_version AS ""priceVersion"",
+                o.matched_price_sku AS ""matchedPriceName"",
+                o.price_source AS ""priceSource"",
+                (o.direction*o.billing_qty)::float8 AS ""billQty"",
+                (o.direction*o.receipt_qty)::float8 AS ""receiptQty"",
+                (o.direction*o.charge_weight)::float8 AS ""chargeWeight"",
+                (o.direction*o.charge_quantity)::float8 AS ""chargeQuantity"",
+                o.payable::float8 AS ""payable"",
+                (o.direction*COALESCE(o.""原币金额合计"",0))::float8 AS ""originalAmountWithTax"",
+                1::int AS ""rowCount""
+            FROM vw_outsourcing_payment_base o
+            WHERE {ow}
+            ORDER BY ym DESC,""supplierName"",""processName"",""skuCode"",o.receipt_date,""documentNo""", scopeParams)).ToList() : new List<dynamic>();
         var monthly = rows
             .GroupBy(r => (string)r.ym)
             .Select(g => new
@@ -2916,7 +4411,11 @@ app.MapGet("/api/outsourcing-payment", async (HttpContext httpCtx, string? perio
             bySupplier,
             byProcess,
             unmatchedPrices,
-            supplierSkuDetails
+            missingWeightSummary,
+            unmatchedWeightDetails,
+            supplierSkuDetails,
+            dataSources = new[] { "fact_outsourcing_receipt", "dim_outsourcing_price", "dim_outsourcing_weight", "vw_outsourcing_payment_base" },
+            calculation = "按验收日匹配启用价格：供应商＋工艺＋品名专用价优先，价格表品名为空时使用供应商＋工艺通用价。按件应付=计价数量（为空或0时取验收数量）×元/件单价；按重量应付=计价数量×SKU单位重量×元/KG单价；退货反向冲减。按件记录不要求维护重量。"
         });
     }
     catch (Exception ex) { return Results.Problem(ex.ToString()); }
@@ -3143,6 +4642,7 @@ async Task StoreTurn(NpgsqlConnection db, int convId, string question, string an
 var TableCn = new Dictionary<string, string>
 {
     ["fact_sales"] = "销售明细", ["fact_standard_cost"] = "标准成本", ["fact_finished_goods_receipt"] = "成品入库(实际)",
+    ["dim_product_price"] = "成品销售价格历史",
     ["fact_semi_finished_receipt"] = "半成品入库", ["fact_semi_finished_cost"] = "半成品成本BOM", ["fact_outsourcing_receipt"] = "委外进货",
     ["fact_payroll"] = "薪资明细", ["fact_labor_allocation"] = "人工工时分摊", ["fact_expense"] = "期间费用", ["fact_cash_flow"] = "资金流水", ["fact_inventory_aging"] = "存货库龄",
     ["fact_raw_material_inventory"] = "原材料进销存", ["fact_semi_finished_inventory"] = "半成品进销存", ["fact_finished_goods_inventory"] = "成品进销存",
@@ -4024,6 +5524,21 @@ record ExpRow(string Cat, double Amt);
 record ImportBackupInfo(string FileName, string RelativePath, long Rows, string Sha256, DateTime CreatedAt);
 record SkillSnapshot(string Name, string Description, string Body, string Version, DateTime LastWriteUtc, string? Error);
 record ImportDuplicateRow(string FileName, string ImportedAt, string ImportedBy);
+record ProductPriceRow(string Sku, string Sku2, string Company, decimal UnitPrice, DateTime EffectiveFrom, DateTime? EffectiveTo, string PriceVersion, string MatchLevel);
+record ProductPriceOverlapRow(string Sku, string Company, DateTime FirstEffectiveFrom, DateTime? FirstEffectiveTo, DateTime SecondEffectiveFrom, DateTime? SecondEffectiveTo);
+record StandardCostRow(string Sku2, decimal Material, decimal Outsourcing, decimal Machining, decimal Packaging, DateTime EffectiveFrom, DateTime? EffectiveTo, string CostVersion);
+record StandardCostOverlapRow(string Sku2, DateTime FirstEffectiveFrom, DateTime? FirstEffectiveTo, DateTime SecondEffectiveFrom, DateTime? SecondEffectiveTo);
+record StandardCostBalanceRow(string Sku2, double UnitCost, double ComponentCost);
+record SalesCostUnmatchedImportRow(int RowNumber, string OrderDate, string Sku, string Sku2, string Company, string Reason);
+record SalesPricingSummary(int ActualRevenueRows, int TransactionPriceRows, int PriceTableRows, int MatchedRows, int UnmatchedBaselineRows, int Sku2FallbackRows, int CostMatchedRows, int CostUnmatchedRows);
+record SalesPricingNormalization(string CsvText, SalesPricingSummary Summary, IReadOnlyList<SalesCostUnmatchedImportRow> UnmatchedCosts);
+record SalesCostRecalculationSummary(long RowCount, long MatchedRows, long UnmatchedRows, int MatchedSkuCount, int UnmatchedSkuCount,
+    double TotalPreviousCost, double PreviousMaterial, double PreviousOutsourcing, double PreviousMachining, double PreviousPackaging,
+    double RecalculatedMaterial, double RecalculatedOutsourcing, double RecalculatedMachining, double RecalculatedPackaging,
+    double UnmatchedPreviousCost, int CostVersionCount);
+record SalesMetricQuality(long RowCount, long RevenueInvalidRows, long ZeroRevenueRows, long RuntimeRevenueRows,
+    long CostInvalidRows, long StandardCostUnmatchedRows, double KnownRevenue);
+record SalesCostRecalculationDto(string? Period, string? Company);
 record PasswordMigrationRow(int Id, string? Password);
 record LoginUserRow(int Id, string Username, string DisplayName, string Role, string Modules, string DataScope, string Status, string Password);
 record PasswordAuditRow(int Id, string Password);
@@ -4034,6 +5549,10 @@ record InvRow(string Type, double B30, double B3090, double B90180, double B1803
 record StaleRow(string Code, string Name, string Wh, string Type, double Q30, double Q3090, double Q90180, double Q180360, double Q360, double B30, double B3090, double B90180, double B180360, double B360, double Qty, double Amt);
 record SkuRow(string Sku2, long Qty, double Rev, double Var);
 record SkuProfitBase(string Sku, string Name, string Category, double Qty, double Revenue, double OriginalRevenue, double Material, double Outsourcing, double Machining, double Packaging, double MinPrice, double MaxPrice, double? StandardUnitCost, long RowCount, int ActiveMonths);
+record SkuProductMatchSummary(long RowCount, int SkuCount);
+record SkuPriceImpactBase(string Sku, double WeightedQty, double CurrentPriceAmount, double PreviousPriceAmount, double PriceChangeImpact, double DiscountImpact, double NetPriceImpact, double SalesDetailRevenue, double CurrentBaselineRevenue, double PreviousBaselineRevenue, double MatchedRevenue, double AbsoluteRevenue, long MatchedRows, long RowCount, long PriceHistoryBaselineRows, long OriginalPriceFallbackRows, int PriceVersionCount);
+record SkuPriceImpactTrend(string Ym, double PriceChangeImpact, double DiscountImpact, double NetPriceImpact, double MatchedRevenue, double AbsoluteRevenue);
+record PriceImpactRevenueSource(string Source, long RowCount, double Revenue, double AbsoluteRevenue);
 record SkuProfitExpense(double Manufacturing, double PeriodExpense);
 record SkuProfitMonthlyBase(string Ym, double Revenue, double Qty, double DirectCost, int SkuCount);
 record SkuProfitMonthlyExpense(string Ym, double Manufacturing, double PeriodExpense);
@@ -4056,7 +5575,8 @@ record CvpResult(
     string Period, string Company, double Revenue, double VarCost, double SalesVariableCost, double VariableExpense,
     double FixedCost, long Qty, double Contribution, double CmRatio, double BreakevenRev, double BreakevenQty,
     double SafetyMargin, double UnitPrice, double UnitVar, double UnitCm, double OperatingLeverage,
-    double OperatingProfit, IReadOnlyList<CvpSkuMetric> Skus, string Calculation, IReadOnlyList<string> DataSources);
+    double OperatingProfit, IReadOnlyList<CvpSkuMetric> Skus, string Calculation, IReadOnlyList<string> DataSources,
+    object SalesQuality);
 record LlmDto(int Id, string Provider, string Model, string BaseUrl, string ApiKey, double? Temperature, int? MaxTokens, double? TopP, string? Thinking);
 record EnabledDto(bool Value);
 record RoleDto(string Role);

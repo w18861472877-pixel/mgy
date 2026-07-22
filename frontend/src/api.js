@@ -55,6 +55,8 @@ export const getOverview = (period, company) => api.get('/overview', { params: {
 export const getDetailTables = () => api.get('/detail/tables').then(r => r.data)
 export const getDetailPreview = (table, page = 1, pageSize = 100) =>
   api.get('/detail/preview', { params: { table, page, pageSize } }).then(r => r.data)
+export const exportDetailTable = table =>
+  api.get('/detail/export', { params: { table }, responseType: 'blob', timeout: 180000 })
 export const importDetailTable = (table, file, mode = 'replace', confirm = false) => {
   const form = new FormData()
   form.append('table', table)
@@ -67,6 +69,16 @@ export const getWarehouses = () => api.get('/inventory/warehouses').then(r => r.
 export const getInventory = (period, wh) => api.get('/inventory2', { params: { period, wh } }).then(r => r.data)
 export const getCvp = (period, company) => api.get('/cvp', { params: { period, company } }).then(r => r.data)
 export const getSkuProfitability = (period, company) => api.get('/sku-profitability', { params: { period, company } }).then(r => r.data)
+export const exportSkuPriceImpactDetails = (period, company, type = 'all') =>
+  api.get('/sku-profitability/price-impact-export', { params: { period, company, type }, responseType: 'blob', timeout: 180000 })
+export const exportSkuUnmatchedProductDetails = (period, company) =>
+  api.get('/sku-profitability/unmatched-product-export', { params: { period, company }, responseType: 'blob', timeout: 180000 })
+export const getSalesCostRecalculationPreview = (period, company) =>
+  api.get('/sales-cost/recalculation-preview', { params: { period, company } }).then(r => r.data)
+export const exportUnmatchedStandardCosts = (period, company) =>
+  api.get('/sales-cost/unmatched-standard-export', { params: { period, company }, responseType: 'blob', timeout: 180000 })
+export const recalculateSalesCosts = (period, company) =>
+  api.post('/sales-cost/recalculate', { period, company }, { params: { company }, timeout: 180000 }).then(r => r.data)
 export const getDataQuality = () => api.get('/data-quality', { timeout: 120000 }).then(r => r.data)
 export const getMonitoring = () => api.get('/monitoring').then(r => r.data)
 export const getDatabaseBackups = () => api.get('/database-backups').then(r => r.data)

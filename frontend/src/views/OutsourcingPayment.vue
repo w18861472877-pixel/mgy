@@ -16,6 +16,8 @@ const rows = computed(() => d.value?.rows || [])
 const supplierRows = computed(() => d.value?.bySupplier || [])
 const processRows = computed(() => d.value?.byProcess || [])
 const unmatchedRows = computed(() => d.value?.unmatchedPrices || [])
+const missingWeightSummary = computed(() => d.value?.missingWeightSummary || {})
+const unmatchedWeightDetails = computed(() => d.value?.unmatchedWeightDetails || [])
 const supplierSkuDetails = computed(() => d.value?.supplierSkuDetails || [])
 const unmatchedPage = ref(1)
 const unmatchedPageSize = ref(10)
@@ -53,7 +55,7 @@ function csvCell(v) {
 }
 
 function exportUnmatchedRows() {
-  const headers = ['月份', 'SKU', '品名', '规格', '供应商', '供应商编码', '工艺', '工艺编码', '验收日期', '验收数量', '单位重量(KG)', '计费重量(KG)', '单据均价', `参考金额(${unitLabel()})`, '记录数', '原因']
+  const headers = ['月份', 'SKU', '品名', '规格', '供应商', '供应商编码', '工艺', '工艺编码', '计价方式', '验收日期', '验收数量', '单位重量(KG)', '计费重量(KG)', '计费基数', '单据均价', `参考金额(${unitLabel()})`, '记录数', '原因']
   const lines = unmatchedRows.value.map((r) => [
     r.ym,
     r.skuCode,
@@ -63,10 +65,12 @@ function exportUnmatchedRows() {
     r.supplierCode,
     r.processName,
     r.processCode,
+    r.pricingMethod,
     r.maxReceiptDate && r.maxReceiptDate !== r.minReceiptDate ? `${r.minReceiptDate} 至 ${r.maxReceiptDate}` : r.minReceiptDate,
     fmtNum(r.receiptQty, 1),
     fmtNum(r.unitWeight, 4),
     fmtNum(r.chargeWeight, 4),
+    fmtNum(r.chargeQuantity, 4),
     fmtNum(r.avgDocumentPrice, 2),
     money(r.documentAmount),
     fmtNum(r.rowCount, 0),
@@ -91,7 +95,12 @@ async function ensureSupplierDetails() {
   exportBusy.value = true
   try {
     const full = await getOutsourcingPayment(props.period, true)
-    d.value = { ...d.value, supplierSkuDetails: full.supplierSkuDetails || [] }
+    d.value = {
+      ...d.value,
+      supplierSkuDetails: full.supplierSkuDetails || [],
+      unmatchedWeightDetails: full.unmatchedWeightDetails || [],
+      missingWeightSummary: full.missingWeightSummary || d.value?.missingWeightSummary
+    }
     return supplierSkuDetails.value.length > 0
   } catch (e) {
     error.value = '导出明细加载失败：' + (e?.response?.data?.detail || e.message)
@@ -101,9 +110,63 @@ async function ensureSupplierDetails() {
   }
 }
 
+async function ensureUnmatchedWeightDetails() {
+  if (!Number(missingWeightSummary.value.rowCount || 0)) return false
+  if (unmatchedWeightDetails.value.length === Number(missingWeightSummary.value.rowCount || 0)) return true
+  exportBusy.value = true
+  try {
+    const full = await getOutsourcingPayment(props.period, true)
+    d.value = {
+      ...d.value,
+      supplierSkuDetails: full.supplierSkuDetails || [],
+      unmatchedWeightDetails: full.unmatchedWeightDetails || [],
+      missingWeightSummary: full.missingWeightSummary || d.value?.missingWeightSummary
+    }
+    return unmatchedWeightDetails.value.length > 0
+  } catch (e) {
+    error.value = '缺重量明细加载失败：' + (e?.response?.data?.detail || e.message)
+    return false
+  } finally {
+    exportBusy.value = false
+  }
+}
+
+async function exportUnmatchedWeightDetails() {
+  if (!await ensureUnmatchedWeightDetails()) return
+  const headers = ['月份', '验收/退货日', '异动别', '进货/退货单号', '工单单号', 'SKU品号', '品名（重量匹配键）', '规格', '供应商', '供应商编码', '工艺', '工艺编码', '仓库', '计价数量', '验收/退货数量', '委外单价(元)', `原币金额合计(${unitLabel()})`, '未匹配原因']
+  const lines = unmatchedWeightDetails.value.map((r) => [
+    r.ym,
+    r.receiptDate,
+    r.movementType,
+    r.documentNo,
+    r.workOrderNo,
+    r.skuCode,
+    r.skuName,
+    r.spec,
+    r.supplierName,
+    r.supplierCode,
+    r.processName,
+    r.processCode,
+    r.warehouseName,
+    fmtNum(r.billQty, 2),
+    fmtNum(r.receiptQty, 2),
+    fmtNum(r.documentPrice, 4),
+    money(r.originalAmountWithTax),
+    r.reason
+  ])
+  const csv = [headers, ...lines].map((line) => line.map(csvCell).join(',')).join('\r\n')
+  const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `委外进货未匹配重量明细_${props.period || '全部'}_${unitLabel()}.csv`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
 async function exportSupplierSkuDetails() {
   if (!await ensureSupplierDetails()) return
-  const headers = ['月份', '供应商', '供应商编码', '工艺', '工艺编码', 'SKU', '品名', '规格', '验收日期', '异动别', '进货/退货单号', '工单单号', '验收数量', '单位重量(KG)', '计费重量(KG)', '重量单价(元/KG)', '单据单价(元)', `加工费金额(${unitLabel()})`, '价格来源', '匹配生效日期']
+  const headers = ['月份', '供应商', '供应商编码', '工艺', '工艺编码', 'SKU', '品名', '规格', '验收日期', '异动别', '进货/退货单号', '工单单号', '计价方式', '计价单位', '计价数量', '验收数量', '单位重量(KG)', '计费重量(KG)', '计费基数', '计价单价(元)', '单据单价(元)', `加工费金额(${unitLabel()})`, '价格来源', '匹配价格品名', '价格版本', '匹配生效日期']
   const lines = supplierSkuDetails.value.map((r) => [
     r.ym,
     r.supplierName,
@@ -117,13 +180,19 @@ async function exportSupplierSkuDetails() {
     r.movementType,
     r.documentNo,
     r.workOrderNo,
+    r.pricingMethod,
+    r.pricingUnit,
+    fmtNum(r.billQty, 4),
     fmtNum(r.receiptQty, 1),
     fmtNum(r.unitWeight, 4),
     fmtNum(r.chargeWeight, 4),
+    fmtNum(r.chargeQuantity, 4),
     fmtNum(r.effectivePrice, 4),
     fmtNum(r.documentPrice, 4),
     money(r.payable),
     r.priceSource,
+    r.matchedPriceName || '',
+    r.priceVersion || '',
     r.matchedEffectiveDate || ''
   ])
   const csv = [headers, ...lines].map((line) => line.map(csvCell).join(',')).join('\r\n')
@@ -138,7 +207,7 @@ async function exportSupplierSkuDetails() {
 
 async function exportSupplierDifferenceDetails() {
   if (!await ensureSupplierDetails()) return
-  const headers = ['供应商', '供应商编码', '月份', '工艺', '工艺编码', 'SKU', '品名', '规格', '验收日期', '异动别', '进货/退货单号', '工单单号', '验收数量', '单位重量(KG)', '计费重量(KG)', '重量单价(元/KG)', `计算应付(${unitLabel()})`, `原币价税合计(${unitLabel()})`, `差异=原币价税合计-计算应付(${unitLabel()})`, '价格来源', '匹配生效日期']
+  const headers = ['供应商', '供应商编码', '月份', '工艺', '工艺编码', 'SKU', '品名', '规格', '验收日期', '异动别', '进货/退货单号', '工单单号', '计价方式', '计价单位', '计价数量', '验收数量', '单位重量(KG)', '计费重量(KG)', '计费基数', '计价单价(元)', `计算应付(${unitLabel()})`, `原币价税合计(${unitLabel()})`, `差异=原币价税合计-计算应付(${unitLabel()})`, '价格来源', '匹配价格品名', '价格版本', '匹配生效日期']
   const lines = supplierSkuDetails.value.map((r) => {
     const diff = Number(r.originalAmountWithTax || 0) - Number(r.payable || 0)
     return [
@@ -154,14 +223,20 @@ async function exportSupplierDifferenceDetails() {
       r.movementType,
       r.documentNo,
       r.workOrderNo,
+      r.pricingMethod,
+      r.pricingUnit,
+      fmtNum(r.billQty, 4),
       fmtNum(r.receiptQty, 1),
       fmtNum(r.unitWeight, 4),
       fmtNum(r.chargeWeight, 4),
+      fmtNum(r.chargeQuantity, 4),
       fmtNum(r.effectivePrice, 4),
       money(r.payable),
       money(r.originalAmountWithTax),
       money(diff),
       r.priceSource,
+      r.matchedPriceName || '',
+      r.priceVersion || '',
       r.matchedEffectiveDate || ''
     ]
   })
@@ -260,7 +335,7 @@ watch(unmatchedTotalPages, (v) => {
       <div class="kpi">
         <div class="lab">应付委外加工费</div>
         <div class="val">{{ money(d.payable) }}<small>{{ unitLabel() }}</small></div>
-        <div class="sub">单位重量 × 重量单价 × 验收数量</div>
+        <div class="sub">按件：计价数量 × 单价；按重量：计价数量 × 单重 × 单价</div>
       </div>
       <div class="kpi">
         <div class="lab">应扣供应商货款</div>
@@ -334,10 +409,11 @@ watch(unmatchedTotalPages, (v) => {
       <div class="unmatched-head">
         <div>
           <h3>未匹配单价 SKU</h3>
-          <div class="hint">未按工艺、委外供应商、生效日期或 SKU 单位重量命中计费依据；缺重量时无法正确计算加工费</div>
+          <div class="hint">核对供应商、工艺、SKU、生效日期及计价方式；只有按重量记录才要求维护 SKU 单位重量</div>
         </div>
         <div class="head-actions">
           <button class="btn o sm" type="button" @click="showUnmatchedTable = !showUnmatchedTable">{{ showUnmatchedTable ? '收起' : '展开' }}</button>
+          <button class="btn o sm" :disabled="exportBusy || !Number(missingWeightSummary.rowCount || 0)" @click="exportUnmatchedWeightDetails">{{ exportBusy ? '加载明细…' : `导出缺重量明细（${fmtNum(missingWeightSummary.rowCount || 0, 0)}）` }}</button>
           <button class="btn o sm" :disabled="!unmatchedRows.length" @click="exportUnmatchedRows">导出表格</button>
         </div>
       </div>
@@ -350,9 +426,11 @@ watch(unmatchedTotalPages, (v) => {
               <th>SKU</th>
               <th>供应商</th>
               <th>工艺</th>
+              <th>计价方式</th>
               <th>验收日期</th>
               <th>验收数量</th>
               <th>计费重量</th>
+              <th>计费基数</th>
               <th>单据均价</th>
               <th>参考金额({{ unitLabel() }})</th>
               <th>记录数</th>
@@ -369,9 +447,11 @@ watch(unmatchedTotalPages, (v) => {
               </td>
               <td>{{ r.supplierName }}<div class="muted">{{ r.supplierCode }}</div></td>
               <td>{{ r.processName }}<div class="muted">{{ r.processCode }}</div></td>
+              <td>{{ r.pricingMethod }}</td>
               <td>{{ r.minReceiptDate }}<div v-if="r.maxReceiptDate !== r.minReceiptDate" class="muted">至 {{ r.maxReceiptDate }}</div></td>
               <td>{{ fmtNum(r.receiptQty, 1) }}</td>
               <td>{{ fmtNum(r.chargeWeight, 2) }}</td>
+              <td>{{ fmtNum(r.chargeQuantity, 2) }}</td>
               <td>{{ fmtNum(r.avgDocumentPrice, 2) }}</td>
               <td>{{ money(r.documentAmount) }}</td>
               <td>{{ fmtNum(r.rowCount, 0) }}</td>
@@ -400,7 +480,7 @@ watch(unmatchedTotalPages, (v) => {
       <div class="export-head">
         <div>
           <h3>月度供应商工艺明细</h3>
-          <div class="hint">每月 × 每个工艺 × 每个供应商；应付按单位重量 × 重量单价 × 验收数量，扣款按报废数量 × 半成品单位成本</div>
+          <div class="hint">每月 × 每个工艺 × 每个供应商；按计价方式计算应付，扣款按报废数量 × 半成品单位成本</div>
         </div>
         <div class="head-actions">
           <button class="btn o sm" type="button" @click="showSupplierDetailTable = !showSupplierDetailTable">{{ showSupplierDetailTable ? '收起' : '展开' }}</button>
@@ -413,9 +493,11 @@ watch(unmatchedTotalPages, (v) => {
             <th>月份</th>
             <th>供应商</th>
             <th>工艺</th>
+            <th>计价方式</th>
+            <th>计价数量</th>
             <th>验收数量</th>
             <th>计费重量</th>
-            <th>重量单价</th>
+            <th>平均计价单价</th>
             <th>应付({{ unitLabel() }})</th>
             <th>报废数</th>
             <th>应扣({{ unitLabel() }})</th>
@@ -427,6 +509,8 @@ watch(unmatchedTotalPages, (v) => {
             <td>{{ r.ym }}</td>
             <td>{{ r.supplierName }}<div class="muted">{{ r.supplierCode }}</div></td>
             <td>{{ r.processName }}<div class="muted">{{ r.processCode }}</div></td>
+            <td>{{ r.pricingMethods }}</td>
+            <td>{{ fmtNum(r.billQty, 1) }}</td>
             <td>{{ fmtNum(r.receiptQty, 1) }}</td>
             <td>{{ fmtNum(r.chargeWeight, 2) }}</td>
             <td>{{ fmtNum(r.avgEffectivePrice, 2) }}</td>

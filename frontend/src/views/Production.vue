@@ -18,6 +18,10 @@ const chartValue = value => +(Number(value || 0) / moneyScale(props.unit)).toFix
 const finished = computed(() => d.value?.finishedGoods || {})
 const semi = computed(() => d.value?.semiFinished || {})
 const efficiency = computed(() => d.value?.efficiency || {})
+const unmatchedStandardHourSkus = computed(() => efficiency.value.unmatchedSkus || [])
+const unmatchedStandardHourSkuCount = computed(() =>
+  new Set(unmatchedStandardHourSkus.value.map(row => row.productCode).filter(Boolean)).size
+)
 const allocation = computed(() => d.value?.laborAllocation || {})
 const packagingAllocation = computed(() => d.value?.packagingAllocation || {})
 const allocationState = computed(() => {
@@ -43,6 +47,36 @@ const hoursGapHint = computed(() => {
   if (Number(efficiency.value.productionHours ?? efficiency.value.attendanceHours ?? 0) <= 0) return '待补充可归属机加工时'
   return Number(efficiency.value.hoursGap || 0) >= 0 ? '标准工时高于机加作业工时' : '机加作业工时高于标准工时'
 })
+
+function csvCell(value) {
+  const text = String(value ?? '')
+  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
+function exportUnmatchedStandardHours() {
+  if (!unmatchedStandardHourSkus.value.length) return
+  const headers = ['月份', '产品品号', '品名', '规格', '未匹配生产入库数量', '涉及工单数', '最早入库日期', '最晚入库日期', '未匹配原因']
+  const lines = unmatchedStandardHourSkus.value.map(row => [
+    row.ym,
+    row.productCode,
+    row.productName,
+    row.spec,
+    Number(row.unmatchedReceiptQty || 0),
+    Number(row.workOrderCount || 0),
+    row.minReceiptDate,
+    row.maxReceiptDate,
+    row.reason
+  ])
+  const csv = [headers, ...lines].map(line => line.map(csvCell).join(',')).join('\r\n')
+  const url = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `未匹配标准工时SKU_${props.period || '全部'}.csv`
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 0)
+}
 
 function render() {
   if (!d.value || !valueEl.value || !costEl.value) return
@@ -195,7 +229,7 @@ watch(() => props.unit, () => nextTick(render))
           <div><span><i class="dot outsourcing"></i>委外加工</span><b>{{ money(finished.outsourcing) }}<small>{{ unitLabel() }}</small></b><em>占产值 {{ fmtPct(ratio(finished.outsourcing, finished.outputValue)) }}</em></div>
           <div><span><i class="dot packaging"></i>包装人工</span><b>{{ money(finished.packagingLabor) }}<small>{{ unitLabel() }}</small></b><em>占产值 {{ fmtPct(ratio(finished.packagingLabor, finished.outputValue)) }}</em></div>
         </div>
-        <div class="match-note">未税单价匹配率 {{ fmtPct(finished.priceMatchRate) }}<template v-if="finished.priceUnmatchedQty > 0"> · 未匹配入库数量 {{ fmtNum(finished.priceUnmatchedQty) }}</template></div>
+        <div class="match-note" :title="finished.priceScope">价格历史匹配率 {{ fmtPct(finished.priceMatchRate) }}<template v-if="finished.priceUnmatchedQty > 0"> · 未匹配入库数量 {{ fmtNum(finished.priceUnmatchedQty) }}</template></div>
       </section>
 
       <section class="production-block semi-block">
@@ -239,10 +273,13 @@ watch(() => props.unit, () => nextTick(render))
           <b :class="{ positive: Number(efficiency.hoursGap || 0) >= 0, negative: Number(efficiency.hoursGap || 0) < 0 }">{{ signedHours(efficiency.hoursGap) }}<small>小时</small></b>
           <em>{{ hoursGapHint }}</em>
         </div>
-        <div>
-          <span>标准工时匹配率</span>
+        <div class="standard-match-fact">
+          <div class="standard-match-head">
+            <span>标准工时匹配率</span>
+            <button class="btn o sm" :disabled="!unmatchedStandardHourSkus.length" @click="exportUnmatchedStandardHours">导出未匹配 SKU</button>
+          </div>
           <b>{{ fmtPct(efficiency.standardMatchRate) }}</b>
-          <em>未匹配入库数量 {{ fmtNum(efficiency.unmatchedReceiptQty) }}</em>
+          <em>未匹配入库数量 {{ fmtNum(efficiency.unmatchedReceiptQty) }} · {{ fmtNum(unmatchedStandardHourSkuCount) }} 个品号</em>
         </div>
       </div>
 
@@ -339,6 +376,7 @@ watch(() => props.unit, () => nextTick(render))
 .efficiency-copy p{margin:12px 0 0;color:#7a8ca3;font-size:11px;line-height:1.55}
 .efficiency-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-content:center}
 .efficiency-facts>div{border:1px solid #e2eceb;border-radius:14px;background:rgba(255,255,255,.82);padding:13px 14px}.efficiency-facts span{font-size:12px;color:#6e8097;font-weight:700}.efficiency-facts b{display:block;margin:7px 0 5px;color:#1b3552;font-size:22px;white-space:nowrap}.efficiency-facts b.positive{color:#157d70}.efficiency-facts b.negative{color:#e75066}.efficiency-facts small{margin-left:4px;color:#8090a3;font-size:11px}.efficiency-facts em{display:block;color:#8a99aa;font-size:10px;font-style:normal;line-height:1.35}
+.standard-match-head{display:flex;align-items:center;justify-content:space-between;gap:8px}.standard-match-head .btn{flex:0 0 auto;padding:5px 8px;font-size:10px}
 .efficiency-visual{min-width:0}.efficiency-chart-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:2px 4px 0}.efficiency-chart-head b{color:#425975;font-size:12px}.efficiency-chart-head span{color:#e75066;font-size:10px}.efficiency-chart{height:225px}
 .allocation-card{margin-bottom:16px;padding:20px 22px}.allocation-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:14px}.allocation-head h3{margin:4px 0 0;color:#17314d;font-size:19px}.allocation-state{padding:6px 11px;border-radius:999px;font-size:11px;font-weight:800}.allocation-state.ok{background:#e9f8f4;color:#168071}.allocation-state.warn{background:#fff4df;color:#c67b19}.allocation-metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}.allocation-metrics>div{border:1px solid #e2eaf5;border-radius:13px;padding:12px 13px;background:#fbfdff}.allocation-metrics span{font-size:11px;color:#6e8097;font-weight:700}.allocation-metrics b{display:block;margin-top:7px;color:#1b3552;font-size:19px}.allocation-metrics b.positive{color:#157d70}.allocation-metrics b.negative{color:#e75066}.allocation-metrics small{margin-left:3px;color:#8090a3;font-size:10px}.allocation-metrics em{display:block;margin-top:4px;color:#8a99aa;font-size:10px;font-style:normal}.allocation-breakdown{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}.allocation-breakdown span{padding:6px 9px;border-radius:9px;background:#f2f6fb;color:#71829a;font-size:10px}.allocation-breakdown b{margin-right:5px;color:#435a76}
 .packaging-allocation-summary{position:relative;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:14px;padding:14px;border:1px solid #e3dcfa;border-radius:14px;background:#faf8ff}.packaging-allocation-summary>div{padding:4px 8px}.packaging-allocation-summary span{font-size:11px;color:#756a96;font-weight:700}.packaging-allocation-summary b{display:block;margin-top:7px;color:#59488c;font-size:18px}.packaging-allocation-summary b.positive{color:#157d70}.packaging-allocation-summary b.negative{color:#e75066}.packaging-allocation-summary small{margin-left:3px;color:#8b82a5;font-size:10px}.packaging-allocation-summary>em{grid-column:1/-1;font-style:normal;color:#80769c;font-size:10px}.packaging-breakdown span{background:#f7f3ff}

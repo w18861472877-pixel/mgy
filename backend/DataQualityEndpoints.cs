@@ -52,6 +52,39 @@ public static class DataQualityEndpoints
             ELSE false END";
     }
 
+    static string InvalidPayrollMonth(string column)
+    {
+        var q = Q(column);
+        return $@"COALESCE(TRIM({q}), '') = '' OR NOT (
+            {q} ~ '^([1-9]|1[0-2])月$'
+            OR {q} ~ '^\d{{4}}(0[1-9]|1[0-2])$'
+            OR {q} ~ '^\d{{4}}[-/](0?[1-9]|1[0-2])([-/]\d{{1,2}})?$'
+        )";
+    }
+
+    static string DateMonthExpression(string column)
+    {
+        var q = Q(column);
+        return $@"CASE
+            WHEN {q} ~ '^\d{{6}}$' THEN substring({q},1,4)||'-'||substring({q},5,2)
+            WHEN {q} ~ '^\d{{4}}-(0?[1-9]|1[0-2])' THEN substring({q},1,4)||'-'||lpad(split_part({q},'-',2),2,'0')
+            ELSE '' END";
+    }
+
+    static string PayrollMonthExpression(string dateColumn, string monthColumn)
+    {
+        var date = Q(dateColumn);
+        var month = Q(monthColumn);
+        return $@"CASE
+            WHEN {month} ~ '^([1-9]|1[0-2])月$'
+                THEN substring({date},1,4)||'-'||lpad(regexp_replace({month},'月$',''),2,'0')
+            WHEN {month} ~ '^\d{{6}}$'
+                THEN substring({month},1,4)||'-'||substring({month},5,2)
+            WHEN {month} ~ '^\d{{4}}[-/](0?[1-9]|1[0-2])'
+                THEN substring({month},1,4)||'-'||lpad(split_part(replace({month},'/','-'),'-',2),2,'0')
+            ELSE '' END";
+    }
+
     static string NumericText(string column)
         => $"COALESCE(NULLIF(regexp_replace(COALESCE({Q(column)}::text,''), ',', '', 'g'), '')::numeric,0)";
 
@@ -71,10 +104,14 @@ public static class DataQualityEndpoints
         var rules = new List<QualityRule>
         {
             // 完整性
-            WhereRule("sales_required", "fact_sales", "销售明细", "missing", "error", "销售关键字段缺失",
-                "订单日期、SKU、公司、销量或销售额为空，无法形成可靠的收入和利润分析。", "补齐源单据关键字段后重新导入。",
-                @"COALESCE(TRIM(""订单时间""),'')='' OR COALESCE(TRIM(""SKU2""),'')='' OR COALESCE(TRIM(""公司""),'')='' OR ""数量"" IS NULL OR ""销售价格"" IS NULL",
-                @"""订单时间"",""SKU"",""SKU2"",""公司"",""数量"",""销售价格"""),
+            new QualityRule("sales_required", "fact_sales", "销售明细", "missing", "error", "销售关键字段或有效收入缺失",
+                "订单日期、SKU、公司、销量缺失，或按收入快照、成交单价、价格历史仍无法得到收入。", "补齐源单据关键字段或维护销售日期有效价格后重新导入。",
+                @"SELECT COUNT(*)::bigint FROM vw_sales_profit_base WHERE COALESCE(TRIM(""订单时间""),'')='' OR COALESCE(TRIM(""SKU2""),'')='' OR COALESCE(TRIM(""公司""),'')='' OR ""数量"" IS NULL OR ""有效销售收入"" IS NULL",
+                @"SELECT ""订单时间"",""SKU"",""SKU2"",""公司"",""数量"",""销售价格"",""销售单价"",""有效销售收入"",""收入计算状态"" FROM vw_sales_profit_base WHERE COALESCE(TRIM(""订单时间""),'')='' OR COALESCE(TRIM(""SKU2""),'')='' OR COALESCE(TRIM(""公司""),'')='' OR ""数量"" IS NULL OR ""有效销售收入"" IS NULL LIMIT 10"),
+            WhereRule("sales_zero_revenue", "vw_sales_profit_base", "销售盈利统一底表", "amount", "warning", "非零销量但有效收入为零",
+                "存在销量但收入为零，系统会保留零收入快照，但利润可能被低估。", "确认是否为赠品、索赔或真实零收入；否则补录实际收入或成交单价。",
+                @"COALESCE(""数量"",0)<>0 AND COALESCE(""有效销售收入"",0)=0",
+                @"""订单时间"",""SKU"",""SKU2"",""公司"",""数量"",""销售价格"",""有效销售收入"",""有效收入来源"""),
             WhereRule("expense_required", "fact_expense", "期间费用", "missing", "error", "费用归属字段缺失",
                 "费用缺少期间、公司、一级/二级科目或金额，无法归集到利润表。", "补齐费用归属维度和金额。",
                 @"COALESCE(TRIM(""月份""),'')='' OR COALESCE(TRIM(""公司""),'')='' OR COALESCE(TRIM(""一级科目""),'')='' OR COALESCE(TRIM(""二级科目""),'')='' OR ""金额"" IS NULL",
@@ -109,18 +146,42 @@ public static class DataQualityEndpoints
                 "同一公司、科目和月份出现多行，可能造成费用重复汇总。", "核对是否为重复导入；如为合法明细，应增加单据号。",
                 @"""公司"",""一级科目"",""二级科目"",""月份""",
                 @"""公司"",""一级科目"",""二级科目"",""月份"""),
-            DuplicateRule("standard_cost_duplicate", "fact_standard_cost", "标准成本", "error", "标准成本 SKU 重复",
-                "同一 SKU2 存在多套标准成本，关联时可能放大成本。", "保留当前有效标准或增加版本/生效日期。",
-                @"""SKU2""", @"""SKU2"""),
+            DuplicateRule("standard_cost_duplicate", "fact_standard_cost", "标准成本", "error", "标准成本版本键重复",
+                "同一 SKU2、同一生效日期存在多条标准成本。", "每个 SKU2 在同一生效日期只保留一个版本。",
+                @"""SKU2"",""生效日期""", @"""SKU2"",""生效日期"""),
             DuplicateRule("product_duplicate", "dim_product", "成品SKU", "error", "产品唯一编码重复",
                 "产品维度中的 SKU 唯一编码重复。SKU2 允许复用，但 SKU 应保持唯一。", "合并重复产品主数据。",
                 @"""SKU""", @"""SKU"""),
+            WhereRule("product_price_version_missing", "dim_product_price", "成品销售价格历史", "missing", "warning", "启用价格缺少版本",
+                "启用的销售价格没有价格版本，写入销售快照后无法追溯价格来源。", "为价格记录补充稳定的价格版本。",
+                @"COALESCE(""状态"",'启用')='启用' AND COALESCE(TRIM(""价格版本""),'')=''",
+                @"""SKU"",""SKU2"",""公司"",""未税单价"",""生效日期"",""失效日期"""),
+            WhereRule("standard_cost_version_missing", "fact_standard_cost", "标准成本", "missing", "warning", "启用标准成本缺少版本",
+                "启用的标准成本没有成本版本，销售成本快照无法追溯。", "为标准成本补充稳定的成本版本。",
+                @"COALESCE(""状态"",'启用')='启用' AND COALESCE(TRIM(""成本版本""),'')=''",
+                @"""SKU2"",""直接材料"",""委外加工"",""机加人工"",""包装人工"",""生效日期"",""失效日期"""),
             DuplicateRule("outsourcing_price_duplicate", "dim_outsourcing_price", "委外工艺单价", "error", "委外价格键重复",
-                "相同工艺、供应商和生效日期存在多条价格。", "保留一条有效价格记录。",
-                @"""工艺编号"",""委外供应商"",""生效日期""", @"""工艺编号"",""委外供应商"",""生效日期"""),
+                "相同工艺、供应商、品名适用范围和生效日期存在多条价格。", "保留一条有效价格记录。",
+                @"""工艺编号"",""委外供应商"",""品名"",""生效日期""", @"""工艺编号"",""委外供应商"",""品名"",""计价方式"",""单位"",""单价"",""生效日期"""),
+            WhereRule("outsourcing_pricing_method_invalid", "dim_outsourcing_price", "委外工艺单价", "invalid", "error", "委外计价方式未配置",
+                "启用价格没有配置为按重量或按件，系统无法确定计费基数。", "在委外工艺单价表将计价方式维护为按重量或按件。",
+                @"COALESCE(""状态"",'启用')='启用' AND COALESCE(TRIM(""计价方式""),'') NOT IN ('按重量','按件')",
+                @"""工艺编号"",""项目名称"",""委外供应商"",""品名"",""计价方式"",""单位"",""单价"",""生效日期"""),
+            WhereRule("outsourcing_price_version_missing", "dim_outsourcing_price", "委外工艺单价", "missing", "warning", "委外价格缺少版本",
+                "启用的委外价格没有价格版本，付款明细无法稳定追溯。", "为价格记录补充稳定的价格版本。",
+                @"COALESCE(""状态"",'启用')='启用' AND COALESCE(TRIM(""价格版本""),'')=''",
+                @"""工艺编号"",""委外供应商"",""品名"",""计价方式"",""单价"",""生效日期"""),
             DuplicateRule("outsourcing_weight_duplicate", "dim_outsourcing_weight", "委外子件重量", "warning", "委外品名单重重复",
-                "同一品名存在多个单重，委外加工费可能采用不确定值。", "统一品名对应的有效单重。",
-                @"""品名""", @"""品名"""),
+                "相同品号和品名存在多个单重，按重量计价可能采用不确定值。", "同一匹配键只保留一个有效单重。",
+                @"""品号"",""品名""", @"""品号"",""品名"",""重量"",""单位"""),
+            WhereRule("outsourcing_weight_key_missing", "dim_outsourcing_weight", "委外子件重量", "missing", "error", "委外重量缺少匹配键",
+                "重量记录同时缺少品号和品名，无法与委外进货匹配。", "至少维护品号或品名；建议优先维护品号。",
+                @"COALESCE(TRIM(""品号""),'')='' AND COALESCE(TRIM(""品名""),'')=''",
+                @"""品号"",""品名"",""重量"",""单位"""),
+            WhereRule("outsourcing_weight_nonpositive", "dim_outsourcing_weight", "委外子件重量", "invalid", "warning", "委外单重为空或不大于零",
+                "按重量计价时，空值或非正数单重会使计算金额为零。", "核对并补充正确的KG单重；不再使用的记录可停用。",
+                @"COALESCE(""状态"",'启用')='启用' AND (""重量"" IS NULL OR ""重量""<=0)",
+                @"""品号"",""品名"",""重量"",""单位"",""状态"""),
         };
 
         foreach (var (table, name) in new[]
@@ -144,7 +205,7 @@ public static class DataQualityEndpoints
             ("finished", "fact_finished_goods_receipt", "成品入库", "日期"),
             ("semi", "fact_semi_finished_receipt", "半成品入库", "日期"),
             ("outsourcing", "fact_outsourcing_receipt", "委外进货", "验收/退货日"),
-            ("payroll", "fact_payroll", "薪资明细", "月份"),
+            ("payroll", "fact_payroll", "薪资明细", "日期"),
             ("raw_inventory", "fact_raw_material_inventory", "原材料进销存", "日期"),
             ("semi_inventory", "fact_semi_finished_inventory", "半成品进销存", "日期"),
             ("finished_inventory", "fact_finished_goods_inventory", "成品进销存", "日期")
@@ -154,6 +215,13 @@ public static class DataQualityEndpoints
                 $"{column} 为空、月份越界或不是支持的 YYYYMM / YYYY-MM / YYYY-MM-DD 格式。", "修正日期后重新导入。",
                 InvalidDate(column), $"{Q(column)}, ctid::text AS \"行定位\""));
         }
+        rules.Add(WhereRule("payroll_month_invalid", "fact_payroll", "薪资明细", "date", "error", "薪资明细月份格式异常",
+            "月份为空或不是支持的 N月 / YYYYMM / YYYY-MM / YYYY-MM-DD 格式。", "修正月份标签后重新导入。",
+            InvalidPayrollMonth("月份"), $"{Q("日期")},{Q("月份")}, ctid::text AS \"行定位\""));
+        rules.Add(WhereRule("payroll_month_date_mismatch", "fact_payroll", "薪资明细", "date", "error", "薪资日期与月份不一致",
+            "日期对应的年月与月份标签不一致，可能导致薪资归入错误期间。", "核对日期和月份，确保两者指向同一期间。",
+            $"NOT ({InvalidDate("日期")}) AND NOT ({InvalidPayrollMonth("月份")}) AND {DateMonthExpression("日期")} <> {PayrollMonthExpression("日期", "月份")}",
+            $"{Q("日期")},{Q("月份")}, ctid::text AS \"行定位\""));
         foreach (var (code, table, name, column) in new[]
         {
             ("sales", "fact_sales", "销售明细", "订单时间"),
@@ -171,7 +239,7 @@ public static class DataQualityEndpoints
         {
             WhereRule("sales_amount_balance", "fact_sales", "销售明细", "amount", "error", "销售额勾稽不平",
                 "销售价格与销售单价×数量的差异超过 1 元或千分之一。", "核对单价、数量、折扣和销售额。",
-                @"ABS(COALESCE(""销售价格"",0)-COALESCE(""销售单价"",0)*COALESCE(""数量"",0)) > GREATEST(1,ABS(COALESCE(""销售价格"",0))*0.001)",
+                @"""销售价格"" IS NOT NULL AND ""销售单价"" IS NOT NULL AND ABS(""销售价格""-""销售单价""*COALESCE(""数量"",0)) > GREATEST(1,ABS(""销售价格"")*0.001)",
                 @"""订单时间"",""SKU2"",""销售单价"",""数量"",""销售价格"",(""销售单价""*""数量"") AS ""计算销售额"""),
             WhereRule("sales_negative", "fact_sales", "销售明细", "amount", "warning", "销售数量或金额为负",
                 "存在负销量、负收入或负直接成本，需确认是否为退货/冲销。", "为退货增加业务类型标识，否则修正符号。",
@@ -204,6 +272,44 @@ public static class DataQualityEndpoints
             "销售 SKU2 无法匹配成品维度，产品名称和类别可能缺失。", "在成品维度补充对应 SKU2。",
             @"SELECT COUNT(*)::bigint FROM fact_sales s WHERE COALESCE(TRIM(s.""SKU2""),'')<>'' AND NOT EXISTS(SELECT 1 FROM dim_product p WHERE p.""SKU2""=s.""SKU2"")",
             @"SELECT s.""订单时间"",s.""SKU"",s.""SKU2"",s.""产品类别"" FROM fact_sales s WHERE COALESCE(TRIM(s.""SKU2""),'')<>'' AND NOT EXISTS(SELECT 1 FROM dim_product p WHERE p.""SKU2""=s.""SKU2"") LIMIT 10"));
+        rules.Add(new QualityRule("product_price_overlap", "dim_product_price", "成品销售价格历史", "reference", "error", "销售价格生效期间重叠",
+            "同一成品SKU和公司存在重叠的启用价格期间，自动定价可能采用错误版本。", "调整生效/失效日期，确保任意日期只有一条启用价格。",
+            @"SELECT COUNT(*)::bigint FROM dim_product_price p WHERE COALESCE(p.""状态"",'启用')='启用' AND EXISTS (
+                SELECT 1 FROM dim_product_price x
+                WHERE x.ctid<>p.ctid AND x.""SKU""=p.""SKU"" AND x.""公司""=p.""公司""
+                  AND COALESCE(x.""状态"",'启用')='启用'
+                  AND daterange(x.""生效日期"",x.""失效日期"",'[)') && daterange(p.""生效日期"",p.""失效日期"",'[)'))",
+            @"SELECT p.""SKU"",p.""SKU2"",p.""公司"",p.""未税单价"",p.""生效日期"",p.""失效日期"",p.""价格版本""
+              FROM dim_product_price p WHERE COALESCE(p.""状态"",'启用')='启用' AND EXISTS (
+                SELECT 1 FROM dim_product_price x
+                WHERE x.ctid<>p.ctid AND x.""SKU""=p.""SKU"" AND x.""公司""=p.""公司""
+                  AND COALESCE(x.""状态"",'启用')='启用'
+                  AND daterange(x.""生效日期"",x.""失效日期"",'[)') && daterange(p.""生效日期"",p.""失效日期"",'[)')) LIMIT 10"));
+        rules.Add(new QualityRule("standard_cost_overlap", "fact_standard_cost", "标准成本", "reference", "error", "标准成本生效期间重叠",
+            "同一 SKU2 存在重叠的启用标准成本期间，销售成本可能采用不确定版本。", "调整生效/失效日期，确保任意销售日期只有一个启用版本。",
+            @"SELECT COUNT(*)::bigint FROM fact_standard_cost p WHERE COALESCE(p.""状态"",'启用')='启用' AND EXISTS (
+                SELECT 1 FROM fact_standard_cost x
+                WHERE x.ctid<>p.ctid AND x.""SKU2""=p.""SKU2""
+                  AND COALESCE(x.""状态"",'启用')='启用'
+                  AND daterange(x.""生效日期"",x.""失效日期"",'[)') && daterange(p.""生效日期"",p.""失效日期"",'[)'))",
+            @"SELECT p.""SKU2"",p.""直接材料"",p.""委外加工"",p.""机加人工"",p.""包装人工"",p.""生效日期"",p.""失效日期"",p.""成本版本""
+              FROM fact_standard_cost p WHERE COALESCE(p.""状态"",'启用')='启用' AND EXISTS (
+                SELECT 1 FROM fact_standard_cost x
+                WHERE x.ctid<>p.ctid AND x.""SKU2""=p.""SKU2""
+                  AND COALESCE(x.""状态"",'启用')='启用'
+                  AND daterange(x.""生效日期"",x.""失效日期"",'[)') && daterange(p.""生效日期"",p.""失效日期"",'[)')) LIMIT 10"));
+        rules.Add(WhereRule("sales_price_baseline_missing", "vw_sales_profit_base", "销售盈利统一底表", "reference", "warning", "销售记录缺少价格基准",
+            "销售收入可以计算，但没有匹配到销售日期有效价格，无法完整分析调价和折扣影响。", "维护成品销售价格历史；已有实际收入保持不变。",
+            @"""收入基准价格"" IS NULL",
+            @"""订单时间"",""SKU"",""SKU2"",""公司"",""销售单价"",""销售价格"",""有效销售收入"",""有效收入来源"",""收入价格匹配层级"""));
+        rules.Add(WhereRule("sales_cost_snapshot_missing", "vw_sales_profit_base", "销售盈利统一底表", "missing", "error", "销售记录缺少四项成本快照",
+            "销售利润必须使用销售时保存的四项标准成本快照；任一成本为空都会使利润不完整。", "补齐销售日期有效标准成本后，按指定月份执行销售成本重算。",
+            @"""成本快照状态""='成本快照缺失'",
+            @"""订单时间"",""SKU"",""SKU2"",""公司"",""数量"",""利润直接材料"",""利润委外加工"",""利润机加人工"",""利润包装人工"",""成本快照状态"""));
+        rules.Add(WhereRule("sales_standard_cost_missing", "vw_sales_profit_base", "销售盈利统一底表", "reference", "warning", "销售日期缺少有效标准成本版本",
+            "成本快照仍会保留，但销售日期没有可追溯的标准成本版本，无法安全重算。", "补齐标准成本版本和生效期间后，再按指定月份重算。",
+            @"""标准成本匹配状态""='未匹配标准成本'",
+            @"""订单时间"",""SKU"",""SKU2"",""公司"",""数量"",""成本版本"",""匹配标准成本版本"",""成本快照状态"""));
         rules.Add(new QualityRule("expense_structure_missing", "fact_expense", "期间费用", "reference", "error", "费用科目缺少结构映射",
             "费用一级/二级科目无法匹配费用结构，CVP 固定变动分类会遗漏。", "在费用结构维度补充科目映射。",
             @"SELECT COUNT(*)::bigint FROM fact_expense e WHERE NOT EXISTS(SELECT 1 FROM dim_expense_structure d WHERE d.""一级科目""=e.""一级科目"" AND d.""二级科目""=e.""二级科目"")",

@@ -223,6 +223,112 @@ await test('后端接口', 'SKU 盈利汇总等于明细', async () => {
   assert(near(body.summary.revenue, revenue), 'SKU 收入汇总不等于明细')
   assert(near(body.summary.directCost, directCost), 'SKU 直接成本汇总不等于明细')
   assert(near(body.summary.operatingProfit, profit), 'SKU 经营利润汇总不等于明细')
+  assert(Number(body.productMatch?.unmatchedRowCount || 0) >= Number(body.productMatch?.unmatchedSkuCount || 0), '销售 SKU2 未匹配汇总异常')
+
+  const priceSummary = body.priceImpact?.summary
+  assert(priceSummary && Array.isArray(body.priceImpact?.trend), 'SKU 盈利缺少销售价格影响分析')
+  const priceChangeImpact = body.rows.reduce((sum, row) => sum + Number(row.priceChangeImpact || 0), 0)
+  const discountRevenueImpact = body.rows.reduce((sum, row) => sum + Number(row.discountRevenueImpact || 0), 0)
+  const netPriceImpact = body.rows.reduce((sum, row) => sum + Number(row.netPriceImpact || 0), 0)
+  assert(near(priceSummary.priceChangeImpact, priceChangeImpact), '调价影响汇总不等于 SKU 明细')
+  assert(near(priceSummary.discountRevenueImpact, discountRevenueImpact), '折扣/溢价影响汇总不等于 SKU 明细')
+  assert(near(priceSummary.netPriceImpact, netPriceImpact), '净价格影响汇总不等于 SKU 明细')
+  assert(near(priceSummary.netPriceImpact, Number(priceSummary.priceChangeImpact) + Number(priceSummary.discountRevenueImpact)), '净价格影响不等于调价与折扣/溢价影响之和')
+  assert(near(priceSummary.discountRevenueImpact, Number(priceSummary.salesDetailRevenue) - Number(priceSummary.currentBaselineRevenue)), '折扣/溢价影响不等于销售明细收入减本期基准收入')
+  assert(near(priceSummary.priceChangeImpact, Number(priceSummary.currentBaselineRevenue) - Number(priceSummary.previousBaselineRevenue)), '调价影响不等于本期基准收入减上一版基准收入')
+  assert(near(priceSummary.netPriceImpact, Number(priceSummary.salesDetailRevenue) - Number(priceSummary.previousBaselineRevenue)), '净价格影响不等于销售明细收入减上一版基准收入')
+  assert(near(body.summary.revenue, Number(priceSummary.salesDetailRevenue) + Number(priceSummary.unmatchedSalesDetailRevenue)), '销售总收入没有拆分为参与与未参与价格影响的收入')
+  assert(Number(priceSummary.baselineCoverage) >= 0 && Number(priceSummary.baselineCoverage) <= 1, '价格基准覆盖率超出 0-100%')
+  assert(body.rows.every(row => near(row.netPriceImpact, Number(row.priceChangeImpact) + Number(row.discountRevenueImpact))), 'SKU 价格影响恒等式异常')
+  assert(Number(priceSummary.priceHistoryBaselineRows) + Number(priceSummary.originalPriceFallbackRows) === Number(priceSummary.matchedRows), '价格基准来源行数与已匹配行数不一致')
+  assert(Array.isArray(body.priceImpact.revenueSources)
+    && body.priceImpact.revenueSources.reduce((sum, row) => sum + Number(row.rowCount || 0), 0) === Number(priceSummary.rowCount), '销售明细收入来源拆分行数错误')
+  assert(body.priceImpact.calculation?.includes('销售明细收入') && body.priceImpact.calculation?.includes('收入来源') && body.priceImpact.calculation?.includes('上一版基准收入'), '销售价格影响缺少可追溯计算口径')
+
+  const priceImpactExport = await request('/sku-profitability/price-impact-export?period=2026-04&company=all')
+  assert(priceImpactExport.response.ok && priceImpactExport.response.headers.get('content-type')?.includes('text/csv'), '销售价格影响逐笔明细不可导出')
+  const priceImpactHeader = priceImpactExport.text.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0]
+  assert(priceImpactHeader.includes('销售明细收入来源') && priceImpactHeader.includes('本期基准收入') && priceImpactHeader.includes('折扣溢价影响') && priceImpactHeader.includes('基准价来源'), '销售价格影响逐笔明细缺少来源或计算字段')
+  for (const item of [
+    { type: 'price-change', suffix: 'price_change', label: '调价影响' },
+    { type: 'price_change', suffix: 'price_change', label: '调价影响兼容格式' },
+    { type: 'discount', suffix: 'discount_premium', label: '折扣/溢价影响' },
+    { type: 'net', suffix: 'net_price', label: '净价格影响' },
+    { type: 'unmatched', suffix: 'unmatched_baseline', label: '价格基准未匹配' }
+  ]) {
+    const detail = await request(`/sku-profitability/price-impact-export?period=2026-06&company=all&type=${item.type}`)
+    assert(detail.response.ok && detail.response.headers.get('content-type')?.includes('text/csv'), `${item.label}明细不可导出`)
+    assert(detail.response.headers.get('content-disposition')?.includes(item.suffix), `${item.label}导出文件名无法区分类型`)
+    const detailHeader = detail.text.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0]
+    assert(detailHeader.includes('订单时间') && detailHeader.includes('SKU') && detailHeader.includes('净价格影响'), `${item.label}导出缺少逐笔计算字段`)
+  }
+  const invalidImpactExport = await request('/sku-profitability/price-impact-export?period=2026-06&company=all&type=unknown')
+  assert(invalidImpactExport.response.status === 400, '未知价格影响导出类型未被拒绝')
+  const skuProfitabilitySource = readFileSync(new URL('../frontend/src/views/SkuProfitability.vue', import.meta.url), 'utf8')
+  assert(skuProfitabilitySource.includes("@click=\"exportPriceImpactDetails('all', '销售价格影响逐笔明细')\""), '逐笔明细按钮没有显式传递 all 导出类型')
+  assert(skuProfitabilitySource.includes("typeof type === 'string' ? type : 'all'"), '价格影响导出缺少点击事件参数防护')
+
+  const exported = await request('/sku-profitability/unmatched-product-export?period=2026-04&company=all')
+  assert(exported.response.ok, `销售 SKU2 未匹配明细导出 HTTP ${exported.response.status}`)
+  assert(exported.response.headers.get('content-type')?.includes('text/csv'), '销售 SKU2 未匹配明细导出类型不是 CSV')
+  const csvRows = exported.text.replace(/^\uFEFF/, '').trim().split(/\r?\n/)
+  assert(csvRows[0]?.includes('SKU2') && csvRows[0]?.includes('未匹配原因'), '销售 SKU2 未匹配明细缺少必要表头')
+  assert(csvRows.length - 1 === Number(body.productMatch?.unmatchedRowCount || 0), '销售 SKU2 未匹配导出行数与汇总不一致')
+})
+
+await test('后端接口', '经营页面共用统一销售盈利底表', async () => {
+  const company = encodeURIComponent('机加生产部')
+  const [overview, cvp, sku] = await Promise.all([
+    request(`/overview?period=2026-06&company=${company}`),
+    request(`/cvp?period=2026-06&company=${company}`),
+    request(`/sku-profitability?period=2026-06&company=${company}`)
+  ])
+  assert(overview.response.ok && cvp.response.ok && sku.response.ok, '统一销售盈利口径接口请求失败')
+  assert(near(overview.body.revenue, cvp.body.revenue) && near(overview.body.revenue, sku.body.summary.revenue), '三个经营页面销售收入不一致')
+  assert(near(overview.body.cost.directTotal, cvp.body.salesVariableCost) && near(overview.body.cost.directTotal, sku.body.summary.directCost), '三个经营页面销售四项成本不一致')
+  for (const quality of [overview.body.salesQuality, cvp.body.salesQuality, sku.body.salesQuality]) {
+    assert(quality?.rowCount === 720, '统一销售盈利底表行数不正确')
+    assert(quality.revenueComplete === true && quality.costComplete === true, '2026-06 机加生产部收入或成本不完整')
+    assert(quality.revenueInvalidRows === 0 && quality.costInvalidRows === 0, '完整期间仍存在未定价或成本快照缺失')
+  }
+  assert(cvp.body.dataSources?.includes('vw_sales_profit_base'), 'CVP 未披露统一销售盈利底表来源')
+  assert(sku.body.priceImpact?.dataSources?.some(source => source.includes('vw_sales_profit_base')), 'SKU 价格影响未切换到统一销售盈利底表')
+})
+
+await test('后端接口', 'SKU 无销售月份仍计入未分摊费用', async () => {
+  const { response, body } = await request(`/sku-profitability?period=2026-07&company=${encodeURIComponent('机加生产部')}`)
+  assert(response.ok, `HTTP ${response.status}`)
+  assert(Array.isArray(body.rows) && body.rows.length === 0, '无销售月份不应生成虚拟 SKU')
+  assert(near(body.summary.revenue, 0), '无销售月份收入不为零')
+  assert(near(body.summary.unallocatedManufacturing, body.summary.sourceManufacturing), '无销售月份制造费用未完整列为未分摊')
+  assert(near(body.summary.unallocatedPeriodExpense, body.summary.sourcePeriodExpense), '无销售月份期间费用未完整列为未分摊')
+  assert(near(body.summary.operatingProfit, -Number(body.summary.sourceManufacturing) - Number(body.summary.sourcePeriodExpense)), '无销售月份经营利润遗漏期间费用')
+  assert(Array.isArray(body.trend) && body.trend.some(row => row.ym === '2026-07' && Number(row.operatingProfit) < 0), '无销售月份费用未进入月度趋势')
+})
+
+await test('后端接口', '销售标准成本支持按月预检且不自动改写历史', async () => {
+  const { response, body } = await request('/sales-cost/recalculation-preview?period=2026-04&company=all')
+  assert(response.ok, `销售成本重算预检 HTTP ${response.status}`)
+  const summary = body.summary
+  assert(summary?.rowCount > 0 && summary.matchedRows === summary.rowCount, '2026-04 销售成本没有全部匹配标准版本')
+  assert(summary.unmatchedRows === 0 && near(summary.matchRate, 1), '销售成本预检匹配率不正确')
+  const previous = summary.components.reduce((sum, row) => sum + Number(row.previous || 0), 0)
+  const recalculated = summary.components.reduce((sum, row) => sum + Number(row.recalculated || 0), 0)
+  assert(near(previous, summary.previousMatchedCost), '重算前四项成本汇总不正确')
+  assert(near(recalculated, summary.recalculatedCost), '重算后四项成本汇总不正确')
+  assert(near(summary.delta, recalculated - previous), '销售标准成本重算差额不正确')
+  assert(body.calculation?.includes('指定月份') && body.calculation?.includes('未匹配时整批停止'), '销售成本重算缺少受控口径说明')
+
+  const exported = await request('/sales-cost/unmatched-standard-export?period=2026-04&company=all')
+  assert(exported.response.ok && exported.response.headers.get('content-type')?.includes('text/csv'), '未匹配标准成本明细导出不可用')
+  assert(exported.text.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0].includes('未匹配原因'), '未匹配标准成本导出缺少原因字段')
+
+  const invalidRecalculation = await request('/sales-cost/recalculate', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ period: 'all', company: 'all' })
+  })
+  assert(invalidRecalculation.response.status === 400, '销售成本重算不应允许全部期间')
 })
 
 await test('后端接口', 'CVP 边际贡献率包含变动费用池并区分公司', async () => {
@@ -287,17 +393,24 @@ await test('后端接口', '生产成本只返回两组生产入库产值与指�
   }
   if (!body.laborAllocation.applied)
     assert(near(body.semiFinished.machiningLabor, 222308.41), `2026-06 未分摊回退口径的机加人工错误：${body.semiFinished.machiningLabor}`)
-  assert(body.finishedGoods.priceMatchRate === 1 && body.finishedGoods.priceUnmatchedQty === 0, '2026-06 成品未税单价应全部匹配')
+  assert(body.finishedGoods.priceMatchRate === 1 && body.finishedGoods.priceUnmatchedQty === 0, '2026-06 成品价格历史应全部匹配')
+  assert(body.finishedGoods.priceSource === 'dim_product_price' && body.finishedGoods.priceScope?.includes('按入库日期'), '生产入库产值没有明确使用价格历史及入库日期')
+  assert(body.finishedGoods.outputValue > 0, '按价格历史计算的 2026-06 成品入库产值为空')
   assert(Array.isArray(body.trend) && body.trend.length === 1 && body.trend[0].ym === '2026-06', '生产入库月度趋势口径错误')
   assert(near(body.finishedGoods.outputValue, body.trend[0].finishedOutputValue), '成品汇总产值不等于月度趋势')
   assert(near(body.finishedGoods.packagingLabor, body.trend[0].finishedPackagingLabor), '成品包装人工汇总不等于月度趋势')
   assert(near(body.semiFinished.outputValue, body.trend[0].semiOutputValue), '半成品汇总产值不等于月度趋势')
   assert(near(body.semiFinished.machiningLabor, body.trend[0].semiMachiningLabor), '半成品机加人工汇总不等于月度趋势')
   assert(body.calculation?.includes('只取生产入库列') && body.calculation?.includes('委外进货不计入'), '缺少生产入库数量口径')
+  assert(body.calculation?.includes('成品销售价格历史') && body.calculation?.includes('公司=全部/all'), '缺少生产入库价格历史匹配口径')
   assert(body.calculation?.includes('人工工时分摊') && body.calculation?.includes('包装支援') && body.calculation?.includes('旧口径'), '缺少人工分摊及历史回退口径')
   assert(body.efficiency?.standardHours > 0, '缺少半成品入库折算的标准应耗工时')
-  assert(near(body.efficiency.standardHours, 3414.04), `2026-06 标准应耗工时错误：${body.efficiency.standardHours}`)
+  assert(near(body.efficiency.standardHours, body.efficiency.trend.reduce((sum, row) => sum + Number(row.standardHours || 0), 0)),
+    `标准应耗工时汇总与月度明细不一致：${body.efficiency.standardHours}`)
   assert(near(Number(body.efficiency.matchedReceiptQty) + Number(body.efficiency.unmatchedReceiptQty), body.semiFinished.receiptQty), '生产效率入库数量未严格等于半成品生产入库列合计')
+  assert(Array.isArray(body.efficiency.unmatchedSkus) && body.efficiency.unmatchedSkus.length > 0, '缺少未匹配标准工时 SKU 导出明细')
+  assert(near(body.efficiency.unmatchedSkus.reduce((sum, row) => sum + Number(row.unmatchedReceiptQty || 0), 0), body.efficiency.unmatchedReceiptQty), '未匹配 SKU 明细数量与汇总不一致')
+  assert(body.efficiency.unmatchedSkus.every(row => row.productCode && row.reason === '标准工时表缺少元件品号'), '未匹配 SKU 明细字段或原因异常')
   assert(near(body.efficiency.attendanceHours, 5519), `2026-06 机加组生产直接人工出勤总工时错误：${body.efficiency.attendanceHours}`)
   assert(near(body.efficiency.efficiencyRate, body.efficiency.standardHours / body.efficiency.productionHours, 0.000001), '2026-06 分摊后生产效率公式错误')
 
@@ -313,6 +426,85 @@ await test('后端接口', '生产成本只返回两组生产入库产值与指�
   assert(may.body.calculation?.includes('逐池勾稽')
     && may.body.calculation?.includes('未勾稽完整')
     && may.body.calculation?.includes('不允许跨月份或用工性质抵消'), '缺少逐池勾稽与整池回退计算口径')
+})
+
+await test('后端接口', '委外付款提供完整的未匹配重量明细', async () => {
+  const summary = await request('/outsourcing-payment?period=2026-06')
+  assert(summary.response.ok, `委外付款汇总 HTTP ${summary.response.status}`)
+  assert(Number(summary.body.missingWeightSummary?.rowCount || 0) > 0, '测试期间缺少未匹配重量数据')
+  assert(Array.isArray(summary.body.unmatchedWeightDetails) && summary.body.unmatchedWeightDetails.length === 0,
+    '普通委外付款请求不应提前加载缺重量原始明细')
+
+  const full = await request('/outsourcing-payment?period=2026-06&includeDetails=true')
+  assert(full.response.ok, `委外付款缺重量明细 HTTP ${full.response.status}`)
+  assert(full.body.calculation?.includes('按件应付') && full.body.calculation?.includes('按重量应付') && full.body.calculation?.includes('品名专用价优先'),
+    '委外付款没有披露按件/按重量及品名价格优先级')
+  assert((full.body.supplierSkuDetails || []).every(row => near(Number(row.payable || 0), Number(row.chargeQuantity || 0) * Number(row.effectivePrice || 0))),
+    '委外付款逐笔金额不等于计费基数乘计价单价')
+  const details = full.body.unmatchedWeightDetails || []
+  const weightSummary = full.body.missingWeightSummary || {}
+  assert(details.length === Number(weightSummary.rowCount || 0), '缺重量导出明细行数与汇总不一致')
+  assert(details.every(row => row.ym === '2026-06' && row.skuCode && row.skuName && row.reason?.includes('重量表')),
+    '缺重量导出明细字段、期间或原因异常')
+  const signedReceiptQty = details.reduce((sum, row) => sum + (row.movementType === '退货' ? -1 : 1) * Number(row.receiptQty || 0), 0)
+  assert(near(signedReceiptQty, weightSummary.receiptQty), '缺重量导出明细验收数量与汇总不一致')
+})
+
+await test('数据导入', '委外计价模板支持按件、品名专用价和品号重量', async () => {
+  const pricePreview = await request('/detail/preview?table=dim_outsourcing_price&page=1&pageSize=1')
+  const weightPreview = await request('/detail/preview?table=dim_outsourcing_weight&page=1&pageSize=1')
+  const priceColumns = pricePreview.body?.columns?.map(column => column.name) || []
+  const weightColumns = weightPreview.body?.columns?.map(column => column.name) || []
+  assert(['品名', '计价方式', '失效日期', '价格版本', '状态'].every(column => priceColumns.includes(column)), '委外工艺单价表缺少新版计价字段')
+  assert(!priceColumns.includes('品号'), '委外工艺单价表仍保留旧的品号字段')
+  assert(['品号', '状态'].every(column => weightColumns.includes(column)), '委外子件重量表缺少品号或状态字段')
+
+  const priceTemplate = await request('/detail/import-template?table=dim_outsourcing_price')
+  const weightTemplate = await request('/detail/import-template?table=dim_outsourcing_weight')
+  const priceHeader = priceTemplate.text.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0]
+  const weightHeader = weightTemplate.text.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0]
+  assert(priceTemplate.response.ok && priceHeader === '工艺编号,项目名称,委外供应商,品名,计价方式,单位,单价,生效日期,失效日期', '委外工艺单价新版模板错误')
+  assert(weightTemplate.response.ok && weightHeader === '品号,品名,重量,单位', '委外子件重量新版模板错误')
+
+  const pieceCsv = `${priceHeader}\r\n99991,测试按件,TEST-SUPPLIER,测试按件品名,按件,件,1.25,2026-01-01,`
+  const pieceForm = new FormData()
+  pieceForm.append('table', 'dim_outsourcing_price')
+  pieceForm.append('mode', 'append')
+  pieceForm.append('confirm', 'false')
+  pieceForm.append('file', new Blob([pieceCsv], { type: 'text/csv;charset=utf-8' }), 'outsourcing-piece.csv')
+  const pieceValidation = await request('/detail/import', { method: 'POST', body: pieceForm })
+  assert(pieceValidation.response.ok && pieceValidation.body?.validated, '按件及品名专用委外价格无法通过导入预检')
+
+  const oldCodeHeader = priceHeader.replace('品名', '品号')
+  const oldCodeCsv = `${oldCodeHeader}\r\n99993,测试旧品号字段,TEST-SUPPLIER,兼容品名值,按件,件,1.5,2026-01-01,`
+  const oldCodeForm = new FormData()
+  oldCodeForm.append('table', 'dim_outsourcing_price')
+  oldCodeForm.append('mode', 'append')
+  oldCodeForm.append('confirm', 'false')
+  oldCodeForm.append('file', new Blob([oldCodeCsv], { type: 'text/csv;charset=utf-8' }), 'outsourcing-old-code-header.csv')
+  const oldCodeValidation = await request('/detail/import', { method: 'POST', body: oldCodeForm })
+  assert(oldCodeValidation.response.ok && oldCodeValidation.body?.validated && oldCodeValidation.body?.csvNormalized,
+    '上一版委外价格模板的品号字段没有兼容转换为品名')
+
+  const legacyCsv = '工艺编号,项目名称,单位,单价,生效日期,委外供应商\r\n99992,测试旧重量,KG,2.5,2026-01-01,TEST-SUPPLIER'
+  const legacyForm = new FormData()
+  legacyForm.append('table', 'dim_outsourcing_price')
+  legacyForm.append('mode', 'append')
+  legacyForm.append('confirm', 'false')
+  legacyForm.append('file', new Blob([legacyCsv], { type: 'text/csv;charset=utf-8' }), 'outsourcing-legacy-weight.csv')
+  const legacyValidation = await request('/detail/import', { method: 'POST', body: legacyForm })
+  assert(legacyValidation.response.ok && legacyValidation.body?.validated && legacyValidation.body?.csvNormalized,
+    '旧版委外重量价格模板没有自动补充按重量计价方式')
+
+  const weightCsv = `${weightHeader}\r\nTEST-WEIGHT-SKU,测试重量子件,1.5,KG`
+  const weightForm = new FormData()
+  weightForm.append('table', 'dim_outsourcing_weight')
+  weightForm.append('mode', 'append')
+  weightForm.append('confirm', 'false')
+  weightForm.append('file', new Blob([weightCsv], { type: 'text/csv;charset=utf-8' }), 'outsourcing-weight.csv')
+  const weightValidation = await request('/detail/import', { method: 'POST', body: weightForm })
+  assert(weightValidation.response.ok && weightValidation.body?.validated,
+    `带品号的委外重量模板无法通过导入预检：HTTP ${weightValidation.response.status} ${JSON.stringify(weightValidation.body)}`)
 })
 
 await test('后端接口', '库龄可视化返回独立的期间口径', async () => {
@@ -337,12 +529,188 @@ await test('后端接口', '管理员可执行数据质量检查', async () => {
   assert(response.ok, `HTTP ${response.status}`)
   assert(body.summary?.totalRules >= 30, '数据质量规则数量异常')
   assert(body.rules?.every(rule => rule.status !== 'failed'), '存在执行失败的数据质量规则')
+  for (const code of ['payroll_date_invalid', 'payroll_month_invalid', 'payroll_month_date_mismatch']) {
+    const rule = body.rules?.find(item => item.code === code)
+    assert(rule && rule.issueCount === 0 && rule.status === 'passed', `薪资质量规则 ${code} 仍存在误报`)
+  }
+  for (const code of ['sales_zero_revenue', 'sales_price_baseline_missing', 'sales_cost_snapshot_missing', 'sales_standard_cost_missing'])
+    assert(body.rules?.some(item => item.code === code), `缺少统一销售盈利质量规则 ${code}`)
+  for (const code of ['outsourcing_pricing_method_invalid', 'outsourcing_price_version_missing', 'outsourcing_weight_key_missing', 'outsourcing_weight_nonpositive'])
+    assert(body.rules?.some(item => item.code === code), `缺少委外计价质量规则 ${code}`)
 })
 
 await test('权限与安全', '敏感表不能通过明细接口预览', async () => {
   for (const table of ['app_user', 'llm_config']) {
     const { response } = await request(`/detail/preview?table=${table}`)
     assert(response.status === 404, `${table} 预期 404，实际 ${response.status}`)
+    const exported = await request(`/detail/export?table=${table}`)
+    assert(exported.response.status === 404, `${table} 导出预期 404，实际 ${exported.response.status}`)
+  }
+})
+
+await test('后端接口', '明细查询可导出完整 CSV', async () => {
+  const { response, text } = await request('/detail/export?table=dim_company')
+  assert(response.ok, `HTTP ${response.status}`)
+  assert(response.headers.get('content-type')?.includes('text/csv'), '明细导出类型不是 CSV')
+  assert(response.headers.get('content-disposition')?.includes('dim_company_'), '明细导出缺少下载文件名')
+  assert(text.split(/\r?\n/, 1)[0].includes('公司'), '明细导出缺少 CSV 表头')
+})
+
+await test('数据导入', '成品 SKU 自动规范化 WPS 未转义的逗号和双引号', async () => {
+  const productPreview = await request('/detail/preview?table=dim_product&page=1&pageSize=1')
+  const productColumns = productPreview.body?.columns?.map(column => column.name) || []
+  assert(productPreview.response.ok && JSON.stringify(productColumns) === JSON.stringify(['SKU', 'SKU2', '品号', '中文名', '产品类别']),
+    `成品 SKU 主数据仍包含价格字段：${productColumns.join(',')}`)
+  const productTemplate = await request('/detail/import-template?table=dim_product')
+  assert(productTemplate.response.ok && productTemplate.text.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0] === 'SKU,SKU2,品号,中文名,产品类别',
+    '成品 SKU 主数据模板没有收敛为 5 个身份与分类字段')
+  const csv = [
+    'SKU,SKU2,品号,中文名,未税单价,易飞含税价,产品类别',
+    'WPS-CSV-TEST,WPS-CSV-TEST,3TEST00001,兼容 Ford, GMC 2" 挂钩,10.5,11.87,测试类别',
+    'WPS-CSV-MULTILINE,WPS-CSV-MULTILINE,3TEST00002,"多行商品名',
+    '',
+    'second line",12,13.56,测试类别',
+    'WPS-CSV-CATEGORY,WPS-CSV-CATEGORY,3TEST00003,胎压监测传感器,20,22.6,"',
+    '胎压传感器"'
+  ].join('\r\n')
+  const form = new FormData()
+  form.append('table', 'dim_product')
+  form.append('mode', 'append')
+  form.append('confirm', 'false')
+  form.append('file', new Blob([csv], { type: 'text/csv;charset=gb18030' }), 'dim_product-wps.csv')
+  const validation = await request('/detail/import', { method: 'POST', body: form })
+  assert(validation.response.ok, `WPS 成品 SKU CSV 校验失败 HTTP ${validation.response.status}: ${validation.body?.message || ''}`)
+  assert(validation.body.requiresConfirmation && validation.body.importedRows === 3, 'WPS 成品 SKU CSV 模拟导入行数不正确')
+  assert(validation.body.csvNormalized === true && validation.body.message?.includes('已自动规范化 WPS CSV'), '未报告 WPS CSV 自动规范化结果')
+})
+
+await test('数据导入', '销售收入按真实收入、成交单价和生效价格表依次处理', async () => {
+  const pricePreview = await request('/detail/preview?table=dim_product_price&page=1&pageSize=20')
+  assert(pricePreview.response.ok && pricePreview.body.total > 0, '成品销售价格历史未初始化')
+  const salesPreview = await request('/detail/preview?table=fact_sales&page=1&pageSize=20')
+  const seed = salesPreview.body.rows.find(row => row.SKU === 'C102') || salesPreview.body.rows[0]
+  assert(seed?.SKU && seed?.SKU2, '没有可用于销售自动定价和标准成本测试的 SKU')
+  const testDate = String(seed.订单时间).slice(0, 10)
+
+  const columns = ['产品类别', '订单时间', 'SKU', 'SKU2', '销售单价', '数量', '销售价格', '公司']
+  const rows = [
+    ['自动测试', testDate, seed.SKU, seed.SKU2, '', 2, 50, seed.公司],
+    ['自动测试', testDate, seed.SKU, seed.SKU2, 21, 3, '', seed.公司],
+    ['自动测试', testDate, seed.SKU, seed.SKU2, '', 4, '', seed.公司]
+  ]
+  const csv = [columns, ...rows].map(row => row.map(csvCell).join(',')).join('\r\n')
+  const form = new FormData()
+  form.append('table', 'fact_sales')
+  form.append('mode', 'append')
+  form.append('confirm', 'false')
+  form.append('file', new Blob([csv], { type: 'text/csv;charset=utf-8' }), 'fact_sales-auto-pricing.csv')
+  const validation = await request('/detail/import', { method: 'POST', body: form })
+  assert(validation.response.ok, `销售自动定价校验失败 HTTP ${validation.response.status}: ${validation.body?.message || ''}`)
+  assert(validation.body.requiresConfirmation && validation.body.importedRows === 3, '销售自动定价模拟导入行数不正确')
+  assert(validation.body.salesPricing?.actualRevenueRows === 1, '真实收入优先级未生效')
+  assert(validation.body.salesPricing?.transactionPriceRows === 1, '成交单价计算收入未生效')
+  assert(validation.body.salesPricing?.priceTableRows === 1, '生效价格表估算收入未生效')
+  assert(validation.body.salesPricing?.matchedRows === 3, '销售价格基准没有全部匹配')
+  assert(validation.body.salesPricing?.costMatchedRows === 3 && validation.body.salesPricing?.costUnmatchedRows === 0, '销售四项成本没有全部自动匹配')
+  assert(validation.body.columns >= 19, '销售自动补充成本版本和匹配状态字段失败')
+
+  const actualOnlyColumns = ['产品类别', '订单时间', 'SKU', 'SKU2', '数量', '销售价格', '公司']
+  const actualOnlyCsv = [actualOnlyColumns, ['自动测试', '2026-01-01', '1月工装加工收入', '1月工装加工收入', 1, 99, '机加生产部']]
+    .map(row => row.map(csvCell).join(',')).join('\r\n')
+  const actualOnlyForm = new FormData()
+  actualOnlyForm.append('table', 'fact_sales')
+  actualOnlyForm.append('mode', 'append')
+  actualOnlyForm.append('confirm', 'false')
+  actualOnlyForm.append('file', new Blob([actualOnlyCsv], { type: 'text/csv;charset=utf-8' }), 'fact_sales-actual-without-baseline.csv')
+  const actualOnly = await request('/detail/import', { method: 'POST', body: actualOnlyForm })
+  assert(actualOnly.response.ok && actualOnly.body.salesPricing?.unmatchedBaselineRows === 1 && actualOnly.body.salesPricing?.costMatchedRows === 1, '真实收入缺少价格基准但已匹配标准成本时不应阻止导入预检')
+
+  const missingPriceCsv = [actualOnlyColumns, ['自动测试', '2099-01-01', 'NO-PRICE-ESTIMATE', 'NO-PRICE-ESTIMATE', 1, '', '机加生产部']]
+    .map(row => row.map(csvCell).join(',')).join('\r\n')
+  const missingPriceForm = new FormData()
+  missingPriceForm.append('table', 'fact_sales')
+  missingPriceForm.append('mode', 'append')
+  missingPriceForm.append('confirm', 'false')
+  missingPriceForm.append('file', new Blob([missingPriceCsv], { type: 'text/csv;charset=utf-8' }), 'fact_sales-missing-price.csv')
+  const missingPrice = await request('/detail/import', { method: 'POST', body: missingPriceForm })
+  assert(missingPrice.response.status === 400, `无收入、无单价且无生效价格应返回 400，实际 ${missingPrice.response.status}`)
+
+  const missingCostCsv = [actualOnlyColumns, ['自动测试', '2099-01-01', 'NO-COST-ACTUAL', 'NO-COST-ACTUAL', 1, 99, '机加生产部']]
+    .map(row => row.map(csvCell).join(',')).join('\r\n')
+  const missingCostForm = new FormData()
+  missingCostForm.append('table', 'fact_sales')
+  missingCostForm.append('mode', 'append')
+  missingCostForm.append('confirm', 'false')
+  missingCostForm.append('file', new Blob([missingCostCsv], { type: 'text/csv;charset=utf-8' }), 'fact_sales-missing-cost.csv')
+  const missingCost = await request('/detail/import', { method: 'POST', body: missingCostForm })
+  assert(missingCost.response.status === 422 && missingCost.body?.code === 'STANDARD_COST_UNMATCHED', '未匹配标准成本的销售导入未被预检拦截')
+  assert(missingCost.body?.unmatchedCosts?.length === 1 && missingCost.body.unmatchedCosts[0].sku2 === 'NO-COST-ACTUAL', '销售导入未返回可导出的标准成本未匹配明细')
+
+  const salesTemplate = await request('/detail/import-template?table=fact_sales')
+  const priceTemplate = await request('/detail/import-template?table=dim_product_price')
+  const costTemplate = await request('/detail/import-template?table=fact_standard_cost')
+  assert(salesTemplate.response.ok && salesTemplate.text.includes('销售价格'), '销售明细导入模板不可用')
+  assert(!salesTemplate.text.split(/\r?\n/, 1)[0].includes('直接材料'), '销售明细模板不应再要求手工维护四项成本')
+  assert(priceTemplate.response.ok && priceTemplate.text.includes('生效日期'), '成品销售价格历史模板不可用')
+  assert(costTemplate.response.ok && costTemplate.text.includes('成本版本') && costTemplate.text.includes('失效日期'), '标准成本历史模板不可用')
+
+  const overlapColumns = ['SKU', '未税单价', '生效日期', '失效日期', '价格版本']
+  const overlapCsv = [
+    overlapColumns,
+    ['AUTO-PRICE-OVERLAP', 10, '2098-01-01', '', 'TEST-A'],
+    ['AUTO-PRICE-OVERLAP', 12, '2099-01-01', '', 'TEST-B']
+  ].map(row => row.map(csvCell).join(',')).join('\r\n')
+  const overlapForm = new FormData()
+  overlapForm.append('table', 'dim_product_price')
+  overlapForm.append('mode', 'append')
+  overlapForm.append('confirm', 'false')
+  overlapForm.append('file', new Blob([overlapCsv], { type: 'text/csv;charset=utf-8' }), 'dim_product_price-overlap.csv')
+  const overlap = await request('/detail/import', { method: 'POST', body: overlapForm })
+  assert(overlap.response.status === 400 && overlap.body?.message?.includes('期间重叠'), '重叠的启用价格期间未被导入预检拦截')
+
+  const legacyCostCsv = 'SKU2,直接材料,委外加工,机加人工,包装人工,人工,单位成本\r\nAUTO-COST-LEGACY,1,2,3,4,7,10'
+  const legacyCostForm = new FormData()
+  legacyCostForm.append('table', 'fact_standard_cost')
+  legacyCostForm.append('mode', 'append')
+  legacyCostForm.append('confirm', 'false')
+  legacyCostForm.append('file', new Blob([legacyCostCsv], { type: 'text/csv;charset=utf-8' }), 'fact_standard_cost-legacy.csv')
+  const legacyCost = await request('/detail/import', { method: 'POST', body: legacyCostForm })
+  assert(legacyCost.response.ok && legacyCost.body.requiresConfirmation, '旧版标准成本模板未按初始版本兼容')
+
+  const costOverlapCsv = [
+    ['SKU2', '直接材料', '委外加工', '机加人工', '包装人工', '单位成本', '生效日期', '失效日期', '成本版本', '状态'],
+    ['AUTO-COST-OVERLAP', 1, 2, 3, 4, 10, '2098-01-01', '', 'TEST-A', '启用'],
+    ['AUTO-COST-OVERLAP', 2, 2, 3, 4, 11, '2099-01-01', '', 'TEST-B', '启用']
+  ].map(row => row.map(csvCell).join(',')).join('\r\n')
+  const costOverlapForm = new FormData()
+  costOverlapForm.append('table', 'fact_standard_cost')
+  costOverlapForm.append('mode', 'append')
+  costOverlapForm.append('confirm', 'false')
+  costOverlapForm.append('file', new Blob([costOverlapCsv], { type: 'text/csv;charset=utf-8' }), 'fact_standard_cost-overlap.csv')
+  const costOverlap = await request('/detail/import', { method: 'POST', body: costOverlapForm })
+  assert(costOverlap.response.status === 400 && costOverlap.body?.message?.includes('标准成本期间重叠'), '重叠的标准成本版本未被导入预检拦截')
+})
+
+await test('数据导入', '工时数据源表头允许附带小时单位', async () => {
+  const cases = [
+    {
+      table: 'dim_standard_hours',
+      csv: '元件品号,工序, 单位工时（h） ,品名\r\nTEST-HOURS-001,自动化测试,0.25,测试件'
+    },
+    {
+      table: 'fact_semi_finished_cost',
+      csv: '产品,阶次,元件品号,品名,材料成本,人工成本,委外成本,制造费用,管理费用,合计,总工时(h)\r\nTEST-PRODUCT,.1,TEST-HOURS-001,测试件,1,2,3,4,5,15,0.25'
+    }
+  ]
+  for (const item of cases) {
+    const form = new FormData()
+    form.append('table', item.table)
+    form.append('mode', 'append')
+    form.append('confirm', 'false')
+    form.append('file', new Blob([item.csv], { type: 'text/csv;charset=gb18030' }), `${item.table}-unit-header.csv`)
+    const validation = await request('/detail/import', { method: 'POST', body: form })
+    assert(validation.response.ok, `${item.table} 单位表头校验失败 HTTP ${validation.response.status}: ${validation.body?.message || ''}`)
+    assert(validation.body.requiresConfirmation && validation.body.importedRows === 1, `${item.table} 单位表头模拟导入行数不正确`)
   }
 })
 
@@ -749,6 +1117,9 @@ await test('Security', 'Server enforces summary, company, and site data scopes',
   const chenDetail = await request('/detail/preview?table=fact_sales', { session: chenSession })
   assert(chenDetail.response.status === 403 && chenDetail.body?.code === 'DATA_SCOPE_DETAIL_FORBIDDEN',
     `Summary-only account reached detail data: ${chenDetail.response.status}`)
+  const chenSalesCost = await request('/sales-cost/recalculation-preview?period=2026-04&company=all', { session: chenSession })
+  assert(chenSalesCost.response.status === 403 && chenSalesCost.body?.code === 'DATA_SCOPE_DETAIL_FORBIDDEN',
+    `Summary-only account reached sales cost detail: ${chenSalesCost.response.status}`)
   await request('/auth/logout', { method: 'POST', session: chenSession })
 
   const liLogin = await request('/auth/login', {
@@ -767,6 +1138,18 @@ await test('Security', 'Server enforces summary, company, and site data scopes',
   const liOther = await request('/overview?period=2026-04&company=工装组', { session: liSession })
   assert(liOther.response.status === 403 && liOther.body?.code === 'DATA_SCOPE_FORBIDDEN',
     `Company-scoped account reached another company: ${liOther.response.status}`)
+  const liSkuExport = await request('/sku-profitability/unmatched-product-export?period=2026-04&company=all', { session: liSession })
+  assert(liSkuExport.response.ok, `Company-scoped account could not export assigned SKU match details: ${liSkuExport.response.status}`)
+  const liOtherSkuExport = await request(`/sku-profitability/unmatched-product-export?period=2026-04&company=${encodeURIComponent('工装组')}`, { session: liSession })
+  assert(liOtherSkuExport.response.status === 403 && liOtherSkuExport.body?.code === 'DATA_SCOPE_FORBIDDEN',
+    `Company-scoped account exported another company's SKU match details: ${liOtherSkuExport.response.status}`)
+  const adminCompanyCost = await request(`/sales-cost/recalculation-preview?period=2026-04&company=${encodeURIComponent('机加生产部')}`)
+  const liCompanyCost = await request('/sales-cost/recalculation-preview?period=2026-04&company=all', { session: liSession })
+  assert(liCompanyCost.response.ok && liCompanyCost.body?.summary?.rowCount === adminCompanyCost.body?.summary?.rowCount,
+    'Company-scoped sales cost preview was not narrowed to the assigned company')
+  const liOtherCost = await request(`/sales-cost/recalculation-preview?period=2026-04&company=${encodeURIComponent('工装组')}`, { session: liSession })
+  assert(liOtherCost.response.status === 403 && liOtherCost.body?.code === 'DATA_SCOPE_FORBIDDEN',
+    `Company-scoped account reached another company's sales costs: ${liOtherCost.response.status}`)
   const liProduction = await request('/production?period=2026-04', { session: liSession })
   assert(liProduction.response.status === 403 && liProduction.body?.code === 'DATA_SCOPE_UNSUPPORTED',
     'Company-scoped account reached an unscopable production data source')

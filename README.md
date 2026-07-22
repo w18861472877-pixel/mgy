@@ -2,12 +2,12 @@
 
 > 安全基线（2026-07-14）：已启用 HttpOnly/SameSite 会话 Cookie、CSRF、服务端模块与 `data_scope` 鉴权、AI 会话与报告隔离、限流/日额度、持久化 HMAC 的 AI 风险审计，以及由 Windows DPAPI 密钥环保护的模型 API Key 静态加密。密钥环已迁移到受 ACL 保护的 `C:\ProgramData\FinanceApi\security-keys` 并在同级 `backups` 目录留有校验备份。缺少可验证组织维度的数据源对受限账号采用安全拒绝；部署到 HTTPS 环境时必须设置 `Security:Cookies:Secure=true`。
 
-汽车外饰件代工厂经营分析系统。当前版本 **v0.6.1**，18 个功能模块已接入真实 PostgreSQL 数据。
+汽车外饰件代工厂经营分析系统。当前版本 **v0.7.0**，18 个功能模块已接入真实 PostgreSQL 数据。
 
 ## 技术栈
 - 前端：Vue 3 + Vite + ECharts（`frontend/`，端口 5173）
 - 后端：ASP.NET Core (.NET 10) + Npgsql + Dapper（`backend/`，端口 5080）
-- 数据库：PostgreSQL（`localhost:5433` / 库 `postgres`），当前 44 张公共数据表（含导入日志）
+- 数据库：PostgreSQL（`localhost:5433` / 库 `postgres`），当前 46 张公共数据表（含导入日志）
 
 ## 启动
 双击 `启动.bat` 即可依次检查并启动 PostgreSQL、AI 转发服务、后端和前端；全部连接正常后自动打开系统。重复双击不会重复启动进程，运行日志集中保存在工作区的 `logs/finance-system/`。
@@ -23,12 +23,12 @@ cd frontend && npm install && npm run dev   # http://localhost:5173
 | 模块 | 说明 | 主要表 |
 |---|---|---|
 | 经营概览 | KPI + 管理利润表 + 产品线/事业部饼图 | fact_sales, fact_expense, dim_expense_structure |
-| 明细查询 | 业务表检索、预览及安全 CSV/XLSX 覆盖/追加导入（校验、确认、快照） | 允许访问的业务表 |
+| 明细查询 | 业务表检索、预览、整表 CSV 导出及安全 CSV/XLSX 覆盖/追加导入（校验、确认、快照） | 允许访问的业务表 |
 | 现金流量 | 本期正负发生额、本年累计、分类目录和流水明细 | fact_cash_flow |
 | 库存分析 | 存货总额/分类/呆滞 + 三类库龄饼图 + 呆滞TOP | fact_inventory_aging |
 | 本量利分析 | 边际贡献/保本/安全边际 + CVP图 + SKU盈亏 | fact_sales, fact_expense, dim_expense_structure |
 | SKU 盈利 | SKU 直接贡献、费用分摊、经营利润和标准成本偏差 | fact_sales, fact_expense, fact_standard_cost |
-| 生产成本分析 | 单位成本/标准差异/人工工时去向与勾稽/委外报废 + 趋势 | fact_finished_goods_receipt, fact_standard_cost, dim_standard_hours, fact_payroll, fact_labor_allocation, dim_labor_activity, fact_outsourcing_receipt |
+| 生产成本分析 | 入库产值/单位成本/标准差异/人工工时去向与勾稽/委外报废 + 趋势 | fact_finished_goods_receipt, dim_product_price, fact_standard_cost, dim_standard_hours, fact_payroll, fact_labor_allocation, dim_labor_activity, fact_outsourcing_receipt |
 | 委外付款 | 供应商、工艺、价格匹配、报废扣款和付款明细 | fact_outsourcing_receipt, dim_outsourcing_price |
 | AI 分析 | 可追溯结论、数据来源/口径、明细跳转和异常 Top10 | 业务事实表 + llm_config |
 | 报告中心 | 采集 AI 结论拼装报告 | ai_report |
@@ -44,6 +44,29 @@ cd frontend && npm install && npm run dev   # http://localhost:5173
 - AI：`POST /api/ai/analyze`、`POST /api/ai/stream`、`GET /api/ai/insights`
 - 治理：`/api/data-quality` `/api/monitoring` `/api/database-backups`
 - 应用：`/api/llm` `/api/reports` `/api/budget` `/api/users`
+
+## 成品 SKU CSV
+- `dim_product` 只维护 `SKU、SKU2、品号、中文名、产品类别`，不再保存未税单价或易飞含税价。
+- 新增产品时先导入成品 SKU 主数据，再向 `dim_product_price` 追加对应的公司、未税单价、生效日期和价格版本；销售与生产不再从主数据取价。
+- 系统仍兼容旧版 7 列成品 SKU 文件：导入时会修复 WPS 常见的商品名逗号、未转义英寸双引号和单元格内换行，但会忽略其中两个旧价格列。需要预先转换时可运行：`node tools/normalize_dim_product_csv.mjs <输入CSV> <输出CSV>`。
+- 工时类数据源表头可带小时单位，例如 `单位工时（h）`、`单位工时(h)`、`总工时（h）` 或 `总工时(h)`，导入时会自动映射到数据库标准列名。
+
+## 成品销售价格历史
+- `dim_product_price` 按 `SKU + 公司 + 生效日期` 维护版本，使用半开区间 `[生效日期, 失效日期)`；销售按订单日期和公司匹配，生产按入库日期匹配。
+- 成品生产入库源表没有公司字段，因此生产入库产值只读取 `公司=全部/all` 的启用价格，依次按 SKU、品号映射 SKU、SKU2 匹配。
+- 成品生产入库产值=`生产入库数量 × 入库日期有效的未税单价`；价格未匹配的入库量在生产页面单独披露，不以成品主数据价格兜底。
+
+## 销售标准成本快照
+- `fact_standard_cost` 按 `SKU2 + 生效日期` 维护版本，使用半开区间 `[生效日期, 失效日期)`；旧数据自动初始化为 `STANDARD-INIT / 1900-01-01`。
+- 销售导入只需提供销售业务字段，系统按订单日期匹配标准成本，并将四项单位成本乘销量后写入 `fact_sales` 的四项成本快照。
+- 未匹配标准成本的销售导入会整批停止并返回可导出明细，不允许以零成本进入利润分析。
+- 明细查询选择“销售明细”后，可按单月预检、导出未匹配 SKU2 并受控重算；重算前自动备份整张销售表，未匹配时不修改任何记录。
+
+## 委外付款计价
+- `dim_outsourcing_price` 按供应商、工艺、委外进货品名和生效期间维护价格；品名为空表示供应商＋工艺通用价，填写品名时品名专用价优先。
+- 支持按件和按重量两种计价：按件应付=`计价数量 × 单件价格`；按重量应付=`计价数量 × SKU 单位重量 × 元/KG 单价`，退货反向冲减。
+- `dim_outsourcing_weight` 仅供按重量记录使用；按件记录不要求维护重量。付款页面同时展示计算应付、原币价税合计和差异，并可导出逐笔价格来源。
+- 旧版委外价格模板中的“品号”会在导入时兼容转换为“品名”；新模板统一使用委外进货表中的品名作为匹配键。
 
 ## 关键口径
 - 期间：`订单时间`/`月份`/`日期` 为文本月末日期，按 `substring(...,1,7)` 过滤

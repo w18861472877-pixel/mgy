@@ -336,7 +336,7 @@ watch(detailTotalPages, (total) => {
 .cashflow-page-controls label{display:flex;align-items:center;gap:6px;font-weight:700}
 .cashflow-page-size{min-width:92px;padding:7px 10px;font-size:12px}
 .cashflow-page-index{font-weight:700;color:#182b47;white-space:nowrap}
-@media (max-width: 900px){
+@container page-content (max-width: 900px){
   .cashflow-title{align-items:flex-start;flex-direction:column}
   .cashflow-detail-head{flex-direction:column}
   .cashflow-detail-filters{width:100%;justify-content:flex-start}

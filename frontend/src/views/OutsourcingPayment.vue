@@ -460,7 +460,7 @@ watch(unmatchedTotalPages, (v) => {
 .pager-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .pager-controls label{display:flex;align-items:center;gap:6px}
 .pager-controls select{border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--text);padding:5px 8px;font-size:12px}
-@media (max-width: 760px){
+@container page-content (max-width: 760px){
   .unmatched-head,.export-head,.unmatched-pager{flex-direction:column}
   .unmatched-head,.export-head{align-items:stretch}
   .head-actions{justify-content:flex-start}

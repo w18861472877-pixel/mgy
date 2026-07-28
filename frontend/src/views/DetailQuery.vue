@@ -595,5 +595,5 @@ onMounted(loadTables)
 .sales-cost-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:14px}.sales-cost-summary>div{padding:10px 12px;border:1px solid #e2eaf5;border-radius:9px;background:#fff}.sales-cost-summary span{display:block;color:var(--mut);font-size:10px;margin-bottom:4px}.sales-cost-summary b{font-size:13px}
 .sales-cost-components{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px}.sales-cost-components>div{display:flex;flex-direction:column;gap:3px;padding:9px 11px;border-radius:8px;background:#eef4fc;font-size:10px}.sales-cost-components b{font-size:11px}.sales-cost-components span{color:#60738d}.sales-cost-components em{font-style:normal;font-weight:700}
 .sales-cost-warning{margin:9px 0 0;padding:9px 11px;border-radius:8px;background:#fff3e6;color:#a65b00;font-size:11px}
-@media(max-width:1000px){.detail-header{flex-direction:column}.sales-cost-head{flex-direction:column}.sales-cost-actions{justify-content:flex-start}.sales-cost-summary,.sales-cost-components{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container page-content (max-width:1000px){.detail-header{flex-direction:column}.sales-cost-head{flex-direction:column}.sales-cost-actions{justify-content:flex-start}.sales-cost-summary,.sales-cost-components{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>

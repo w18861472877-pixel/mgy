@@ -524,6 +524,23 @@ await test('前端关键流程', '概览筛选刷新与 CVP 无法保本展示�
   assert(backendSource.includes('固定/变动属性全部来自 dim_expense_structure'), 'CVP 未披露费用结构表唯一口径')
 })
 
+await test('前端关键流程', '高显示缩放按内容区响应且数据表保持单行', async () => {
+  const styleSource = readFileSync(new URL('../frontend/src/style.css', import.meta.url), 'utf8')
+  const overviewSource = readFileSync(new URL('../frontend/src/views/OverviewMetrics.vue', import.meta.url), 'utf8')
+  const aiSource = readFileSync(new URL('../frontend/src/views/Ai.vue', import.meta.url), 'utf8')
+  assert(styleSource.includes('container-name:shell-content')
+    && styleSource.includes('container-name:page-content')
+    && styleSource.includes('@container shell-content (max-width: 980px)')
+    && styleSource.includes('@container page-content (max-width: 900px)'),
+  '页面仍按物理屏幕宽度响应，Windows 高缩放会绕过内容区断点')
+  assert(styleSource.includes('white-space:nowrap;word-break:keep-all')
+    && styleSource.includes('.card:has(> table)'),
+  '数据表仍可能在窄内容区折行，或缺少横向滚动承载')
+  assert(overviewSource.includes('@container page-content (max-width: 860px)')
+    && aiSource.includes('@container page-content (max-width: 900px)'),
+  '经营概览或 AI 三栏页尚未适配高缩放内容区')
+})
+
 await test('前端关键流程', '库存月份单选且切片请求防止旧结果反写', async () => {
   const appSource = readFileSync(new URL('../frontend/src/App.vue', import.meta.url), 'utf8')
   const inventorySource = readFileSync(new URL('../frontend/src/views/Inventory.vue', import.meta.url), 'utf8')

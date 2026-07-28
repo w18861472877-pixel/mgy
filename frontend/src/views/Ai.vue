@@ -503,4 +503,9 @@ watch(() => [props.period, props.company], loadInsights)
 .md :deep(.md-tbl thead th) { background: #f7f9fc; color: var(--mut); font-weight: 600; }
 .md :deep(.md-tbl tbody tr:nth-child(even)) { background: #fafbfd; }
 .md :deep(a) { color: var(--accent); }
+
+@container page-content (max-width: 900px) {
+  .ai3,.ai3.hist-off{grid-template-columns:minmax(0,1fr);height:auto}
+  .hist,.chatbox,.canvas{height:min(620px,calc(100vh - 150px));min-height:420px}
+}
 </style>

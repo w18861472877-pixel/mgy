@@ -38,7 +38,7 @@ body{font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;background:li
 .grouphead .caret{font-size:11px;transition:transform .18s}
 .grouphead .caret.closed{transform:rotate(180deg)}
 .side .foot{padding:16px 12px;border-top:1px solid var(--line);font-size:12px;color:#91a0b7;text-align:center;line-height:1.4}
-.main{flex:1;min-width:0;display:flex;flex-direction:column}
+.main{flex:1;min-width:0;display:flex;flex-direction:column;container-type:inline-size;container-name:shell-content}
 .main-light{background:transparent}
 .top{background:linear-gradient(180deg,rgba(255,255,255,.94),rgba(248,251,255,.86));backdrop-filter:blur(16px);border-bottom:1px solid rgba(229,237,248,.88);box-shadow:0 12px 30px rgba(47,111,237,.06);padding:12px 22px;min-height:76px;display:flex;align-items:center;gap:16px;position:sticky;top:0;z-index:9}
 .top h1{font-size:18px;font-weight:700}
@@ -79,14 +79,14 @@ body{font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;background:li
 .ava{width:36px;height:36px;border-radius:12px;background:linear-gradient(135deg,#2f6fed,#65a8ff);color:#fff;display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:700}
 .ava-light{border-radius:10px}
 .user small{color:var(--mut);font-size:13px}
-.wrap{padding:18px 22px 24px;overflow:auto}
+.wrap{padding:18px 22px 24px;overflow:auto;container-type:inline-size;container-name:page-content}
 .wrap-light{background:transparent}
 
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-bottom:18px}
-.kpi{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px 18px 16px;box-shadow:0 14px 30px rgba(47,111,237,.07)}
+.kpi{min-width:0;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px 18px 16px;box-shadow:0 14px 30px rgba(47,111,237,.07)}
 .kpi .lab{color:var(--mut);font-size:13px}
 .lab-with-tip{display:flex;align-items:center;gap:6px}
-.kpi .val{font-size:30px;font-weight:800;margin:10px 0 6px;letter-spacing:-.02em}
+.kpi .val{font-size:30px;font-weight:800;margin:10px 0 6px;letter-spacing:-.02em;white-space:nowrap}
 .kpi .val small{font-size:14px;font-weight:600;color:var(--mut);margin-left:3px}
 .chip{display:inline-flex;align-items:center;gap:3px;font-size:12px;padding:2px 7px;border-radius:20px;font-weight:700}
 .chip.u{background:#eaf3ff;color:var(--up)} .chip.d{background:#ffe8ec;color:var(--down)} .chip.m{background:#f1f5fb;color:var(--mut)}
@@ -106,12 +106,14 @@ body{font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;background:li
 .row-toggle{border:none;background:transparent;color:var(--accent);cursor:pointer;padding:0;margin-right:6px;font-size:12px;line-height:1}
 .row-spacer{display:inline-block;width:14px;margin-right:6px}
 .row{display:grid;gap:16px;margin-bottom:16px;align-items:stretch}
+.row>*{min-width:0}
 .c12{grid-template-columns:1.5fr 1fr}
 .c2{grid-template-columns:1fr 1fr}
 .c3{grid-template-columns:1fr 1fr 1fr}
 .c21{grid-template-columns:1fr 1.6fr}
 .row > .card,.row > div > .card{height:100%}
-.card{background:var(--card);border:1px solid var(--line);border-radius:22px;padding:18px 20px;box-shadow:0 14px 30px rgba(47,111,237,.07)}
+.card{min-width:0;background:var(--card);border:1px solid var(--line);border-radius:22px;padding:18px 20px;box-shadow:0 14px 30px rgba(47,111,237,.07)}
+.card:has(> table),.block:has(> table),.modal:has(> table){overflow-x:auto}
 .card h3{font-size:18px;margin-bottom:4px;color:#1b2b44}
 .card .hint{color:var(--mut);font-size:12px;margin-bottom:12px}
 .card-head{display:flex;align-items:center;gap:8px;margin-bottom:4px}
@@ -120,8 +122,8 @@ body{font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;background:li
 .chart.sm{height:220px}
 .chart.lg{height:320px}
 
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{padding:9px 10px;text-align:right;border-bottom:1px solid var(--line)}
+table{width:100%;min-width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+th,td{padding:9px 10px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap;word-break:keep-all}
 th:first-child,td:first-child{text-align:left}
 thead th{background:#f3f8ff;color:#70819a;font-weight:700}
 tbody tr:hover{background:#f8fbff}
@@ -300,6 +302,24 @@ tr.emph td{border-top:1px solid #cfd8ee}
 @media (max-width: 1100px){
   .detail-layout{grid-template-columns:1fr}
   .detail-table-list{max-height:320px}
+}
+
+/* The shell and business pages respond to their usable width. This is important
+   when Windows display scaling reduces the CSS viewport while the side rail is visible. */
+@container shell-content (max-width: 980px){
+  .top{padding:12px 16px;align-items:flex-start;flex-direction:column}
+  .top-left{width:100%}
+  .toolbar-shell{width:100%;justify-content:flex-start;gap:9px}
+  .wrap{padding:16px}
+}
+
+@container page-content (max-width: 900px){
+  .c12,.c2,.c3,.c21{grid-template-columns:minmax(0,1fr)}
+  .steps{overflow-x:auto;padding-bottom:4px}
+  .step{min-width:180px}
+  .detail-import-box{flex-direction:column}
+  .detail-import-actions{width:100%;justify-content:flex-start}
+  .detail-import-confirm dl{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 
 @media (max-width: 900px){

@@ -3,8 +3,11 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { aiStream } from '../api'
 import { renderMd } from '../md'
 import pandaAnalyze from '../assets/panda/panda-analyze.png'
+import pandaAnalyzeBlink from '../assets/panda/panda-analyze-blink.png'
 import pandaCelebrate from '../assets/panda/panda-celebrate.png'
+import pandaCelebrateBlink from '../assets/panda/panda-celebrate-blink.png'
 import pandaWave from '../assets/panda/panda-wave.png'
+import pandaWaveBlink from '../assets/panda/panda-wave-blink.png'
 
 const props = defineProps({
   period: { type: String, default: 'all' },
@@ -47,6 +50,11 @@ let reactionTimer = null
 
 const currentPose = computed(() => busy.value ? pandaAnalyze : poses[poseIndex.value])
 const currentPoseName = computed(() => busy.value ? 'analyze' : ['wave', 'analyze', 'celebrate'][poseIndex.value])
+const currentBlinkPose = computed(() => ({
+  wave: pandaWaveBlink,
+  analyze: pandaAnalyzeBlink,
+  celebrate: pandaCelebrateBlink
+})[currentPoseName.value])
 const celebrating = computed(() => !busy.value && poseIndex.value === 2)
 const periodLabel = computed(() => {
   if (props.period === 'all') return '全部期间'
@@ -358,12 +366,11 @@ watch(() => props.pageName, () => {
         <div class="panda-ground"></div>
         <div class="panda-motion" :class="`pose-${currentPoseName}`">
           <Transition name="panda-pose" mode="out-in">
-            <img :key="currentPose" :src="currentPose" alt="熊猫经营助手" draggable="false" />
+            <div :key="currentPose" class="panda-pose-frame">
+              <img class="panda-pose-open" :src="currentPose" alt="熊猫经营助手" draggable="false" />
+              <img class="panda-pose-blink" :src="currentBlinkPose" alt="" aria-hidden="true" draggable="false" />
+            </div>
           </Transition>
-          <span class="panda-blink-eyes" aria-hidden="true">
-            <i class="panda-eye panda-eye-left"></i>
-            <i class="panda-eye panda-eye-right"></i>
-          </span>
           <span class="panda-sparkles" aria-hidden="true">
             <i></i><i></i><i></i>
           </span>
@@ -455,15 +462,10 @@ watch(() => props.pageName, () => {
 .panda-pet.busy .panda-motion{animation:panda-think 1.5s ease-in-out infinite}
 .panda-pet.reacting:not(.busy) .panda-motion{animation:panda-react .9s cubic-bezier(.2,.8,.25,1)}
 .panda-pet.celebrating:not(.busy):not(.reacting) .panda-motion{animation:panda-celebrate 1.35s ease-in-out infinite}
+.panda-pose-frame{position:absolute;inset:0}
 .panda-motion img{width:100%;height:100%;object-fit:contain;display:block;pointer-events:none}
-.panda-motion.pose-wave{--eye-left-x:46%;--eye-left-y:37%;--eye-right-x:63.7%;--eye-right-y:38.5%;--eye-left-rotate:-8deg;--eye-right-rotate:7deg}
-.panda-motion.pose-analyze{--eye-left-x:37.1%;--eye-left-y:40.5%;--eye-right-x:56.2%;--eye-right-y:42.5%;--eye-left-rotate:-5deg;--eye-right-rotate:7deg}
-.panda-motion.pose-celebrate{--eye-left-x:44.6%;--eye-left-y:36.2%;--eye-right-x:62.7%;--eye-right-y:37%;--eye-left-rotate:-7deg;--eye-right-rotate:7deg}
-.panda-blink-eyes{position:absolute;inset:0;z-index:2;pointer-events:none}
-.panda-eye{position:absolute;width:10.5%;height:13.5%;border-radius:50%;background:#232426;opacity:0;transform:translate(-50%,-50%) rotate(var(--eye-rotate)) scaleY(.12);transform-origin:50% 55%;animation:panda-blink 5.8s linear infinite}
-.panda-eye::after{content:"";position:absolute;left:19%;right:19%;top:52%;height:2px;border-radius:50%;background:rgba(255,239,218,.76);box-shadow:0 1px 1px rgba(0,0,0,.22)}
-.panda-eye-left{left:var(--eye-left-x);top:var(--eye-left-y);--eye-rotate:var(--eye-left-rotate)}
-.panda-eye-right{left:var(--eye-right-x);top:var(--eye-right-y);--eye-rotate:var(--eye-right-rotate);animation-delay:.035s}
+.panda-pose-frame img{position:absolute;inset:0}
+.panda-pose-blink{z-index:1;opacity:0;animation:panda-native-blink 5.8s step-end infinite}
 .panda-sparkles{position:absolute;inset:0;z-index:3;pointer-events:none}
 .panda-sparkles i{position:absolute;color:#58a3ff;font-style:normal;opacity:0;filter:drop-shadow(0 2px 3px rgba(47,111,237,.2))}
 .panda-sparkles i::before{content:"✦"}
@@ -500,7 +502,7 @@ watch(() => props.pageName, () => {
 @keyframes panda-think{0%,100%{transform:translateY(0) rotate(-2deg)}50%{transform:translateY(-4px) rotate(2deg)}}
 @keyframes panda-react{0%{transform:translateY(0) rotate(0) scale(1)}28%{transform:translateY(-14px) rotate(-5deg) scale(.94,1.08)}52%{transform:translateY(-7px) rotate(5deg) scale(1.06,.96)}74%{transform:translateY(-2px) rotate(-2deg) scale(.98,1.02)}100%{transform:none}}
 @keyframes panda-celebrate{0%,100%{transform:translateY(0) rotate(-2deg)}50%{transform:translateY(-10px) rotate(2deg) scale(1.035)}}
-@keyframes panda-blink{0%,44%,47.6%,50.5%,100%{opacity:0;transform:translate(-50%,-50%) rotate(var(--eye-rotate)) scaleY(.12)}45%,46.8%,48.7%,49.7%{opacity:1;transform:translate(-50%,-50%) rotate(var(--eye-rotate)) scaleY(1)}}
+@keyframes panda-native-blink{0%,44%,46.5%,48.7%,100%{opacity:0}44.4%,45.9%,47%,48.1%{opacity:1}}
 @keyframes panda-sparkle{0%,68%,100%{opacity:0;transform:translateY(5px) scale(.4) rotate(-16deg)}73%{opacity:1;transform:translateY(0) scale(1.15) rotate(8deg)}80%{opacity:.75;transform:translateY(-3px) scale(.8) rotate(20deg)}}
 @keyframes panda-heart-pop{0%{opacity:0;transform:translate(-50%,12px) scale(.3) rotate(-10deg)}35%{opacity:1;transform:translate(-50%,-10px) scale(1.2) rotate(8deg)}72%{opacity:.9;transform:translate(-50%,-22px) scale(.9) rotate(-4deg)}100%{opacity:0;transform:translate(-50%,-32px) scale(.65) rotate(4deg)}}
 @keyframes panda-shadow{0%,100%{transform:scaleX(1);opacity:.8}48%{transform:scaleX(.8);opacity:.46}}
@@ -508,5 +510,5 @@ watch(() => props.pageName, () => {
 @keyframes panda-dot{0%,60%,100%{transform:translateY(0);opacity:.45}30%{transform:translateY(-3px);opacity:1}}
 @keyframes panda-tip-in{from{opacity:0;transform:translateX(8px) scale(.96)}to{opacity:1;transform:none}}
 @media(max-width:640px){.panda-pet{width:96px;height:96px}.panda-tip{right:76px;top:-4px}.panda-panel{width:calc(100vw - 20px);max-height:calc(100vh - 20px);border-radius:18px}.panda-chat{min-height:220px;max-height:calc(100vh - 280px)}.panda-panel-identity p{max-width:190px}.panda-input-row{grid-template-columns:1fr 74px;padding:10px 12px 12px}.panda-presets{padding-left:12px;padding-right:12px}}
-@media(prefers-reduced-motion:reduce){.panda-motion,.panda-ground,.panda-thinking i,.panda-eye,.panda-sparkles i,.panda-heart{animation:none!important}.panda-eye,.panda-sparkles i,.panda-heart{display:none}.panda-pose-enter-active,.panda-pose-leave-active,.panda-panel-enter-active,.panda-panel-leave-active{transition:none!important}}
+@media(prefers-reduced-motion:reduce){.panda-motion,.panda-ground,.panda-thinking i,.panda-pose-blink,.panda-sparkles i,.panda-heart{animation:none!important}.panda-pose-blink,.panda-sparkles i,.panda-heart{display:none}.panda-pose-enter-active,.panda-pose-leave-active,.panda-panel-enter-active,.panda-panel-leave-active{transition:none!important}}
 </style>

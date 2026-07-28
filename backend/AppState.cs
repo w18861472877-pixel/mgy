@@ -87,13 +87,13 @@ public class AppState
     }
 
     // ── 从文件系统加载 ──
-    public static AppState Build(WebApplication app)
+    public static AppState Build(WebApplication app, string connectionString)
     {
         var cfg = app.Configuration;
         var configuredSkillPath = cfg["Skill:Path"] ?? @"..\skills\mfg-cost-data";
         var state = new AppState
         {
-            ConnStr = cfg.GetConnectionString("Pg") ?? "Host=127.0.0.1;Port=5433;Database=postgres;Username=postgres;Password=postgres",
+            ConnStr = connectionString,
             SkillDir = Path.GetFullPath(Path.IsPathRooted(configuredSkillPath)
                 ? configuredSkillPath
                 : Path.Combine(app.Environment.ContentRootPath, configuredSkillPath)),

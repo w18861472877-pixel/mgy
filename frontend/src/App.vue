@@ -1,6 +1,6 @@
 <script setup>
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
-import { changePassword, clearStoredSession, getCompanies, getPeriods, getStoredUser, getWarehouses, logout, storeSession } from './api'
+import { changePassword, clearStoredSession, getCompanies, getInventoryPeriods, getPeriods, getStoredUser, getWarehouses, logout, storeSession } from './api'
 import Ai from './views/Ai.vue'
 import Login from './views/Login.vue'
 import ReportCenter from './views/ReportCenter.vue'
@@ -29,6 +29,7 @@ const passwordSaving = ref(false)
 const passwordError = ref('')
 const passwordForm = ref({ current: '', next: '', confirm: '' })
 const periods = ref([])
+const inventoryPeriods = ref([])
 const companies = ref([])
 const warehouses = ref([])
 const selectedYears = ref([])
@@ -77,15 +78,20 @@ const groups = [
     title: '经营分析',
     items: [
       { key: 'overview', permission: 'overview', icon: '⌘', name: '经营概览', comp: Overview, period: true },
-      { key: 'detail-query', permission: 'overview', icon: '≣', name: '明细查询', comp: DetailQuery },
       { key: 'cashflow', permission: 'overview', icon: '≋', name: '现金流量', comp: CashFlow, period: true },
       { key: 'inv', permission: 'inv', icon: '◫', name: '库存分析', comp: Inventory, period: true, dim: 'warehouse' },
       { key: 'cvp', permission: 'cvp', icon: '△', name: '本量利分析', comp: Cvp, period: true },
       { key: 'sku-profitability', permission: 'overview', icon: '◇', name: 'SKU 盈利', comp: SkuProfitability, period: true },
       { key: 'prod', permission: 'prod', icon: '▣', name: '生产成本', comp: Production, period: true },
-      { key: 'outsourcing-payment', permission: 'prod', icon: '￥', name: '委外付款', comp: OutsourcingPayment, period: true },
+      { key: 'outsourcing-payment', permission: 'outsourcing', icon: '￥', name: '委外付款', comp: OutsourcingPayment, period: true },
       { key: 'ai', permission: 'ai', icon: '✦', name: 'AI 分析', comp: Ai, period: true },
       { key: 'report', permission: 'ai', icon: '☰', name: '报告中心', comp: ReportCenter, period: true }
+    ]
+  },
+  {
+    title: '数据导入导出',
+    items: [
+      { key: 'detail-query', permission: 'detailview', icon: '≣', name: '明细查询', comp: DetailQuery }
     ]
   },
   {
@@ -115,15 +121,16 @@ function canAccess(permission) {
 
 function scopeAllows(item) {
   const scope = (user.value?.data_scope || '').trim()
-  if (user.value?.modules === 'ALL' || (scope.includes('全部厂区') && scope.includes('全部事业部'))) return true
+  if (scope.includes('全部厂区') && scope.includes('全部事业部')) return true
   if (scope === '仅查看汇总') return item.key === 'overview'
   if (companies.value.includes(scope)) {
-    return ['overview', 'cashflow', 'cvp', 'sku-profitability', 'budget-compose', 'budget-fill', 'budget-approve', 'report'].includes(item.key)
+    return ['overview', 'cashflow', 'cvp', 'sku-profitability', 'budget-compose', 'budget-fill', 'budget-approve', 'ai', 'report'].includes(item.key)
   }
-  if (scope.endsWith('厂区')) return ['outsourcing-payment', 'report'].includes(item.key)
+  if (scope.endsWith('厂区')) return ['outsourcing-payment', 'ai', 'report'].includes(item.key)
   return false
 }
 
+const canUseAi = computed(() => canAccess('ai') && scopeAllows({ key: 'ai' }))
 const visibleGroups = computed(() => groups
   .map((group) => ({ ...group, items: group.items.filter((item) => canAccess(item.permission || item.key) && scopeAllows(item)) }))
   .filter((group) => group.items.length))
@@ -133,11 +140,13 @@ const open = ref(Object.fromEntries(groups.map((group) => [group.title, true])))
 
 const cur = computed(() => allItems.value.find((item) => item.key === active.value) || allItems.value[0] || groups[0].items[0])
 const years = computed(() => [...new Set(periods.value.map((item) => item.slice(0, 4)))].sort().reverse())
-const allYearsSelected = computed(() => years.value.length > 0 && selectedYears.value.length === years.value.length)
-const allMonthsSelected = computed(() => selectedMonths.value.length === months.length)
+const inventoryYears = computed(() => [...new Set(inventoryPeriods.value.map((item) => item.slice(0, 4)))].sort().reverse())
+const dateYears = computed(() => cur.value?.key === 'inv' ? inventoryYears.value : years.value)
+const allYearsSelected = computed(() => dateYears.value.length > 0 && selectedYears.value.length === dateYears.value.length)
+const allMonthsSelected = computed(() => cur.value?.key !== 'inv' && selectedMonths.value.length === months.length)
 const yearSelectionLabel = computed(() => {
   if (!selectedYears.value.length) return '未选年份'
-  if (allYearsSelected.value) return '全部年份'
+  if (cur.value?.key !== 'inv' && allYearsSelected.value) return '全部年份'
   return selectedYears.value.join('、')
 })
 const monthSelectionLabel = computed(() => {
@@ -148,15 +157,47 @@ const monthSelectionLabel = computed(() => {
 })
 const avatar = computed(() => (user.value?.display_name || '?')[0])
 
+function inventoryMonthAvailable(month, selectedYear = selectedYears.value[0]) {
+  return Boolean(selectedYear) && inventoryPeriods.value.includes(`${selectedYear}-${month}`)
+}
+
+function selectInventoryPeriod(preferredPeriod = '') {
+  const selectedPeriod = selectedYears.value.length === 1 && selectedMonths.value.length === 1
+    ? `${selectedYears.value[0]}-${selectedMonths.value[0]}`
+    : ''
+  const target = inventoryPeriods.value.includes(preferredPeriod)
+    ? preferredPeriod
+    : inventoryPeriods.value.includes(selectedPeriod)
+      ? selectedPeriod
+      : inventoryPeriods.value[0]
+  if (!target) {
+    selectedYears.value = []
+    selectedMonths.value = []
+    return
+  }
+  selectedYears.value = [target.slice(0, 4)]
+  selectedMonths.value = [target.slice(5)]
+}
+
 function isYearSelected(year) {
   return selectedYears.value.includes(year)
 }
 
 function selectAllYears() {
+  if (cur.value?.key === 'inv') {
+    selectInventoryPeriod()
+    yearMenuOpen.value = false
+    return
+  }
   selectedYears.value = allYearsSelected.value ? [] : [...years.value]
 }
 
 function selectAllMonths() {
+  if (cur.value?.key === 'inv') {
+    selectInventoryPeriod()
+    monthMenuOpen.value = false
+    return
+  }
   selectedMonths.value = allMonthsSelected.value ? [] : [...months]
 }
 
@@ -176,6 +217,12 @@ function toggleMonthMenu() {
 }
 
 function toggleYear(year) {
+  if (cur.value?.key === 'inv') {
+    const latestForYear = inventoryPeriods.value.find((item) => item.startsWith(`${year}-`))
+    selectInventoryPeriod(latestForYear)
+    yearMenuOpen.value = false
+    return
+  }
   const next = new Set(selectedYears.value)
   if (next.has(year)) next.delete(year)
   else next.add(year)
@@ -187,6 +234,12 @@ function isMonthSelected(month) {
 }
 
 function toggleMonth(month) {
+  if (cur.value?.key === 'inv') {
+    if (!inventoryMonthAvailable(month)) return
+    selectedMonths.value = [month]
+    monthMenuOpen.value = false
+    return
+  }
   const next = new Set(selectedMonths.value)
   if (next.has(month)) next.delete(month)
   else next.add(month)
@@ -226,7 +279,7 @@ function openPasswordDialog() {
 
 async function submitPasswordChange() {
   passwordError.value = ''
-  if (passwordForm.value.next.length < 12) { passwordError.value = '新密码至少需要 12 个字符'; return }
+  if (passwordForm.value.next.length < 8) { passwordError.value = '新密码至少需要 8 个字符'; return }
   if (passwordForm.value.next !== passwordForm.value.confirm) { passwordError.value = '两次输入的新密码不一致'; return }
   passwordSaving.value = true
   try {
@@ -252,6 +305,7 @@ function openAccountSettings() {
 function selectItem(item) {
   active.value = item.key
   drill.value = null
+  if (item.key === 'inv') selectInventoryPeriod()
   if (item.key === 'cashflow' || item.key === 'sku-profitability') period.value = 'all'
 }
 
@@ -293,6 +347,13 @@ async function loadLookups() {
     warehouses.value = await getWarehouses()
   } catch {
     warehouses.value = []
+  }
+
+  try {
+    inventoryPeriods.value = await getInventoryPeriods()
+    if (active.value === 'inv') selectInventoryPeriod()
+  } catch {
+    inventoryPeriods.value = []
   }
 
   ready.value = true
@@ -342,7 +403,7 @@ onBeforeUnmount(() => {
         </div>
       </nav>
 
-      <div class="foot foot-light">v0.7.0 · 已接 PG 5433</div>
+      <div class="foot foot-light">v0.8.0 · 已接 PG 5433</div>
     </aside>
 
     <div class="main main-light">
@@ -378,14 +439,14 @@ onBeforeUnmount(() => {
                   <i>⌄</i>
                 </button>
                 <div v-if="yearMenuOpen" class="year-menu">
-                  <button type="button" class="year-option" :class="{ on: allYearsSelected }" @click="selectAllYears">
+                  <button v-if="cur.key !== 'inv'" type="button" class="year-option" :class="{ on: allYearsSelected }" @click="selectAllYears">
                     <span class="slice-check" :class="{ checked: allYearsSelected }">{{ allYearsSelected ? '✓' : '' }}</span>
                     <b>全部年份</b>
                   </button>
-                  <button v-for="year in years" :key="year" type="button" class="year-option" :class="{ on: isYearSelected(year) }" @click="toggleYear(year)">
+                  <button v-for="year in dateYears" :key="year" type="button" class="year-option" :class="{ on: isYearSelected(year) }" @click="toggleYear(year)">
                     <span class="slice-check" :class="{ checked: isYearSelected(year) }">{{ isYearSelected(year) ? '✓' : '' }}</span>
                     <b>{{ year }} 年</b>
-                    <small>可多选</small>
+                    <small>{{ cur.key === 'inv' ? '单选' : '可多选' }}</small>
                   </button>
                 </div>
               </div>
@@ -405,12 +466,20 @@ onBeforeUnmount(() => {
                   <i>⌄</i>
                 </button>
                 <div v-if="monthMenuOpen" class="month-menu">
-                  <button type="button" class="month-option month-option-all" :class="{ on: allMonthsSelected }" @click="selectAllMonths">
+                  <button v-if="cur.key !== 'inv'" type="button" class="month-option month-option-all" :class="{ on: allMonthsSelected }" @click="selectAllMonths">
                     <span class="slice-check" :class="{ checked: allMonthsSelected }">{{ allMonthsSelected ? '✓' : '' }}</span>
                     <b>全部月份</b>
                   </button>
                   <div class="month-options-grid">
-                    <button v-for="month in months" :key="month" type="button" class="month-option" :class="{ on: isMonthSelected(month) }" @click="toggleMonth(month)">
+                    <button
+                      v-for="month in months"
+                      :key="month"
+                      type="button"
+                      class="month-option"
+                      :class="{ on: isMonthSelected(month) }"
+                      :disabled="cur.key === 'inv' && !inventoryMonthAvailable(month)"
+                      @click="toggleMonth(month)"
+                    >
                       <span class="slice-check" :class="{ checked: isMonthSelected(month) }">{{ isMonthSelected(month) ? '✓' : '' }}</span>
                       <b>{{ month }} 月</b>
                     </button>
@@ -489,7 +558,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="password-fields">
           <label>当前密码<input v-model="passwordForm.current" type="password" autocomplete="current-password" /></label>
-          <label>新密码<input v-model="passwordForm.next" type="password" autocomplete="new-password" placeholder="至少 12 个字符" /></label>
+          <label>新密码<input v-model="passwordForm.next" type="password" autocomplete="new-password" placeholder="至少 8 个字符" /></label>
           <label>确认新密码<input v-model="passwordForm.confirm" type="password" autocomplete="new-password" /></label>
         </div>
         <div v-if="passwordError" class="password-error">{{ passwordError }}</div>
@@ -500,7 +569,7 @@ onBeforeUnmount(() => {
     </div>
 
     <PandaAssistant
-      v-if="canAccess('ai')"
+      v-if="canUseAi"
       :period="period"
       :company="company"
       :page-name="cur.name"

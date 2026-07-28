@@ -5,7 +5,8 @@ import { exportDetailTable, exportUnmatchedStandardCosts, fmtNum, getDetailPrevi
 const props = defineProps({
   period: { type: String, default: 'all' },
   company: { type: String, default: 'all' },
-  warehouse: { type: String, default: 'all' }
+  warehouse: { type: String, default: 'all' },
+  user: { type: Object, default: () => ({}) }
 })
 
 const tables = ref([])
@@ -49,14 +50,28 @@ const isLaborAllocation = computed(() => selectedTable.value === 'fact_labor_all
 const isPayroll = computed(() => selectedTable.value === 'fact_payroll')
 const isSales = computed(() => selectedTable.value === 'fact_sales')
 const isProduct = computed(() => selectedTable.value === 'dim_product')
+const isInventoryCostMapping = computed(() => selectedTable.value === 'dim_inventory_cost_mapping')
 const isProductPrice = computed(() => selectedTable.value === 'dim_product_price')
 const isStandardCost = computed(() => selectedTable.value === 'fact_standard_cost')
 const isOutsourcingPrice = computed(() => selectedTable.value === 'dim_outsourcing_price')
 const isOutsourcingWeight = computed(() => selectedTable.value === 'dim_outsourcing_weight')
-const hasImportTemplate = computed(() => isLaborAllocation.value || isPayroll.value || isSales.value || isProduct.value || isProductPrice.value || isStandardCost.value || isOutsourcingPrice.value || isOutsourcingWeight.value)
+const supportsXlsxImport = computed(() => isLaborAllocation.value || isInventoryCostMapping.value)
+const hasImportTemplate = computed(() => isLaborAllocation.value || isPayroll.value || isSales.value || isProduct.value || isInventoryCostMapping.value || isProductPrice.value || isStandardCost.value || isOutsourcingPrice.value || isOutsourcingWeight.value)
 const salesCostCompany = computed(() => props.company || 'all')
+const canManageData = computed(() => {
+  const modules = props.user?.modules || ''
+  return modules === 'ALL' || modules.split(',').map(item => item.trim()).includes('dataio')
+})
 
-const quickPicks = computed(() => tables.value.slice(0, 6))
+const quickPicks = computed(() => {
+  const mapping = tables.value.find(item => item.name === 'dim_inventory_cost_mapping')
+  return mapping
+    ? [mapping, ...tables.value.filter(item => item.name !== mapping.name).slice(0, 5)]
+    : tables.value.slice(0, 6)
+})
+const mappingTableAvailable = computed(() =>
+  tables.value.some(item => item.name === 'dim_inventory_cost_mapping')
+)
 const totalPages = computed(() => {
   const total = Number(preview.value?.total || 0)
   return Math.max(1, Math.ceil(total / pageSize))
@@ -307,6 +322,13 @@ onMounted(loadTables)
         <h2>明细查询</h2>
         <p>查看数据库现有数据表，按中英文表名快速定位，并直接预览表内明细。</p>
       </div>
+      <button
+        v-if="canManageData && mappingTableAvailable"
+        class="btn p"
+        @click="selectTable('dim_inventory_cost_mapping')"
+      >
+        导入库存成本映射
+      </button>
     </div>
 
     <div v-if="error" class="err">{{ error }}</div>
@@ -390,11 +412,17 @@ onMounted(loadTables)
             </div>
           </div>
 
-          <div class="detail-import-box">
+          <div v-if="!canManageData" class="detail-readonly-notice">
+            当前账号为只读明细权限：可以查询和导出，但不能导入数据或执行销售成本重算。
+          </div>
+
+          <div v-if="canManageData" class="detail-import-box">
             <div class="detail-import-copy">
-              <b>{{ isLaborAllocation ? '人工工时分摊安全导入' : 'CSV 安全导入' }}</b>
+              <b>{{ isLaborAllocation ? '人工工时分摊安全导入' : isInventoryCostMapping ? '库存标准成本映射安全导入' : 'CSV 安全导入' }}</b>
               <span>先模拟导入并回滚，确认影响行数后才正式执行；正式导入前会自动备份原表。</span>
               <span v-if="isLaborAllocation">可直接上传系统 Excel 模板；只读取“月度工时分摊”中的维护字段，自动公式列不会写入数据库。</span>
+              <span v-if="isInventoryCostMapping">支持 XLSX 和 CSV；XLSX 固定读取“映射导入”工作表，只导入前 8 个维护字段，“系统读取成本表”和“校验结果”不会写入数据库。</span>
+              <span v-if="isInventoryCostMapping">映射表可以先于成本表完整维护，不要求映射表、成品 SKU 表和标准成本表的 SKU 数量一致。导入仅拦截必填字段、日期、状态、重复版本和生效期间重叠；成本暂缺会提示“待补成本”，不会停止导入。</span>
               <span v-if="isPayroll">薪资模板已增加“用工性质”；旧模板未提供该列时自动按“正式员工”兼容。</span>
               <span v-if="isSales">销售收入按“导入实际收入 → 导入成交单价 → 生效价格表”处理；直接材料、委外加工、机加人工、包装人工由系统按销售日期匹配标准成本并乘销量，导入文件无需再填四项成本。</span>
               <span v-if="isProduct">成品主数据只维护 SKU、SKU2、品号、中文名和产品类别。新增产品时先导入本表，再到“成品销售价格历史”追加对应的生效价格记录。</span>
@@ -415,10 +443,14 @@ onMounted(loadTables)
                 </select>
               </label>
               <label class="btn o sm detail-file-btn">
-                {{ isLaborAllocation ? '选择 XLSX / CSV' : '选择 CSV' }}
-                <input ref="importInput" type="file" :accept="isLaborAllocation ? '.xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv' : '.csv,text/csv'" @change="onImportFileChange" />
+                {{ supportsXlsxImport ? '选择 XLSX / CSV' : '选择 CSV' }}
+                <input ref="importInput" type="file" :accept="supportsXlsxImport ? '.xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv' : '.csv,text/csv'" @change="onImportFileChange" />
               </label>
-              <a v-if="hasImportTemplate" class="btn o sm" :href="`/api/detail/import-template?table=${selectedTable}`">下载导入模板</a>
+              <template v-if="isInventoryCostMapping">
+                <a class="btn o sm" :href="`/api/detail/import-template?table=${selectedTable}`">下载 XLSX 模板</a>
+                <a class="btn o sm" :href="`/api/detail/import-template?table=${selectedTable}&format=csv`">下载 CSV 模板</a>
+              </template>
+              <a v-else-if="hasImportTemplate" class="btn o sm" :href="`/api/detail/import-template?table=${selectedTable}`">下载导入模板</a>
               <span class="detail-file-name" :title="importFile?.name || ''">
                 {{ importFile?.name || '未选择文件' }}
               </span>
@@ -447,6 +479,13 @@ onMounted(loadTables)
                 未匹配价格基准 {{ fmtNum(importValidation.salesPricing.unmatchedBaselineRows) }} 行；
                 四项成本自动匹配 {{ fmtNum(importValidation.salesPricing.costMatchedRows) }} 行。
               </p>
+              <p v-if="importValidation.inventoryCostMappingQuality" class="detail-pricing-summary">
+                映射覆盖：成品 {{ fmtNum(importValidation.inventoryCostMappingQuality.finishedMappings) }} 条、半成品 {{ fmtNum(importValidation.inventoryCostMappingQuality.semiMappings) }} 条；
+                待补成本：成品 {{ fmtNum(importValidation.inventoryCostMappingQuality.finishedCostMissing) }} 个编码、半成品 {{ fmtNum(importValidation.inventoryCostMappingQuality.semiCostMissing) }} 个编码；
+                事实表未映射：成品 {{ fmtNum(importValidation.inventoryCostMappingQuality.finishedInventoryUnmapped) }} 个 SKU、半成品 {{ fmtNum(importValidation.inventoryCostMappingQuality.semiInventoryUnmapped) }} 个 SKU。
+                成品映射目标未进入 SKU2 维度 {{ fmtNum(importValidation.inventoryCostMappingQuality.finishedProductSku2Missing) }} 个。
+                以上缺口不会阻止本次映射导入。
+              </p>
               <p v-if="importMode === 'replace'">确认后将清空原表再导入，请再次核对目标表和文件。</p>
               <p v-else>追加不会清空原表，但重复数据也会一并写入，请确认文件不含已导入记录。</p>
             </div>
@@ -456,6 +495,9 @@ onMounted(loadTables)
               <template v-if="importResult.salesPricing">
                 实际收入 {{ fmtNum(importResult.salesPricing.actualRevenueRows) }} 行，成交单价计算 {{ fmtNum(importResult.salesPricing.transactionPriceRows) }} 行，价格表估算 {{ fmtNum(importResult.salesPricing.priceTableRows) }} 行，四项成本自动计算 {{ fmtNum(importResult.salesPricing.costMatchedRows) }} 行。
               </template>
+              <template v-if="importResult.inventoryCostMappingQuality">
+                待补成本：成品 {{ fmtNum(importResult.inventoryCostMappingQuality.finishedCostMissing) }} 个编码、半成品 {{ fmtNum(importResult.inventoryCostMappingQuality.semiCostMissing) }} 个编码；事实表未映射：成品 {{ fmtNum(importResult.inventoryCostMappingQuality.finishedInventoryUnmapped) }} 个 SKU、半成品 {{ fmtNum(importResult.inventoryCostMappingQuality.semiInventoryUnmapped) }} 个 SKU；成品映射目标未进入 SKU2 维度 {{ fmtNum(importResult.inventoryCostMappingQuality.finishedProductSku2Missing) }} 个。
+              </template>
             </div>
             <div v-if="importError" class="detail-import-err">
               <span>{{ importError }}</span>
@@ -463,7 +505,7 @@ onMounted(loadTables)
             </div>
           </div>
 
-          <div v-if="isSales" class="sales-cost-box">
+          <div v-if="isSales && canManageData" class="sales-cost-box">
             <div class="sales-cost-head">
               <div>
                 <b>指定月份销售标准成本重算</b>
@@ -544,12 +586,14 @@ onMounted(loadTables)
 </template>
 
 <style scoped>
+.detail-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
 .detail-import-err{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.detail-readonly-notice{margin:12px 0;padding:10px 12px;border:1px solid #b9d7f7;background:#f2f8ff;border-radius:8px;color:#365f8c;font-size:11px}
 .sales-cost-box{margin:14px 0;padding:16px;border:1px solid #dbe8f8;border-radius:12px;background:#f8fbff}
 .sales-cost-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}.sales-cost-head>div:first-child{display:flex;flex-direction:column;gap:5px}.sales-cost-head>div:first-child span{color:var(--mut);font-size:11px;line-height:1.5}
 .sales-cost-actions{display:flex;align-items:flex-end;justify-content:flex-end;gap:8px;flex-wrap:wrap}.sales-cost-actions label{display:flex;flex-direction:column;gap:4px;color:var(--mut);font-size:10px}.sales-cost-actions label b{min-height:31px;display:flex;align-items:center;padding:0 9px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--ink);font-size:11px}.sales-cost-actions input{min-height:31px;border:1px solid var(--line);border-radius:7px;padding:0 8px;background:#fff}
 .sales-cost-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:14px}.sales-cost-summary>div{padding:10px 12px;border:1px solid #e2eaf5;border-radius:9px;background:#fff}.sales-cost-summary span{display:block;color:var(--mut);font-size:10px;margin-bottom:4px}.sales-cost-summary b{font-size:13px}
 .sales-cost-components{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px}.sales-cost-components>div{display:flex;flex-direction:column;gap:3px;padding:9px 11px;border-radius:8px;background:#eef4fc;font-size:10px}.sales-cost-components b{font-size:11px}.sales-cost-components span{color:#60738d}.sales-cost-components em{font-style:normal;font-weight:700}
 .sales-cost-warning{margin:9px 0 0;padding:9px 11px;border-radius:8px;background:#fff3e6;color:#a65b00;font-size:11px}
-@media(max-width:1000px){.sales-cost-head{flex-direction:column}.sales-cost-actions{justify-content:flex-start}.sales-cost-summary,.sales-cost-components{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:1000px){.detail-header{flex-direction:column}.sales-cost-head{flex-direction:column}.sales-cost-actions{justify-content:flex-start}.sales-cost-summary,.sales-cost-components{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>

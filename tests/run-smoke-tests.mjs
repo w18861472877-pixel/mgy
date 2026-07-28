@@ -3,9 +3,33 @@ import { createHash } from 'node:crypto'
 
 const apiBase = (process.env.FINANCE_API_URL || 'http://127.0.0.1:5080/api').replace(/\/$/, '')
 const frontendBase = (process.env.FINANCE_FRONTEND_URL || 'http://127.0.0.1:5173').replace(/\/$/, '')
+const testMode = (process.env.FINANCE_TEST_MODE || 'read-only').trim().toLowerCase()
+const integrationMode = testMode === 'integration'
+const liveModelMode = integrationMode && process.env.FINANCE_TEST_LIVE_MODEL === 'YES'
+const mutationConfirmed = process.env.FINANCE_TEST_CONFIRM_MUTATIONS === 'YES'
+const allowRemoteIntegration = process.env.FINANCE_TEST_ALLOW_REMOTE === 'YES'
 const username = process.env.FINANCE_TEST_USER || 'wang'
 const password = process.env.FINANCE_TEST_PASSWORD || '123456'
+const summaryUsername = process.env.FINANCE_SUMMARY_TEST_USER || 'chen'
+const summaryPassword = process.env.FINANCE_SUMMARY_TEST_PASSWORD || password
+const companyUsername = process.env.FINANCE_COMPANY_TEST_USER || 'li'
 const companyPassword = process.env.FINANCE_COMPANY_TEST_PASSWORD || '1234567890'
+const siteUsername = process.env.FINANCE_SITE_TEST_USER || 'zhao'
+const sitePassword = process.env.FINANCE_SITE_TEST_PASSWORD || password
+const testRunId = `finance-smoke-${Date.now()}-${Math.random().toString(16).slice(2)}`
+const cleanupTasks = []
+let cleanupStarted = false
+
+if (!['read-only', 'integration'].includes(testMode))
+  throw new Error('FINANCE_TEST_MODE 只能是 read-only 或 integration')
+if (integrationMode && !mutationConfirmed)
+  throw new Error('集成测试会创建会话和临时数据；请同时设置 FINANCE_TEST_CONFIRM_MUTATIONS=YES')
+if (integrationMode) {
+  const apiHost = new URL(apiBase).hostname.toLowerCase()
+  const localTarget = apiHost === '127.0.0.1' || apiHost === 'localhost' || apiHost === '::1'
+  if (!localTarget && !allowRemoteIntegration)
+    throw new Error('默认禁止对远程环境执行集成测试；确认使用隔离环境后设置 FINANCE_TEST_ALLOW_REMOTE=YES')
+}
 const skillVersion = relativePath => createHash('sha256')
   .update(readFileSync(new URL(relativePath, import.meta.url)))
   .digest('hex')
@@ -15,6 +39,73 @@ const expectedDesignSkillVersion = skillVersion('../skills/slide-design/SKILL.md
 
 const results = []
 let adminSession = null
+
+function deferCleanup(label, fn) {
+  const task = { label, fn, active: true }
+  cleanupTasks.push(task)
+  return async () => {
+    if (!task.active) return
+    task.active = false
+    return await fn()
+  }
+}
+
+async function runDeferredCleanups() {
+  if (cleanupStarted) return
+  cleanupStarted = true
+  for (const task of cleanupTasks.reverse()) {
+    if (!task.active) continue
+    task.active = false
+    try {
+      await task.fn()
+    } catch (error) {
+      results.push({
+        group: '测试清理',
+        name: task.label,
+        ok: false,
+        ms: 0,
+        error: `清理失败：${error.message}`
+      })
+    }
+  }
+}
+
+async function cleanupMarkedArtifacts() {
+  if (!adminSession?.cookie) return
+
+  const reports = await request('/reports')
+  if (reports.response.ok && Array.isArray(reports.body)) {
+    for (const report of reports.body.filter(item => String(item.title || '').includes(testRunId))) {
+      const deleted = await request(`/reports/${report.id}`, { method: 'DELETE' })
+      if (!deleted.response.ok) throw new Error(`无法删除临时报告 #${report.id}`)
+    }
+  }
+
+  const conversations = await request('/ai/conversations')
+  if (conversations.response.ok && Array.isArray(conversations.body)) {
+    for (const conversation of conversations.body.filter(item => String(item.title || '').includes(testRunId))) {
+      const deleted = await request(`/ai/conversations/${conversation.id}`, { method: 'DELETE' })
+      if (!deleted.response.ok) throw new Error(`无法删除临时对话 #${conversation.id}`)
+    }
+  }
+
+  const models = await request('/llm')
+  if (models.response.ok && Array.isArray(models.body)) {
+    for (const model of models.body.filter(item => String(item.model || '').includes(testRunId))) {
+      const deleted = await request(`/llm/${model.id}`, { method: 'DELETE' })
+      if (!deleted.response.ok) throw new Error(`无法删除临时模型配置 #${model.id}`)
+    }
+  }
+}
+
+async function cleanupAndExit(signal) {
+  await runDeferredCleanups()
+  console.error(`\n收到 ${signal}，已尝试清理本次集成测试创建的临时资源。`)
+  process.exit(signal === 'SIGINT' ? 130 : 143)
+}
+
+process.once('SIGINT', () => { void cleanupAndExit('SIGINT') })
+process.once('SIGTERM', () => { void cleanupAndExit('SIGTERM') })
 
 function readSession(response) {
   const setCookies = typeof response.headers.getSetCookie === 'function'
@@ -33,6 +124,8 @@ async function request(path, options = {}) {
   const { noAuth = false, session, omitCsrf = false, ...fetchOptions } = options
   const activeSession = noAuth ? null : (session === undefined ? adminSession : session)
   const method = String(fetchOptions.method || 'GET').toUpperCase()
+  if (!integrationMode && !['GET', 'HEAD', 'OPTIONS'].includes(method))
+    throw new Error(`只读测试模式拒绝发送 ${method} ${path}；请使用 integrationTest 并显式确认写入`)
   const sessionHeaders = {}
   if (activeSession?.cookie) sessionHeaders.Cookie = activeSession.cookie
   if (activeSession?.csrf && !omitCsrf && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method))
@@ -44,6 +137,19 @@ async function request(path, options = {}) {
   const text = await response.text()
   let body = null
   try { body = text ? JSON.parse(text) : null } catch { body = text }
+  if (integrationMode && path === '/auth/login' && response.ok) {
+    const createdSession = readSession(response)
+    deferCleanup(`注销测试会话 ${body?.user?.username || 'unknown'}`, async () => {
+      if (!createdSession.cookie) return
+      await fetch(`${apiBase}/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Cookie: createdSession.cookie,
+          'X-CSRF-Token': createdSession.csrf
+        }
+      }).catch(() => {})
+    })
+  }
   return { response, body, text }
 }
 
@@ -106,6 +212,30 @@ async function test(group, name, fn) {
   }
 }
 
+function skippedTest(group, name, reason) {
+  results.push({ group, name, skipped: true, reason, ms: 0 })
+}
+
+async function integrationTest(group, name, fn) {
+  if (!integrationMode) {
+    skippedTest(group, name, '默认只读模式未执行集成写入或登录测试')
+    return
+  }
+  await test(group, name, fn)
+}
+
+async function liveModelTest(group, name, fn) {
+  if (!integrationMode) {
+    skippedTest(group, name, '默认只读模式不会调用真实模型')
+    return
+  }
+  if (!liveModelMode) {
+    skippedTest(group, name, '集成模式未显式设置 FINANCE_TEST_LIVE_MODEL=YES')
+    return
+  }
+  await test(group, name, fn)
+}
+
 await test('前端关键流程', '前端入口可加载', async () => {
   const response = await fetch(`${frontendBase}/`)
   assert(response.ok, `HTTP ${response.status}`)
@@ -119,9 +249,9 @@ await test('后端接口', '数据库健康检查', async () => {
   assert(body?.db === 'ok', '数据库状态不是 ok')
 })
 
-await test('前端关键流程', '错误密码被拒绝', async () => {
+await integrationTest('前端关键流程', '错误密码被拒绝', async () => {
   const { response } = await request('/auth/login', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    noAuth: true, method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, password: `${password}-wrong` })
   })
   assert(response.status === 401, `预期 401，实际 ${response.status}`)
@@ -134,7 +264,7 @@ await test('权限与安全', '伪造用户与角色请求头不能访问业务�
   assert(response.status === 401, `预期 401，实际 ${response.status}`)
 })
 
-await test('前端关键流程', '财务总监登录成功', async () => {
+await integrationTest('前端关键流程', '财务总监登录成功', async () => {
   const { response, body } = await request('/auth/login', {
     noAuth: true, method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, password })
@@ -146,16 +276,24 @@ await test('前端关键流程', '财务总监登录成功', async () => {
   assert(adminSession.cookie.includes('finance_session='), '登录未设置会话 Cookie')
   assert(adminSession.csrf.length >= 32, '登录未设置 CSRF Cookie')
   assert(adminSession.setCookies.some(value => value.startsWith('finance_session=') && /;\s*httponly/i.test(value)), '会话 Cookie 缺少 HttpOnly')
+  deferCleanup('删除带本次运行标记的报告、对话和模型配置', cleanupMarkedArtifacts)
 })
 
-await test('后端接口', '期间和公司筛选器有数据', async () => {
+await integrationTest('后端接口', '期间和公司筛选器有数据', async () => {
   const periods = await request('/overview/periods')
+  const inventoryPeriods = await request('/inventory/periods')
   const companies = await request('/overview/companies')
   assert(periods.response.ok && Array.isArray(periods.body) && periods.body.length > 0, '期间列表为空')
+  assert(inventoryPeriods.response.ok && Array.isArray(inventoryPeriods.body) && inventoryPeriods.body.length > 0,
+    '库存快照期间列表为空')
+  assert(inventoryPeriods.body.every(period => /^\d{4}-\d{2}$/.test(period)),
+    '库存快照期间格式异常')
+  assert(inventoryPeriods.body.every((period, index, items) => index === 0 || items[index - 1] > period),
+    '库存快照期间未按倒序返回')
   assert(companies.response.ok && Array.isArray(companies.body) && companies.body.length > 0, '公司列表为空')
 })
 
-await test('后端接口', '经营概览利润恒等式', async () => {
+await integrationTest('后端接口', '经营概览利润恒等式', async () => {
   const { response, body } = await request('/overview?period=2026-04&company=all')
   assert(response.ok, `HTTP ${response.status}`)
   assert(near(body.grossProfit, body.revenue - body.cost.total), '毛利不等于收入减营业成本')
@@ -168,7 +306,7 @@ await test('后端接口', '经营概览利润恒等式', async () => {
   assert(near(body.outsourcingRatio, body.cost.outsourcing / body.revenue), '委外占比未按委外加工除以营业收入计算')
 })
 
-await test('后端接口', '管理利润表机加人工使用原始口径', async () => {
+await integrationTest('后端接口', '管理利润表机加人工使用原始口径', async () => {
   const machining = await request(`/overview?period=2026-06&company=${encodeURIComponent('机加生产部')}`)
   const tooling = await request(`/overview?period=2026-06&company=${encodeURIComponent('工装组')}`)
   const all = await request('/overview?period=2026-06&company=all')
@@ -179,7 +317,7 @@ await test('后端接口', '管理利润表机加人工使用原始口径', asyn
   assert(near(machining.body.grossProfit, machining.body.revenue - machining.body.cost.total), '恢复原始机加人工后毛利未同步重算')
 })
 
-await test('日期切片', '多选月份按所选期间并集汇总', async () => {
+await integrationTest('日期切片', '多选月份按所选期间并集汇总', async () => {
   const company = encodeURIComponent('机加生产部')
   const may = await request(`/overview?period=2026-05&company=${company}`)
   const june = await request(`/overview?period=2026-06&company=${company}`)
@@ -192,7 +330,7 @@ await test('日期切片', '多选月份按所选期间并集汇总', async () =
   assert(near(multi.body.operatingProfit, Number(may.body.operatingProfit) + Number(june.body.operatingProfit)), '多选期间营业利润不等于各月之和')
 })
 
-await test('日期切片', '取消全部月份后返回空数据', async () => {
+await integrationTest('日期切片', '取消全部月份后返回空数据', async () => {
   const overview = await request('/overview?period=none&company=all')
   const cashflow = await request('/cashflow?period=none&company=all')
   const inventory = await request('/inventory2?period=none&wh=all')
@@ -203,7 +341,7 @@ await test('日期切片', '取消全部月份后返回空数据', async () => {
   assert(inventory.body.period === 'none' && near(inventory.body.total, 0), '取消全部月份后库存仍回退到最近期间')
 })
 
-await test('后端接口', '现金流收付恒等式', async () => {
+await integrationTest('后端接口', '现金流收付恒等式', async () => {
   const { response, body } = await request('/cashflow?period=2026-04&company=all')
   assert(response.ok, `HTTP ${response.status}`)
   assert(near(body.summary.net, body.summary.income - body.summary.payment), '净现金流不等于流入减流出')
@@ -213,7 +351,7 @@ await test('后端接口', '现金流收付恒等式', async () => {
   assert(near(body.ytd.summary.net, body.ytd.categories.reduce((sum, row) => sum + Number(row.net || 0), 0)), '累计类别发生额汇总不等于本年累计净现金流')
 })
 
-await test('后端接口', 'SKU 盈利汇总等于明细', async () => {
+await integrationTest('后端接口', 'SKU 盈利汇总等于明细', async () => {
   const { response, body } = await request('/sku-profitability?period=2026-04&company=all')
   assert(response.ok, `HTTP ${response.status}`)
   assert(Array.isArray(body.rows) && body.rows.length > 0, 'SKU 明细为空')
@@ -276,7 +414,7 @@ await test('后端接口', 'SKU 盈利汇总等于明细', async () => {
   assert(csvRows.length - 1 === Number(body.productMatch?.unmatchedRowCount || 0), '销售 SKU2 未匹配导出行数与汇总不一致')
 })
 
-await test('后端接口', '经营页面共用统一销售盈利底表', async () => {
+await integrationTest('后端接口', '经营页面共用统一销售盈利底表', async () => {
   const company = encodeURIComponent('机加生产部')
   const [overview, cvp, sku] = await Promise.all([
     request(`/overview?period=2026-06&company=${company}`),
@@ -295,7 +433,7 @@ await test('后端接口', '经营页面共用统一销售盈利底表', async (
   assert(sku.body.priceImpact?.dataSources?.some(source => source.includes('vw_sales_profit_base')), 'SKU 价格影响未切换到统一销售盈利底表')
 })
 
-await test('后端接口', 'SKU 无销售月份仍计入未分摊费用', async () => {
+await integrationTest('后端接口', 'SKU 无销售月份仍计入未分摊费用', async () => {
   const { response, body } = await request(`/sku-profitability?period=2026-07&company=${encodeURIComponent('机加生产部')}`)
   assert(response.ok, `HTTP ${response.status}`)
   assert(Array.isArray(body.rows) && body.rows.length === 0, '无销售月份不应生成虚拟 SKU')
@@ -306,7 +444,7 @@ await test('后端接口', 'SKU 无销售月份仍计入未分摊费用', async 
   assert(Array.isArray(body.trend) && body.trend.some(row => row.ym === '2026-07' && Number(row.operatingProfit) < 0), '无销售月份费用未进入月度趋势')
 })
 
-await test('后端接口', '销售标准成本支持按月预检且不自动改写历史', async () => {
+await integrationTest('后端接口', '销售标准成本支持按月预检且不自动改写历史', async () => {
   const { response, body } = await request('/sales-cost/recalculation-preview?period=2026-04&company=all')
   assert(response.ok, `销售成本重算预检 HTTP ${response.status}`)
   const summary = body.summary
@@ -331,7 +469,7 @@ await test('后端接口', '销售标准成本支持按月预检且不自动改�
   assert(invalidRecalculation.response.status === 400, '销售成本重算不应允许全部期间')
 })
 
-await test('后端接口', 'CVP 边际贡献率包含变动费用池并区分公司', async () => {
+await integrationTest('后端接口', 'CVP 边际贡献率包含变动费用池并区分公司', async () => {
   const cases = [
     { period: '2026-05', company: 'all' },
     { period: '2026-06', company: 'all' },
@@ -353,7 +491,277 @@ await test('后端接口', 'CVP 边际贡献率包含变动费用池并区分公
     assert(!near(ratios.get(`${period}/all`), ratios.get(`${period}/机加生产部`), 0.000001), `${period} 全部公司与机加生产部未按公司范围区分`)
 })
 
-await test('后端接口', '生产成本只返回两组生产入库产值与指定成本项', async () => {
+await integrationTest('后端接口', 'CVP 与管理利润表营业利润一致且负边际贡献不生成保本点', async () => {
+  for (const company of ['all', '机加生产部']) {
+    const encodedCompany = encodeURIComponent(company)
+    const [overview, cvp] = await Promise.all([
+      request(`/overview?period=2026-04&company=${encodedCompany}`),
+      request(`/cvp?period=2026-04&company=${encodedCompany}`)
+    ])
+    assert(overview.response.ok && cvp.response.ok, `2026-04/${company} CVP 对账请求失败`)
+    assert(near(cvp.body.operatingProfit, overview.body.operatingProfit),
+      `2026-04/${company} CVP 营业利润未包含全部营业利润前费用`)
+  }
+
+  const tooling = await request(`/cvp?period=2026-05&company=${encodeURIComponent('工装组')}`)
+  assert(tooling.response.ok, `负边际贡献 CVP HTTP ${tooling.response.status}`)
+  assert(Number(tooling.body.cmRatio) < 0 && Number(tooling.body.unitCm) < 0, '测试期间不再是负边际贡献场景')
+  assert(tooling.body.breakevenRev === null && tooling.body.breakevenQty === null && tooling.body.safetyMargin === null,
+    '负边际贡献仍返回了虚假保本点或安全边际')
+  assert(tooling.body.calculation?.includes('不存在可达到的保本点'), 'CVP 未披露负边际贡献场景的计算口径')
+})
+
+await test('前端关键流程', '概览筛选刷新与 CVP 无法保本展示保留回归防护', async () => {
+  const overviewSource = readFileSync(new URL('../frontend/src/views/OverviewMetrics.vue', import.meta.url), 'utf8')
+  const cvpSource = readFileSync(new URL('../frontend/src/views/Cvp.vue', import.meta.url), 'utf8')
+  const backendSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  assert(!overviewSource.includes('aiRequestController?.abort()'), '概览筛选 watcher 仍引用已删除的 AI 状态')
+  assert(overviewSource.includes('requestId !== loadRequestId'), '概览异步加载缺少旧请求防反写')
+  assert(cvpSource.includes("'无法保本'"), 'CVP 页面缺少负边际贡献状态')
+  assert(cvpSource.includes('breakevenRev == null'), 'CVP 页面仍会把空保本收入格式化为零')
+  assert(!backendSource.includes('WHEN e.""一级科目"" = \'营业税金及附加\''), 'CVP 后端仍硬编码税金及附加分类')
+  assert(!backendSource.includes('WHEN e.""一级科目"" = \'财务费用\''), 'CVP 后端仍硬编码财务费用分类')
+  assert(backendSource.includes('固定/变动属性全部来自 dim_expense_structure'), 'CVP 未披露费用结构表唯一口径')
+})
+
+await test('前端关键流程', '库存月份单选且切片请求防止旧结果反写', async () => {
+  const appSource = readFileSync(new URL('../frontend/src/App.vue', import.meta.url), 'utf8')
+  const inventorySource = readFileSync(new URL('../frontend/src/views/Inventory.vue', import.meta.url), 'utf8')
+  const apiSource = readFileSync(new URL('../frontend/src/api.js', import.meta.url), 'utf8')
+  const backendSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+
+  assert(appSource.includes("getInventoryPeriods") && appSource.includes("selectedMonths.value = [month]"),
+    '库存页面没有使用专用期间或月份仍为叠加多选')
+  assert(appSource.includes(":disabled=\"cur.key === 'inv' && !inventoryMonthAvailable(month)\""),
+    '库存页面仍允许选择不存在快照的月份')
+  assert(inventorySource.includes('loadController?.abort()') && inventorySource.includes('requestId !== loadRequestId'),
+    '库存切片请求缺少取消或旧结果防反写')
+  assert(apiSource.includes("api.get('/inventory2', { params: { period, wh }, signal })"),
+    '库存请求没有传递取消信号')
+  assert(backendSource.includes('app.MapGet("/api/inventory/periods"'),
+    '后端缺少库存专用期间接口')
+})
+
+await test('前端关键流程', '明细只读与数据写入权限按账号独立配置', async () => {
+  const appSource = readFileSync(new URL('../frontend/src/App.vue', import.meta.url), 'utf8')
+  const accountsSource = readFileSync(new URL('../frontend/src/views/Accounts.vue', import.meta.url), 'utf8')
+  const detailSource = readFileSync(new URL('../frontend/src/views/DetailQuery.vue', import.meta.url), 'utf8')
+  const securitySource = readFileSync(new URL('../backend/SecurityGuard.cs', import.meta.url), 'utf8')
+  assert(appSource.includes("title: '数据导入导出'"), '侧边栏缺少数据导入导出一级目录')
+  assert(appSource.includes("{ key: 'detail-query', permission: 'detailview'"), '明细查询未使用独立 detailview 权限')
+  assert(accountsSource.includes("['detailview', '明细查询（只读）']")
+    && accountsSource.includes("['dataio', '数据导入/成本重算']"),
+  '账号设置未拆分只读明细与数据写入权限')
+  assert(accountsSource.includes('toggleDetailAccess') && accountsSource.includes('已授权·范围受限'),
+    '账号列表缺少逐账号明细权限开关或数据范围提示')
+  assert(detailSource.includes('v-if="!canManageData"') && detailSource.includes('v-if="canManageData" class="detail-import-box"'),
+    '只读明细账号仍会看到数据导入操作')
+  assert(securitySource.includes('path.StartsWithSegments("/api/detail")) return "detailview"')
+    && securitySource.includes('path == "/api/detail/import" || path == "/api/detail/import-template"')
+    && securitySource.includes('HttpMethods.IsPost(request.Method) ? "dataio" : "detailview"'),
+  '后端未按请求类型拆分只读明细与写入权限')
+})
+
+await test('前端关键流程', '生产成本与委外付款权限独立且提示数据范围冲突', async () => {
+  const appSource = readFileSync(new URL('../frontend/src/App.vue', import.meta.url), 'utf8')
+  const accountsSource = readFileSync(new URL('../frontend/src/views/Accounts.vue', import.meta.url), 'utf8')
+  const securitySource = readFileSync(new URL('../backend/SecurityGuard.cs', import.meta.url), 'utf8')
+  assert(appSource.includes("{ key: 'prod', permission: 'prod'"), '生产成本未使用独立 prod 权限')
+  assert(appSource.includes("{ key: 'outsourcing-payment', permission: 'outsourcing'"), '委外付款未使用独立 outsourcing 权限')
+  assert(accountsSource.includes("['prod', '生产成本']") && accountsSource.includes("['outsourcing', '委外付款']"),
+    '账号设置没有拆分生产成本与委外付款')
+  assert(accountsSource.includes('数据权限还会二次限制菜单和接口'), '账号设置缺少数据范围冲突说明')
+  assert(securitySource.includes('StartsWithSegments("/api/production")) return "prod"')
+    && securitySource.includes('StartsWithSegments("/api/outsourcing-payment")) return "outsourcing"'),
+  '后端接口没有拆分生产成本与委外付款权限')
+})
+
+await test('权限与安全', 'AI SQL 使用专用非超级用户角色并拒绝管理函数', async () => {
+  const scopedToolsSource = readFileSync(new URL('../backend/AiScopedDataTools.cs', import.meta.url), 'utf8')
+  const roleMigration = readFileSync(new URL('../database/migrations/20260723_create_ai_reader_role.sql', import.meta.url), 'utf8')
+  assert(scopedToolsSource.includes('SET LOCAL ROLE {RestrictedRole}'),
+    'AI SQL 执行前没有强制降级为专用数据库角色')
+  assert(scopedToolsSource.includes("pg_has_role(current_user, @role, 'MEMBER')"),
+    'AI SQL 启动检查没有验证应用账号可切换到专用数据库角色')
+  assert(scopedToolsSource.includes('GRANT SELECT ON TABLE pg_temp.'),
+    '按数据范围创建的临时视图没有单独授权给 AI 角色')
+  assert(scopedToolsSource.includes('pg_read_\\w*') && scopedToolsSource.includes('set_config'),
+    'AI SQL 缺少数据库文件读取或会话配置函数拦截')
+  assert(roleMigration.includes('NOLOGIN NOSUPERUSER') && roleMigration.includes('NOBYPASSRLS'),
+    'AI 数据库角色迁移缺少非登录、非超级用户或 RLS 约束')
+  assert(roleMigration.includes('GRANT finance_ai_reader TO financeapp'),
+    'AI 数据库角色迁移没有授权云端应用账号主动降权')
+})
+
+await test('权限与安全', '受限账号的 AI 异常扫描返回真实覆盖范围而不是伪造空结果', async () => {
+  const insightSource = readFileSync(new URL('../backend/AiInsights.cs', import.meta.url), 'utf8')
+  const programSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  const aiViewSource = readFileSync(new URL('../frontend/src/views/Ai.vue', import.meta.url), 'utf8')
+  assert(insightSource.includes('canScanCompanyData') && insightSource.includes('canScanSiteOutsourcing'),
+    'AI 异常扫描没有按公司或厂区选择可可靠隔离的数据源')
+  assert(insightSource.includes('ScanStatus = scanStatus')
+    && insightSource.includes('CoveredCategories = coveredCategories')
+    && insightSource.includes('不得表述为全局无异常'),
+  'AI 异常扫描缺少覆盖状态，仍可能把部分扫描表述成全局无异常')
+  assert(insightSource.includes('(@sitePrefix IS NULL OR ""仓库名称"" LIKE @sitePrefix)'),
+    '厂区级委外异常扫描没有按仓库名称强制过滤')
+  assert(programSource.includes('aiInsightService.GenerateAsync(period, company, scope, cancellationToken)'),
+    'AI 分析主流程没有把账号数据范围传给异常扫描服务')
+  assert(aiViewSource.includes("visibleInsightReport.value?.scanStatus === 'partial'")
+    && aiViewSource.includes('在上述已覆盖的数据范围内，未发现达到阈值的异常'),
+  'AI 页面仍会把部分扫描的空结果显示成全局无异常')
+})
+
+await test('权限与安全', '停用的 AI 模型不会被选择或发起测试请求', async () => {
+  const backendSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  const llmViewSource = readFileSync(new URL('../frontend/src/views/LlmConfig.vue', import.meta.url), 'utf8')
+  assert(backendSource.includes('{col}=true AND enabled=true AND btrim(api_key)')
+    && backendSource.includes('is_default=true AND enabled=true AND btrim(api_key)'),
+  '角色模型或默认模型选择仍未强制过滤 enabled=true')
+  assert(backendSource.includes('code = "LLM_DISABLED"')
+    && backendSource.includes('模型已停用，不会向供应商发起测试请求'),
+  '停用模型仍可通过连接测试接口联系供应商')
+  assert(backendSource.includes('没有已启用且已配置 Key 的分析模型，未向任何模型供应商发送数据')
+    && backendSource.includes('没有已启用且已配置 Key 的设计模型，未向任何模型供应商发送数据'),
+  '无启用模型时分析或设计接口没有明确安全停止')
+  assert(llmViewSource.includes('已停用·不会调用')
+    && llmViewSource.includes('testing === m.id || !m.enabled')
+    && llmViewSource.includes('原指派已停用'),
+  '模型配置页没有准确显示停用后的运行状态，或仍允许测试停用模型')
+})
+
+await test('权限与安全', '数据库运行账号最小权限且内部 AI 日额度明确关闭', async () => {
+  const programSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  const appStateSource = readFileSync(new URL('../backend/AppState.cs', import.meta.url), 'utf8')
+  const databaseGuardSource = readFileSync(new URL('../backend/DatabasePrivilegeGuard.cs', import.meta.url), 'utf8')
+  const connectionResolverSource = readFileSync(
+    new URL('../backend/DatabaseConnectionResolver.cs', import.meta.url),
+    'utf8')
+  const roleMigration = readFileSync(
+    new URL('../database/migrations/20260728_create_runtime_role.sql', import.meta.url),
+    'utf8')
+  const backupLoginMigration = readFileSync(
+    new URL('../database/migrations/20260728_create_backup_login.sql', import.meta.url),
+    'utf8')
+  const backupSource = readFileSync(new URL('../backend/DatabaseBackup.cs', import.meta.url), 'utf8')
+  const abuseGuardSource = readFileSync(new URL('../backend/AiAbuseGuard.cs', import.meta.url), 'utf8')
+  const settings = JSON.parse(readFileSync(new URL('../backend/appsettings.json', import.meta.url), 'utf8'))
+  assert(programSource.includes('DatabaseConnectionResolver.Resolve(')
+    && programSource.includes('DatabasePrivilegeGuard.EnsureLeastPrivilegeAsync(connStr)')
+    && programSource.includes('AppState.Build(app, connStr)')
+    && !programSource.includes('Username=postgres;Password=postgres'),
+  '系统仍可能使用内置 postgres 超级管理员默认连接')
+  assert(appStateSource.includes('Build(WebApplication app, string connectionString)')
+    && appStateSource.includes('ConnStr = connectionString')
+    && !appStateSource.includes('Username=postgres;Password=postgres'),
+  '预算模块没有复用已解密和已验证的最小权限连接')
+  assert(connectionResolverSource.includes('CryptUnprotectData')
+    && connectionResolverSource.includes('CryptProtectLocalMachine')
+    && connectionResolverSource.includes('CryptographicOperations.ZeroMemory'),
+  '数据库运行密码没有使用 Windows DPAPI 保护，或解密后没有及时清理明文缓冲区')
+  assert(databaseGuardSource.includes('CanAssumeDangerousRole')
+    && databaseGuardSource.includes('CanCreateSchemaObjects')
+    && databaseGuardSource.includes('OwnsDatabase')
+    && databaseGuardSource.includes('OwnedBusinessObjects'),
+  '数据库启动检查没有覆盖高权限角色、DDL、数据库所有权或业务对象所有权')
+  assert(roleMigration.includes('NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS')
+    && roleMigration.includes('GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
+    && roleMigration.includes('REVOKE finance_backup_operator FROM financeapp')
+    && roleMigration.includes('GRANT finance_ai_reader TO financeapp'),
+  '运行角色迁移缺少最小权限属性、业务 DML、AI 降权角色或高权限备份角色隔离')
+  assert(settings.ConnectionStrings.Pg.includes('Username=financeapp')
+    && !settings.ConnectionStrings.Pg.includes('Password=')
+    && settings.Database?.RunStartupMigrations === false,
+  '本地运行配置尚未切换到无明文密码的最小权限账号，或仍允许运行账号执行 DDL 迁移')
+  assert(backupLoginMigration.includes('CREATE ROLE financebackup')
+    && backupLoginMigration.includes('GRANT finance_backup_operator TO financebackup')
+    && backupLoginMigration.includes('REVOKE finance_backup_operator FROM financeapp')
+    && backupSource.includes('Backup:AdminConnectionString must use a dedicated login')
+    && backupSource.includes('must not reuse the daily application database login')
+    && backupSource.includes('AdminConnectionString = _adminConnection == null ? "" : "<configured>"'),
+  '恢复演练没有使用独立备份登录，或可能把高权限连接串暴露给状态接口')
+  assert(settings.Security?.AiDailyBudget?.Mode === 'disabled'
+    && settings.Security?.AiDailyBudget?.Enabled === false
+    && abuseGuardSource.includes('"disabled" => false')
+    && abuseGuardSource.includes('budget = new'),
+  '内部系统 AI 日额度没有被明确关闭，或安全汇总无法显示实际模式')
+})
+
+await test('权限与安全', '测试默认只读且集成副作用必须显式授权和清理', async () => {
+  const smokeSource = readFileSync(new URL('./run-smoke-tests.mjs', import.meta.url), 'utf8')
+  const runnerSource = readFileSync(new URL('./run-tests.ps1', import.meta.url), 'utf8')
+  const testReadme = readFileSync(new URL('./README.md', import.meta.url), 'utf8')
+  assert(smokeSource.includes("process.env.FINANCE_TEST_MODE || 'read-only'")
+    && smokeSource.includes('FINANCE_TEST_CONFIRM_MUTATIONS')
+    && smokeSource.includes('FINANCE_TEST_ALLOW_REMOTE'),
+  '测试脚本未默认只读，或缺少集成写入/远程目标确认')
+  assert(smokeSource.includes("!['GET', 'HEAD', 'OPTIONS'].includes(method)")
+    && smokeSource.includes('只读测试模式拒绝发送'),
+  '只读模式没有在统一请求层阻止 POST/PUT/PATCH/DELETE')
+  assert(smokeSource.includes("await integrationTest('前端关键流程', '错误密码被拒绝'"),
+    '错误登录 POST 仍在默认只读模式执行')
+  assert(smokeSource.includes('liveModelTest') && smokeSource.includes('FINANCE_TEST_LIVE_MODEL'),
+    '真实模型调用没有独立显式开关')
+  assert(smokeSource.includes('deferCleanup') && smokeSource.includes('runDeferredCleanups')
+    && smokeSource.includes('cleanupMarkedArtifacts'),
+  '集成测试缺少统一资源登记或失败清理')
+  assert(runnerSource.includes('[switch]$Integration')
+    && runnerSource.includes('[switch]$ConfirmMutations')
+    && runnerSource.includes('[switch]$LiveModel'),
+  'PowerShell 测试入口未区分只读、集成写入和真实模型模式')
+  assert(testReadme.includes('默认：应用数据只读')
+    && testReadme.includes('需要登录的接口测试会显示为 `SKIP`')
+    && testReadme.includes('不会覆盖或删除已有的 `frontend/dist`')
+    && testReadme.includes('已撤销的会话行和审计记录')
+    && !testReadme.includes('测试全程只读，不会新增、修改或删除业务数据'),
+  '测试说明仍把集成测试错误描述为全程只读')
+})
+
+await test('前端关键流程', '熊猫助手会话实时同步到 AI 分析历史', async () => {
+  const pandaSource = readFileSync(new URL('../frontend/src/components/PandaAssistant.vue', import.meta.url), 'utf8')
+  const aiSource = readFileSync(new URL('../frontend/src/views/Ai.vue', import.meta.url), 'utf8')
+  const apiSource = readFileSync(new URL('../frontend/src/api.js', import.meta.url), 'utf8')
+  const backendSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  assert(pandaSource.includes('conversationId.value') && pandaSource.includes('finance-ai-conversations-changed'),
+    '熊猫助手未复用服务端会话或未通知 AI 历史刷新')
+  assert(pandaSource.includes('sourcePage: props.pageName') && !pandaSource.includes('const scopedQuestion ='),
+    '熊猫助手仍把页面上下文污染到历史问题正文')
+  assert(aiSource.includes("addEventListener('finance-ai-conversations-changed'") && aiSource.includes('openConv(conversation, true)'),
+    'AI 分析页未监听熊猫会话变更或未刷新当前会话')
+  assert(aiSource.includes('onActivated(async () =>') && aiSource.includes('await loadConvs()'),
+    'AI 分析页重新激活时未刷新历史列表')
+  assert(apiSource.includes('JSON.stringify({ question, period, company, convId, sourcePage })')
+    && backendSource.includes('string? SourcePage'),
+  '页面上下文没有通过独立字段传给后端')
+})
+
+await test('前端关键流程', '熊猫助手对话框可拖动并保存位置', async () => {
+  const pandaSource = readFileSync(new URL('../frontend/src/components/PandaAssistant.vue', import.meta.url), 'utf8')
+  assert(pandaSource.includes("PANEL_STORAGE_KEY = 'finance-panda-assistant-panel-position-v1'"),
+    '熊猫对话框缺少独立的位置持久化键')
+  assert(pandaSource.includes('@pointerdown="startPanelDrag"')
+    && pandaSource.includes('@pointermove="movePanelDrag"')
+    && pandaSource.includes('@pointerup="finishPanelDrag"'),
+  '熊猫对话框标题栏没有完整的拖动交互')
+  assert(pandaSource.includes(':style="panelStyle"') && pandaSource.includes('clampPanelPosition'),
+    '熊猫对话框位置未绑定或缺少可视区域边界约束')
+  assert(pandaSource.includes('savePanelPosition()') && pandaSource.includes('restorePanelPosition()'),
+    '熊猫对话框位置未保存或恢复')
+  assert(pandaSource.includes("event.target.closest('button, input, textarea, select, a')"),
+  '熊猫对话框拖动会干扰关闭按钮或表单控件')
+})
+
+await test('前端关键流程', '熊猫助手页面定位随当前模块实时更新', async () => {
+  const pandaSource = readFileSync(new URL('../frontend/src/components/PandaAssistant.vue', import.meta.url), 'utf8')
+  assert(pandaSource.includes('const currentPageGreeting = computed(') && pandaSource.includes('text: currentPageGreeting.value'),
+    '熊猫欢迎语没有绑定当前页面')
+  assert(pandaSource.includes('watch(() => props.pageName') && pandaSource.includes('greeting.text = currentPageGreeting.value'),
+    '切换模块后熊猫欢迎语不会实时更新')
+  assert(pandaSource.includes('sourcePage: props.pageName'),
+    'AI 请求没有携带发送时的当前页面')
+})
+
+await integrationTest('后端接口', '生产成本只返回两组生产入库产值与指定成本项', async () => {
   const { response, body } = await request('/production?period=2026-06')
   assert(response.ok, `HTTP ${response.status}`)
   assert(body.finishedGoods && body.semiFinished, '缺少成品或半成品生产入库数据')
@@ -428,7 +836,7 @@ await test('后端接口', '生产成本只返回两组生产入库产值与指�
     && may.body.calculation?.includes('不允许跨月份或用工性质抵消'), '缺少逐池勾稽与整池回退计算口径')
 })
 
-await test('后端接口', '委外付款提供完整的未匹配重量明细', async () => {
+await integrationTest('后端接口', '委外付款提供完整的未匹配重量明细', async () => {
   const summary = await request('/outsourcing-payment?period=2026-06')
   assert(summary.response.ok, `委外付款汇总 HTTP ${summary.response.status}`)
   assert(Number(summary.body.missingWeightSummary?.rowCount || 0) > 0, '测试期间缺少未匹配重量数据')
@@ -450,7 +858,7 @@ await test('后端接口', '委外付款提供完整的未匹配重量明细', a
   assert(near(signedReceiptQty, weightSummary.receiptQty), '缺重量导出明细验收数量与汇总不一致')
 })
 
-await test('数据导入', '委外计价模板支持按件、品名专用价和品号重量', async () => {
+await integrationTest('数据导入', '委外计价模板支持按件、品名专用价和品号重量', async () => {
   const pricePreview = await request('/detail/preview?table=dim_outsourcing_price&page=1&pageSize=1')
   const weightPreview = await request('/detail/preview?table=dim_outsourcing_weight&page=1&pageSize=1')
   const priceColumns = pricePreview.body?.columns?.map(column => column.name) || []
@@ -507,7 +915,46 @@ await test('数据导入', '委外计价模板支持按件、品名专用价和�
     `带品号的委外重量模板无法通过导入预检：HTTP ${weightValidation.response.status} ${JSON.stringify(weightValidation.body)}`)
 })
 
-await test('后端接口', '库龄可视化返回独立的期间口径', async () => {
+await integrationTest('数据导入', '库存成本映射允许先导入后补标准成本', async () => {
+  const before = await request('/detail/preview?table=dim_inventory_cost_mapping&page=1&pageSize=1')
+  assert(before.response.ok, `读取库存成本映射失败 HTTP ${before.response.status}`)
+
+  const suffix = Date.now()
+  const inventoryNo = `TEST-INV-${suffix}`
+  const missingCostCode = `TEST-COST-${suffix}`
+  const header = '库存类别,库存品号,库存品名,标准成本编码,生效日期,失效日期,状态,备注'
+  const csv = `${header}\r\n成品,${inventoryNo},映射软校验测试,${missingCostCode},2099-01-01,,启用,成本后补`
+  const form = new FormData()
+  form.append('table', 'dim_inventory_cost_mapping')
+  form.append('mode', 'append')
+  form.append('confirm', 'false')
+  form.append('file', new Blob([csv], { type: 'text/csv;charset=utf-8' }), 'inventory-mapping-cost-later.csv')
+  const validation = await request('/detail/import', { method: 'POST', body: form })
+  assert(validation.response.ok && validation.body?.validated,
+    `目标成本暂缺的映射未通过导入预检：HTTP ${validation.response.status} ${JSON.stringify(validation.body)}`)
+  assert(Number(validation.body?.inventoryCostMappingQuality?.finishedCostMissing || 0) >= 1,
+    '映射预检未返回待补成品成本编码数量')
+
+  const after = await request('/detail/preview?table=dim_inventory_cost_mapping&page=1&pageSize=1')
+  assert(after.body.total === before.body.total, '库存映射模拟导入不应修改正式表')
+
+  const overlapInventoryNo = `TEST-OVERLAP-${suffix}`
+  const overlapCsv = [
+    header,
+    `成品,${overlapInventoryNo},期间重叠测试,${missingCostCode},2099-01-01,,启用,第一版`,
+    `成品,${overlapInventoryNo},期间重叠测试,${missingCostCode},2099-02-01,,启用,第二版`
+  ].join('\r\n')
+  const overlapForm = new FormData()
+  overlapForm.append('table', 'dim_inventory_cost_mapping')
+  overlapForm.append('mode', 'append')
+  overlapForm.append('confirm', 'false')
+  overlapForm.append('file', new Blob([overlapCsv], { type: 'text/csv;charset=utf-8' }), 'inventory-mapping-overlap.csv')
+  const overlap = await request('/detail/import', { method: 'POST', body: overlapForm })
+  assert(overlap.response.status === 400 && overlap.body?.message?.includes('生效期间重叠'),
+    '库存映射放开成本引用后仍应拦截启用期间重叠')
+})
+
+await integrationTest('后端接口', '库龄可视化返回独立的期间口径', async () => {
   const { response, body } = await request('/inventory2?period=2026-05&wh=all')
   assert(response.ok, `HTTP ${response.status}`)
   assert(Object.hasOwn(body, 'agingPeriod'), '库龄接口缺少实际快照期间')
@@ -519,12 +966,82 @@ await test('后端接口', '库龄可视化返回独立的期间口径', async (
   assert(Array.isArray(body.aging) && Array.isArray(body.agingDetails), '库龄图或明细数据格式异常')
 })
 
+await integrationTest('后端接口', '进销存与库龄标准成本只比较已覆盖记录', async () => {
+  const { response, body } = await request('/inventory2?period=2026-06&wh=all')
+  assert(response.ok, `HTTP ${response.status}`)
+
+  const snapshot = body.comparison?.current
+  const cost = snapshot?.costComparison
+  assert(cost && Array.isArray(cost.categories) && cost.categories.length === 3, '进销存缺少标准成本对比结构')
+  assert(near(cost.sourceTotal, snapshot.total), '进销存来源总额与原接口总额不一致')
+  assert(near(cost.standardCoveredAmount - cost.comparableSourceAmount, cost.difference), '进销存可比差额恒等式不成立')
+  assert(near(cost.sourceTotal - cost.comparableSourceAmount, cost.unpricedSourceAmount), '进销存未覆盖来源金额不正确')
+  assert(cost.fullCoverage ? cost.standardTotal != null : cost.standardTotal == null,
+    '进销存覆盖不完整时仍返回了完整标准成本总额')
+
+  const raw = cost.categories.find(item => item.type === '原材料')
+  assert(raw && raw.fullCoverage && near(raw.sourceAmount, raw.standardAmount) && near(raw.difference, 0),
+    '原材料未沿用来源成本')
+  for (const row of cost.categories.filter(item => item.type !== '原材料')) {
+    assert(near(row.standardAmount == null ? 0 : row.standardAmount - row.comparableSourceAmount, row.difference || 0),
+      `${row.type}可比差额不正确`)
+    assert(row.fullCoverage ? row.standardAmount != null : row.totalRows === 0 || row.standardAmount == null || row.matchedRows > 0,
+      `${row.type}标准成本覆盖状态异常`)
+  }
+
+  const agingCost = body.agingCostComparison
+  assert(agingCost && Array.isArray(body.agingStandard) && Array.isArray(body.agingDetails),
+    '库龄缺少标准成本对比结构')
+  assert(near(agingCost.standardCoveredAmount - agingCost.comparableSourceAmount, agingCost.difference),
+    '库龄可比差额恒等式不成立')
+  assert(agingCost.fullCoverage ? agingCost.standardTotal != null : agingCost.standardTotal == null,
+    '库龄覆盖不完整时仍返回了完整标准成本总额')
+
+  for (const row of body.agingDetails) {
+    if (row.costStatus === '原材料沿用来源成本') {
+      assert(near(row.standardAmt, row.amt) && near(row.difference, 0), `原材料库龄未沿用来源金额：${row.code}`)
+    } else if (row.costStatus === '已匹配') {
+      assert(row.standardUnitCost != null && near(row.standardAmt, Number(row.qty || 0) * Number(row.standardUnitCost)),
+        `库龄标准成本未按数量×单位成本计算：${row.code}`)
+      assert(near(row.difference, Number(row.standardAmt) - Number(row.amt)), `库龄差额不正确：${row.code}`)
+    } else {
+      assert(row.standardAmt == null, `未匹配库龄记录被当作零成本或错误计价：${row.code}`)
+    }
+  }
+})
+
+await integrationTest('Backend API', 'inventory uncovered-detail export matches coverage statistics', async () => {
+  const inventoryResult = await request('/inventory2?period=2026-06&wh=all')
+  assert(inventoryResult.response.ok, `inventory HTTP ${inventoryResult.response.status}`)
+  const cost = inventoryResult.body?.comparison?.current?.costComparison
+  assert(cost, 'inventory response is missing cost-comparison statistics')
+
+  const exportResult = await request('/inventory/uncovered-export?period=2026-06&wh=all')
+  assert(exportResult.response.ok, `export HTTP ${exportResult.response.status}`)
+  assert((exportResult.response.headers.get('content-type') || '').includes('text/csv'),
+    'uncovered-detail export is not CSV')
+  assert((exportResult.response.headers.get('content-disposition') || '').includes('inventory_uncovered_2026-06'),
+    'uncovered-detail export filename is invalid')
+
+  const csvText = exportResult.text.replace(/^\uFEFF/, '')
+  const lines = csvText.trim() ? csvText.trim().split(/\r?\n/) : []
+  assert(lines.length > 0, 'uncovered-detail export is empty')
+  for (const header of ['未覆盖原因', '待维护数据表', '建议处理', '标准成本编码', '候选标准单位成本'])
+    assert(lines[0].includes(header), `uncovered-detail export is missing header: ${header}`)
+
+  const expectedRows = Number(cost.missingMappingRows || 0)
+    + Number(cost.missingCostRows || 0)
+    + Number(cost.ambiguousCostRows || 0)
+  assert(lines.length - 1 === expectedRows,
+    `uncovered-detail row count ${lines.length - 1} does not match coverage statistics ${expectedRows}`)
+})
+
 await test('权限与安全', '匿名用户不能查看数据质量', async () => {
   const { response } = await request('/data-quality', { noAuth: true })
   assert(response.status === 401, `预期 401，实际 ${response.status}`)
 })
 
-await test('后端接口', '管理员可执行数据质量检查', async () => {
+await integrationTest('后端接口', '管理员可执行数据质量检查', async () => {
   const { response, body } = await request('/data-quality')
   assert(response.ok, `HTTP ${response.status}`)
   assert(body.summary?.totalRules >= 30, '数据质量规则数量异常')
@@ -537,9 +1054,17 @@ await test('后端接口', '管理员可执行数据质量检查', async () => {
     assert(body.rules?.some(item => item.code === code), `缺少统一销售盈利质量规则 ${code}`)
   for (const code of ['outsourcing_pricing_method_invalid', 'outsourcing_price_version_missing', 'outsourcing_weight_key_missing', 'outsourcing_weight_nonpositive'])
     assert(body.rules?.some(item => item.code === code), `缺少委外计价质量规则 ${code}`)
+  for (const code of [
+    'inventory_mapping_finished_cost_missing',
+    'inventory_mapping_semi_cost_missing',
+    'inventory_mapping_product_sku2_missing',
+    'finished_inventory_mapping_missing',
+    'semi_inventory_mapping_missing'
+  ])
+    assert(body.rules?.some(item => item.code === code), `缺少库存标准成本映射质量规则 ${code}`)
 })
 
-await test('权限与安全', '敏感表不能通过明细接口预览', async () => {
+await integrationTest('权限与安全', '敏感表不能通过明细接口预览', async () => {
   for (const table of ['app_user', 'llm_config']) {
     const { response } = await request(`/detail/preview?table=${table}`)
     assert(response.status === 404, `${table} 预期 404，实际 ${response.status}`)
@@ -548,7 +1073,7 @@ await test('权限与安全', '敏感表不能通过明细接口预览', async (
   }
 })
 
-await test('后端接口', '明细查询可导出完整 CSV', async () => {
+await integrationTest('后端接口', '明细查询可导出完整 CSV', async () => {
   const { response, text } = await request('/detail/export?table=dim_company')
   assert(response.ok, `HTTP ${response.status}`)
   assert(response.headers.get('content-type')?.includes('text/csv'), '明细导出类型不是 CSV')
@@ -556,7 +1081,7 @@ await test('后端接口', '明细查询可导出完整 CSV', async () => {
   assert(text.split(/\r?\n/, 1)[0].includes('公司'), '明细导出缺少 CSV 表头')
 })
 
-await test('数据导入', '成品 SKU 自动规范化 WPS 未转义的逗号和双引号', async () => {
+await integrationTest('数据导入', '成品 SKU 自动规范化 WPS 未转义的逗号和双引号', async () => {
   const productPreview = await request('/detail/preview?table=dim_product&page=1&pageSize=1')
   const productColumns = productPreview.body?.columns?.map(column => column.name) || []
   assert(productPreview.response.ok && JSON.stringify(productColumns) === JSON.stringify(['SKU', 'SKU2', '品号', '中文名', '产品类别']),
@@ -584,7 +1109,7 @@ await test('数据导入', '成品 SKU 自动规范化 WPS 未转义的逗号和
   assert(validation.body.csvNormalized === true && validation.body.message?.includes('已自动规范化 WPS CSV'), '未报告 WPS CSV 自动规范化结果')
 })
 
-await test('数据导入', '销售收入按真实收入、成交单价和生效价格表依次处理', async () => {
+await integrationTest('数据导入', '销售收入按真实收入、成交单价和生效价格表依次处理', async () => {
   const pricePreview = await request('/detail/preview?table=dim_product_price&page=1&pageSize=20')
   assert(pricePreview.response.ok && pricePreview.body.total > 0, '成品销售价格历史未初始化')
   const salesPreview = await request('/detail/preview?table=fact_sales&page=1&pageSize=20')
@@ -691,7 +1216,7 @@ await test('数据导入', '销售收入按真实收入、成交单价和生效�
   assert(costOverlap.response.status === 400 && costOverlap.body?.message?.includes('标准成本期间重叠'), '重叠的标准成本版本未被导入预检拦截')
 })
 
-await test('数据导入', '工时数据源表头允许附带小时单位', async () => {
+await integrationTest('数据导入', '工时数据源表头允许附带小时单位', async () => {
   const cases = [
     {
       table: 'dim_standard_hours',
@@ -714,7 +1239,7 @@ await test('数据导入', '工时数据源表头允许附带小时单位', asyn
   }
 })
 
-await test('数据导入', '人工工时分摊表支持系统 XLSX 模板和 CSV 安全校验', async () => {
+await integrationTest('数据导入', '人工工时分摊表支持系统 XLSX 模板和 CSV 安全校验', async () => {
   const tables = await request('/detail/tables')
   const meta = tables.body.find(item => item.name === 'fact_labor_allocation')
   assert(meta?.cnName === '人工工时分摊', '明细查询未展示人工工时分摊表')
@@ -791,7 +1316,7 @@ await test('数据导入', '人工工时分摊表支持系统 XLSX 模板和 CSV
   assert(after.body.total === preview.body.total, '模拟导入不应修改人工工时分摊表')
 })
 
-await test('数据导入', '薪资模板支持用工性质并兼容旧模板', async () => {
+await integrationTest('数据导入', '薪资模板支持用工性质并兼容旧模板', async () => {
   const before = await request('/detail/preview?table=fact_payroll&page=1&pageSize=20')
   assert(before.response.ok && before.body.rows.length > 0, '薪资明细测试数据为空')
   const dbColumns = before.body.columns.map(column => column.name)
@@ -831,7 +1356,7 @@ await test('数据导入', '薪资模板支持用工性质并兼容旧模板', a
   assert(after.body.total === before.body.total, '薪资模拟导入不应修改原表')
 })
 
-await test('数据导入', '覆盖导入校验会完整回滚且不修改原表', async () => {
+await integrationTest('数据导入', '覆盖导入校验会完整回滚且不修改原表', async () => {
   const tableListBefore = await request('/detail/tables')
   const tableMetaBefore = tableListBefore.body.find(item => item.name === 'dim_company')
   assert(tableMetaBefore && Object.hasOwn(tableMetaBefore, 'latestImportAt'), '数据表列表缺少最新导入时间字段')
@@ -859,7 +1384,7 @@ await test('数据导入', '覆盖导入校验会完整回滚且不修改原表'
   assert(tableMetaAfter.latestImportAt === tableMetaBefore.latestImportAt, '仅校验操作不应更新最新导入时间')
 })
 
-await test('数据导入', '资金流水允许省略可选的来源文件列', async () => {
+await integrationTest('数据导入', '资金流水允许省略可选的来源文件列', async () => {
   const before = await request('/detail/preview?table=fact_cash_flow&page=1&pageSize=20')
   assert(before.response.ok && before.body.rows.length > 0, '资金流水测试数据为空')
   const columns = before.body.columns.map(column => column.name)
@@ -894,7 +1419,7 @@ await test('数据导入', '资金流水允许省略可选的来源文件列', a
   assert(after.body.total === before.body.total, '仅校验操作不应修改资金流水行数')
 })
 
-await test('数据导入', '库龄模板支持首列日期并按表头映射', async () => {
+await integrationTest('数据导入', '库龄模板支持首列日期并按表头映射', async () => {
   const before = await request('/detail/preview?table=fact_inventory_aging&page=1&pageSize=20')
   assert(before.response.ok && before.body.rows.length > 0, '库龄测试数据为空')
   const columns = before.body.columns.map(column => column.name)
@@ -931,14 +1456,14 @@ await test('数据导入', '库龄模板支持首列日期并按表头映射', a
   assert(after.body.total === before.body.total, '仅校验操作不应修改库龄表行数')
 })
 
-await test('后端接口', '管理员可读取运行监控', async () => {
+await integrationTest('后端接口', '管理员可读取运行监控', async () => {
   const { response, body } = await request('/monitoring')
   assert(response.ok, `HTTP ${response.status}`)
   assert(body.database?.connections >= 1, '数据库连接统计异常')
   assert(body.requests?.summary, '缺少请求监控摘要')
 })
 
-await test('AI分析', '异常 Top10 均有来源、口径和明细入口', async () => {
+await integrationTest('AI分析', '异常 Top10 均有来源、口径和明细入口', async () => {
   const { response, body } = await request('/ai/insights?period=2026-04&company=all')
   assert(response.ok, `HTTP ${response.status}`)
   assert(Array.isArray(body.items) && body.items.length > 0 && body.items.length <= 10, `异常清单应返回不超过 10 条有效结论，实际 ${body.items?.length || 0}`)
@@ -948,7 +1473,7 @@ await test('AI分析', '异常 Top10 均有来源、口径和明细入口', asyn
   assert(body.items.every(item => modules.has(item.targetModule) && item.targetLabel), '存在无效的明细跳转入口')
 })
 
-await test('AI分析', '流式分析可以返回模型元信息', async () => {
+await liveModelTest('AI分析', '流式分析可以返回模型元信息', async () => {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 10000)
   let reader
@@ -961,7 +1486,7 @@ await test('AI分析', '流式分析可以返回模型元信息', async () => {
         'X-CSRF-Token': adminSession.csrf,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ question: '请分析为什么机加生产部2026年6月的边际贡献率比2026年5月低', period: '2026-06', company: 'all', convId: 0 }),
+      body: JSON.stringify({ question: `[${testRunId}] 请分析为什么机加生产部2026年6月的边际贡献率比2026年5月低`, period: '2026-06', company: 'all', convId: 0 }),
       signal: controller.signal
     })
     assert(response.ok, `流式分析 HTTP ${response.status}`)
@@ -992,7 +1517,7 @@ await test('AI分析', '流式分析可以返回模型元信息', async () => {
   }
 })
 
-await test('AI分析', '设计模型每次请求由宿主加载项目内设计 SKILL', async () => {
+await liveModelTest('AI分析', '设计模型每次请求由宿主加载项目内设计 SKILL', async () => {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 15000)
   let reader = null
@@ -1004,7 +1529,7 @@ await test('AI分析', '设计模型每次请求由宿主加载项目内设计 S
         'X-CSRF-Token': adminSession.csrf,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ question: 'SKILL加载验证', analysis: '仅用于验证技能元数据。', refine: false }),
+      body: JSON.stringify({ question: `[${testRunId}] SKILL加载验证`, analysis: '仅用于验证技能元数据。', refine: false }),
       signal: controller.signal
     })
     assert(response.ok, `设计流式接口 HTTP ${response.status}`)
@@ -1031,7 +1556,7 @@ await test('AI分析', '设计模型每次请求由宿主加载项目内设计 S
   }
 })
 
-await test('后端接口', '管理员可读取数据库备份状态', async () => {
+await integrationTest('后端接口', '管理员可读取数据库备份状态', async () => {
   const { response, body } = await request('/database-backups')
   assert(response.ok, `HTTP ${response.status}`)
   assert(typeof body.enabled === 'boolean', '缺少自动备份开关状态')
@@ -1039,10 +1564,31 @@ await test('后端接口', '管理员可读取数据库备份状态', async () =
   assert(body.retentionDays >= 1 && body.maxFiles >= 1, '备份保留策略异常')
 })
 
-await test('权限与安全', '只读账号不能访问系统监控', async () => {
+await test('权限与安全', '恢复演练与备份时快照清单比较而非实时数据库', async () => {
+  const backupSource = readFileSync(new URL('../backend/DatabaseBackup.cs', import.meta.url), 'utf8')
+  const backupRoleMigration = readFileSync(
+    new URL('../database/migrations/20260723_create_backup_restore_role.sql', import.meta.url),
+    'utf8')
+  assert(backupSource.includes('SELECT pg_export_snapshot()')
+    && backupSource.includes('"--snapshot", snapshotId'),
+  '数据库备份没有和行数清单共享同一个 PostgreSQL 快照')
+  assert(backupSource.includes('metadata.SnapshotManifest')
+    && backupSource.includes('manifest.TableRowCounts'),
+  '恢复演练没有使用备份生成时保存的行数清单')
+  assert(!backupSource.includes('ReadTableCountsAsync(_sourceDatabase'),
+    '恢复演练仍在和持续变化的实时数据库比较')
+  assert(backupRoleMigration.includes('CREATE ROLE finance_backup_operator')
+    && backupRoleMigration.includes('NOLOGIN NOSUPERUSER CREATEDB'),
+  '云端恢复演练缺少最小权限的数据库管理角色')
+  assert(backupRoleMigration.includes('CREATE DATABASE finance_restore_template TEMPLATE template0')
+    && backupRoleMigration.includes('ALTER SCHEMA public OWNER TO pg_database_owner'),
+  '恢复演练缺少兼容旧 PostgreSQL 集群的安全空白模板库')
+})
+
+await integrationTest('权限与安全', '只读账号不能访问系统监控', async () => {
   const login = await request('/auth/login', {
     noAuth: true, method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'chen', password })
+    body: JSON.stringify({ username: summaryUsername, password: summaryPassword })
   })
   assert(login.response.ok, '只读测试账号登录失败')
   const session = readSession(login.response)
@@ -1052,10 +1598,10 @@ await test('权限与安全', '只读账号不能访问系统监控', async () =
   assert(backup.response.status === 403, `备份接口预期 403，实际 ${backup.response.status}`)
 })
 
-await test('权限与安全', '退出登录后原会话令牌立即失效', async () => {
+await integrationTest('权限与安全', '退出登录后原会话令牌立即失效', async () => {
   const login = await request('/auth/login', {
     noAuth: true, method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'chen', password })
+    body: JSON.stringify({ username: summaryUsername, password: summaryPassword })
   })
   assert(login.response.ok, '会话注销测试登录失败')
   const session = readSession(login.response)
@@ -1065,10 +1611,10 @@ await test('权限与安全', '退出登录后原会话令牌立即失效', asyn
   assert(after.response.status === 401, `注销后预期 401，实际 ${after.response.status}`)
 })
 
-await test('Security', 'Cookie session rejects unsafe request without CSRF token', async () => {
+await integrationTest('Security', 'Cookie session rejects unsafe request without CSRF token', async () => {
   const login = await request('/auth/login', {
     noAuth: true, method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'chen', password })
+    body: JSON.stringify({ username: summaryUsername, password: summaryPassword })
   })
   assert(login.response.ok, 'CSRF test login failed')
   const session = readSession(login.response)
@@ -1079,52 +1625,73 @@ await test('Security', 'Cookie session rejects unsafe request without CSRF token
   assert(logout.response.ok, 'CSRF test cleanup logout failed')
 })
 
-await test('Security', 'Backend enforces module permissions for every request', async () => {
+await integrationTest('Security', 'Backend enforces module permissions for every request', async () => {
   const chenLogin = await request('/auth/login', {
     noAuth: true, method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'chen', password })
+    body: JSON.stringify({ username: summaryUsername, password: summaryPassword })
   })
   const chenSession = readSession(chenLogin.response)
   const chenAi = await request('/ai/insights?period=2026-04&company=all', { session: chenSession })
   assert(chenAi.response.status === 403, `Overview-only account reached AI: ${chenAi.response.status}`)
   const chenInventory = await request('/inventory2?period=2026-04&wh=all', { session: chenSession })
   assert(chenInventory.response.status === 403, `Overview-only account reached inventory2: ${chenInventory.response.status}`)
+  const chenDetail = await request('/detail/tables', { session: chenSession })
+  assert(chenDetail.response.status === 403 && chenDetail.body?.code === 'MODULE_FORBIDDEN',
+    `Overview-only account reached data import/export: ${chenDetail.response.status}`)
+  const chenSalesCost = await request('/sales-cost/recalculation-preview?period=2026-04&company=all', { session: chenSession })
+  assert(chenSalesCost.response.status === 403 && chenSalesCost.body?.code === 'MODULE_FORBIDDEN',
+    `Overview-only account reached sales cost recalculation: ${chenSalesCost.response.status}`)
+  const chenOutsourcing = await request('/outsourcing-payment?period=2026-04', { session: chenSession })
+  assert(chenOutsourcing.response.status === 403 && chenOutsourcing.body?.code === 'MODULE_FORBIDDEN',
+    `Account without outsourcing permission reached outsourcing payment: ${chenOutsourcing.response.status}`)
   await request('/auth/logout', { method: 'POST', session: chenSession })
 
   const zhaoLogin = await request('/auth/login', {
     noAuth: true, method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'zhao', password })
+    body: JSON.stringify({ username: siteUsername, password: sitePassword })
   })
   assert(zhaoLogin.response.ok, 'AI-module account login failed')
   const zhaoSession = readSession(zhaoLogin.response)
   const zhaoOverview = await request('/overview/periods', { session: zhaoSession })
   assert(zhaoOverview.response.status === 403, `AI-module account reached overview: ${zhaoOverview.response.status}`)
   const zhaoAi = await request('/ai/insights?period=2026-04&company=all', { session: zhaoSession })
-  assert(zhaoAi.response.status === 403 && zhaoAi.body?.code === 'DATA_SCOPE_UNSUPPORTED',
-    `Site-scoped AI request did not fail closed: ${zhaoAi.response.status}`)
+  assert(zhaoAi.response.ok, `Site-scoped AI request was denied: ${zhaoAi.response.status}`)
+  assert(zhaoAi.body?.company === '丹阳厂区', `Site-scoped AI response returned the wrong scope: ${zhaoAi.body?.company}`)
+  assert(zhaoAi.body?.scanStatus === 'partial'
+    && JSON.stringify(zhaoAi.body?.coveredCategories) === JSON.stringify(['委外']),
+  'Site-scoped AI response did not disclose its partial outsourcing-only coverage')
+  assert(Array.isArray(zhaoAi.body?.items)
+    && zhaoAi.body.items.every(item => item.category === '委外'
+      && item.dataSources?.every(source => source.startsWith('fact_outsourcing_receipt.'))),
+  'Site-scoped AI insights included a category outside the warehouse-filterable outsourcing source')
+  const zhaoOutsourcing = await request('/outsourcing-payment?period=2026-04', { session: zhaoSession })
+  assert(zhaoOutsourcing.response.ok, `Site-scoped outsourcing permission was denied: ${zhaoOutsourcing.response.status}`)
+  const zhaoProduction = await request('/production?period=2026-04', { session: zhaoSession })
+  assert(zhaoProduction.response.status === 403 && zhaoProduction.body?.code === 'DATA_SCOPE_UNSUPPORTED',
+    `Site-scoped account reached unscopable production costs: ${zhaoProduction.response.status}`)
   await request('/auth/logout', { method: 'POST', session: zhaoSession })
 })
 
-await test('Security', 'Server enforces summary, company, and site data scopes', async () => {
+await integrationTest('Security', 'Server enforces summary, company, and site data scopes', async () => {
   const chenLogin = await request('/auth/login', {
     noAuth: true, method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'chen', password })
+    body: JSON.stringify({ username: summaryUsername, password: summaryPassword })
   })
   assert(chenLogin.response.ok, 'Summary-only account login failed')
   const chenSession = readSession(chenLogin.response)
   const chenSummary = await request('/overview?period=2026-04&company=all', { session: chenSession })
   assert(chenSummary.response.ok, `Summary-only account lost aggregate access: ${chenSummary.response.status}`)
   const chenDetail = await request('/detail/preview?table=fact_sales', { session: chenSession })
-  assert(chenDetail.response.status === 403 && chenDetail.body?.code === 'DATA_SCOPE_DETAIL_FORBIDDEN',
+  assert(chenDetail.response.status === 403 && chenDetail.body?.code === 'MODULE_FORBIDDEN',
     `Summary-only account reached detail data: ${chenDetail.response.status}`)
   const chenSalesCost = await request('/sales-cost/recalculation-preview?period=2026-04&company=all', { session: chenSession })
-  assert(chenSalesCost.response.status === 403 && chenSalesCost.body?.code === 'DATA_SCOPE_DETAIL_FORBIDDEN',
+  assert(chenSalesCost.response.status === 403 && chenSalesCost.body?.code === 'MODULE_FORBIDDEN',
     `Summary-only account reached sales cost detail: ${chenSalesCost.response.status}`)
   await request('/auth/logout', { method: 'POST', session: chenSession })
 
   const liLogin = await request('/auth/login', {
     noAuth: true, method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'li', password: companyPassword })
+    body: JSON.stringify({ username: companyUsername, password: companyPassword })
   })
   assert(liLogin.response.ok, 'Company-scoped account login failed')
   const liSession = readSession(liLogin.response)
@@ -1143,21 +1710,30 @@ await test('Security', 'Server enforces summary, company, and site data scopes',
   const liOtherSkuExport = await request(`/sku-profitability/unmatched-product-export?period=2026-04&company=${encodeURIComponent('工装组')}`, { session: liSession })
   assert(liOtherSkuExport.response.status === 403 && liOtherSkuExport.body?.code === 'DATA_SCOPE_FORBIDDEN',
     `Company-scoped account exported another company's SKU match details: ${liOtherSkuExport.response.status}`)
-  const adminCompanyCost = await request(`/sales-cost/recalculation-preview?period=2026-04&company=${encodeURIComponent('机加生产部')}`)
   const liCompanyCost = await request('/sales-cost/recalculation-preview?period=2026-04&company=all', { session: liSession })
-  assert(liCompanyCost.response.ok && liCompanyCost.body?.summary?.rowCount === adminCompanyCost.body?.summary?.rowCount,
-    'Company-scoped sales cost preview was not narrowed to the assigned company')
+  assert(liCompanyCost.response.status === 403 && liCompanyCost.body?.code === 'MODULE_FORBIDDEN',
+    'Company-scoped overview account reached the independent data import/export module')
   const liOtherCost = await request(`/sales-cost/recalculation-preview?period=2026-04&company=${encodeURIComponent('工装组')}`, { session: liSession })
-  assert(liOtherCost.response.status === 403 && liOtherCost.body?.code === 'DATA_SCOPE_FORBIDDEN',
+  assert(liOtherCost.response.status === 403 && liOtherCost.body?.code === 'MODULE_FORBIDDEN',
     `Company-scoped account reached another company's sales costs: ${liOtherCost.response.status}`)
   const liProduction = await request('/production?period=2026-04', { session: liSession })
   assert(liProduction.response.status === 403 && liProduction.body?.code === 'DATA_SCOPE_UNSUPPORTED',
     'Company-scoped account reached an unscopable production data source')
+  const liAi = await request(`/ai/insights?period=2026-04&company=${encodeURIComponent('工装组')}`, { session: liSession })
+  assert(liAi.response.ok, `Company-scoped AI request was denied: ${liAi.response.status}`)
+  assert(liAi.body?.company === '机加生产部', `Company-scoped AI response was not pinned to the account scope: ${liAi.body?.company}`)
+  assert(liAi.body?.scanStatus === 'partial'
+    && JSON.stringify(liAi.body?.coveredCategories) === JSON.stringify(['经营', '现金流', 'SKU盈利']),
+  'Company-scoped AI response did not disclose its reliable company-level coverage')
+  assert(Array.isArray(liAi.body?.items)
+    && liAi.body.items.every(item => ['经营利润', '毛利', '营业利润前费用', '成本结构', '现金流', 'SKU盈利'].includes(item.category))
+    && liAi.body.items.every(item => item.targetParams?.company === '机加生产部'),
+  'Company-scoped AI insights included a global-only category or wrong company target')
   await request('/auth/logout', { method: 'POST', session: liSession })
 
   const zhaoLogin = await request('/auth/login', {
     noAuth: true, method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'zhao', password })
+    body: JSON.stringify({ username: siteUsername, password: sitePassword })
   })
   assert(zhaoLogin.response.ok, 'Site-scoped account login failed')
   const zhaoSession = readSession(zhaoLogin.response)
@@ -1173,31 +1749,35 @@ await test('Security', 'Server enforces summary, company, and site data scopes',
   await request('/auth/logout', { method: 'POST', session: zhaoSession })
 })
 
-await test('Security', 'Saved AI reports are isolated by owner', async () => {
+await integrationTest('Security', 'Saved AI reports are isolated by owner', async () => {
   const created = await request('/reports', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title: 'ownership-smoke-test', question: 'test', content: 'test', kind: 'test' })
+    body: JSON.stringify({ title: `${testRunId}-ownership`, question: testRunId, content: 'test', kind: 'test' })
   })
   assert(created.response.ok && created.body?.id, `Report creation failed: ${created.response.status}`)
   const reportId = created.body.id
+  const cleanupReport = deferCleanup(`删除临时 AI 报告 #${reportId}`, async () =>
+    await request(`/reports/${reportId}`, { method: 'DELETE' }))
 
-  const login = await request('/auth/login', {
-    noAuth: true, method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'zhao', password })
-  })
-  assert(login.response.ok, 'Report isolation account login failed')
-  const session = readSession(login.response)
-  const list = await request('/reports', { session })
-  assert(list.response.ok && !list.body.some(row => row.id === reportId), 'Another user can see the report')
-  const forbiddenDelete = await request(`/reports/${reportId}`, { method: 'DELETE', session })
-  assert(forbiddenDelete.response.status === 404, `Another user can address report: ${forbiddenDelete.response.status}`)
-  await request('/auth/logout', { method: 'POST', session })
-
-  const cleanup = await request(`/reports/${reportId}`, { method: 'DELETE' })
-  assert(cleanup.response.ok, `Report cleanup failed: ${cleanup.response.status}`)
+  try {
+    const login = await request('/auth/login', {
+      noAuth: true, method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: siteUsername, password: sitePassword })
+    })
+    assert(login.response.ok, 'Report isolation account login failed')
+    const session = readSession(login.response)
+    const list = await request('/reports', { session })
+    assert(list.response.ok && !list.body.some(row => row.id === reportId), 'Another user can see the report')
+    const forbiddenDelete = await request(`/reports/${reportId}`, { method: 'DELETE', session })
+    assert(forbiddenDelete.response.status === 404, `Another user can address report: ${forbiddenDelete.response.status}`)
+    await request('/auth/logout', { method: 'POST', session })
+  } finally {
+    const cleanup = await cleanupReport()
+    assert(cleanup?.response.ok, `Report cleanup failed: ${cleanup?.response.status}`)
+  }
 })
 
-await test('Security', 'Administrator can inspect AI abuse audit summary', async () => {
+await integrationTest('Security', 'Administrator can inspect AI abuse audit summary', async () => {
   const { response, body } = await request('/security/ai-summary')
   assert(response.ok, `HTTP ${response.status}`)
   assert(body?.window === '24h', 'Unexpected audit summary window')
@@ -1207,10 +1787,11 @@ await test('Security', 'Administrator can inspect AI abuse audit summary', async
   assert(body.scopeDenials.some(row => Number(row.count || 0) >= 1), 'Data-scope denials were not audited')
 })
 
-await test('Security', 'Model provider keys are encrypted and never returned by APIs', async () => {
-  const fakeKey = `sk-smoke-${Date.now()}-${Math.random().toString(16).slice(2)}`
-  const model = `security-key-test-${Date.now()}`
+await integrationTest('Security', 'Model provider keys are encrypted and never returned by APIs', async () => {
+  const fakeKey = `sk-${testRunId}`
+  const model = `${testRunId}-security-key`
   let createdId = null
+  let cleanupModel = null
   try {
     const saved = await request('/llm', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1227,6 +1808,8 @@ await test('Security', 'Model provider keys are encrypted and never returned by 
     const created = list.body.find(row => row.model === model)
     assert(created?.id && created.api_key_masked === '****', 'Saved key is not reported as protected')
     createdId = created.id
+    cleanupModel = deferCleanup(`删除临时模型配置 #${createdId}`, async () =>
+      await request(`/llm/${createdId}`, { method: 'DELETE' }))
 
     const readiness = await request('/security/readiness')
     assert(readiness.response.ok, `Security readiness failed: ${readiness.response.status}`)
@@ -1234,11 +1817,18 @@ await test('Security', 'Model provider keys are encrypted and never returned by 
       'Database still contains plaintext model keys')
     assert(readiness.body?.keyProtection?.persistentKeyRing === true, 'Persistent data-protection key ring is missing')
   } finally {
-    if (createdId) await request(`/llm/${createdId}`, { method: 'DELETE' })
+    if (cleanupModel) await cleanupModel()
+    else if (createdId) await request(`/llm/${createdId}`, { method: 'DELETE' })
   }
 })
 
-await test('Security', 'Password policy rejects known default passwords', async () => {
+await integrationTest('Security', 'Password policy uses an 8-character minimum and rejects known defaults', async () => {
+  const tooShort = await request('/auth/change-password', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ currentPassword: password, newPassword: 'Abc1234' })
+  })
+  assert(tooShort.response.status === 400 && tooShort.body?.code === 'PASSWORD_POLICY',
+    `7-character password was accepted: ${tooShort.response.status}`)
   const rejected = await request('/auth/change-password', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ currentPassword: password, newPassword: '123456' })
@@ -1246,19 +1836,29 @@ await test('Security', 'Password policy rejects known default passwords', async 
   assert(rejected.response.status === 400 && rejected.body?.code === 'PASSWORD_POLICY',
     `Known default password was accepted: ${rejected.response.status}`)
   const readiness = await request('/security/readiness')
-  assert(readiness.response.ok && readiness.body?.passwords?.knownDefaultAccounts >= 1,
-    'Readiness report did not identify remaining default-password accounts')
-  assert(readiness.body?.readyForUntrustedUsers === false, 'Local development configuration was incorrectly marked production-ready')
+  const knownDefaultAccounts = readiness.body?.passwords?.knownDefaultAccounts
+  assert(readiness.response.ok && Number.isInteger(knownDefaultAccounts) && knownDefaultAccounts >= 0,
+    'Readiness report did not return a valid default-password account count')
+  assert(readiness.body?.passwords?.minimumLength === 8,
+    `Password minimum length is not 8: ${readiness.body?.passwords?.minimumLength}`)
+  if (knownDefaultAccounts > 0)
+    assert(readiness.body?.readyForUntrustedUsers === false,
+      'Readiness incorrectly passed while default-password accounts still exist')
 })
 
+await runDeferredCleanups()
+
 const passed = results.filter(result => result.ok).length
-const failed = results.length - passed
+const skipped = results.filter(result => result.skipped).length
+const failed = results.filter(result => !result.ok && !result.skipped).length
 console.log(`\n财务经营分析系统自动化冒烟测试`)
+console.log(`模式: ${testMode}${liveModelMode ? ' + live-model' : ''}`)
 console.log(`API: ${apiBase}`)
 console.log(`Frontend: ${frontendBase}\n`)
 for (const result of results) {
-  const mark = result.ok ? 'PASS' : 'FAIL'
-  console.log(`${mark.padEnd(4)}  [${result.group}] ${result.name} (${result.ms} ms)${result.error ? `\n      ${result.error}` : ''}`)
+  const mark = result.skipped ? 'SKIP' : result.ok ? 'PASS' : 'FAIL'
+  const detail = result.error ? `\n      ${result.error}` : result.reason ? `\n      ${result.reason}` : ''
+  console.log(`${mark.padEnd(4)}  [${result.group}] ${result.name} (${result.ms} ms)${detail}`)
 }
-console.log(`\n结果：${passed}/${results.length} 通过，${failed} 失败`)
+console.log(`\n结果：${passed} 通过，${skipped} 跳过，${failed} 失败`)
 if (failed) process.exitCode = 1

@@ -119,7 +119,7 @@ public static class SecurityGuard
 
             if (context.User.Identity?.IsAuthenticated == true)
             {
-                var requiredModule = RequiredModule(context.Request.Path);
+                var requiredModule = RequiredModule(context.Request);
                 if (requiredModule != null && !HasModule(context.User, requiredModule))
                 {
                     await Reject(context, StatusCodes.Status403Forbidden, "MODULE_FORBIDDEN", "当前账号没有访问此模块的权限。");
@@ -192,20 +192,25 @@ public static class SecurityGuard
         return FixedTimeTextEquals(HashToken(header), storedHash);
     }
 
-    static string? RequiredModule(PathString path)
+    static string? RequiredModule(HttpRequest request)
     {
+        var path = request.Path;
         if (path.StartsWithSegments("/api/ai") || path.StartsWithSegments("/api/reports")) return "ai";
         if (path.StartsWithSegments("/api/llm")) return "llm";
         if (path.StartsWithSegments("/api/budget")) return "budget";
         if (path.StartsWithSegments("/api/inventory") || path == "/api/inventory2") return "inv";
         if (path.StartsWithSegments("/api/cvp")) return "cvp";
-        if (path.StartsWithSegments("/api/production") || path.StartsWithSegments("/api/outsourcing-payment")) return "prod";
+        if (path.StartsWithSegments("/api/production")) return "prod";
+        if (path.StartsWithSegments("/api/outsourcing-payment")) return "outsourcing";
+        if (path == "/api/detail/import" || path == "/api/detail/import-template") return "dataio";
+        if (path.StartsWithSegments("/api/detail")) return "detailview";
+        if (path.StartsWithSegments("/api/sales-cost"))
+            return HttpMethods.IsPost(request.Method) ? "dataio" : "detailview";
         if (path.StartsWithSegments("/api/users") || path.StartsWithSegments("/api/auth/accounts")
             || path.StartsWithSegments("/api/data-quality") || path.StartsWithSegments("/api/monitoring")
             || path.StartsWithSegments("/api/database-backups") || path.StartsWithSegments("/api/security")) return "acct";
-        if (path.StartsWithSegments("/api/overview") || path.StartsWithSegments("/api/detail")
-            || path.StartsWithSegments("/api/cashflow") || path.StartsWithSegments("/api/sku-profitability")
-            || path.StartsWithSegments("/api/sales-cost")) return "overview";
+        if (path.StartsWithSegments("/api/overview") || path.StartsWithSegments("/api/cashflow")
+            || path.StartsWithSegments("/api/sku-profitability")) return "overview";
         return null;
     }
 

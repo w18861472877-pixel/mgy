@@ -31,9 +31,22 @@ const form = ref(empty())
 const thinkLabel = (v) => (THINK_OPTS.find(o => o.v === v) || THINK_OPTS[0]).label
 const numOrNull = (v) => (v === '' || v === null || v === undefined) ? null : Number(v)
 
-const defaultName = computed(() => { const d = list.value.find(m => m.is_default); return d ? `${d.provider} / ${d.model}` : '未设置' })
-const analystName = computed(() => { const d = list.value.find(m => m.is_analyst); return d ? `${d.provider} / ${d.model}` : (defaultName.value !== '未设置' ? defaultName.value + '（默认）' : '未指派') })
-const designerName = computed(() => { const d = list.value.find(m => m.is_designer); return d ? `${d.provider} / ${d.model}` : '未指派' })
+const modelName = m => `${m.provider} / ${m.model}`
+const defaultModel = computed(() => list.value.find(m => m.is_default))
+const analystModel = computed(() => list.value.find(m => m.is_analyst))
+const designerModel = computed(() => list.value.find(m => m.is_designer))
+const defaultName = computed(() => {
+  const d = defaultModel.value
+  return d ? `${modelName(d)}${d.enabled ? '' : '（已停用）'}` : '未设置'
+})
+function activeRoleName(assigned) {
+  if (assigned?.enabled) return modelName(assigned)
+  const fallback = defaultModel.value
+  if (fallback?.enabled) return `${modelName(fallback)}（默认${assigned ? '，原指派已停用' : ''}）`
+  return assigned ? `${modelName(assigned)}（已停用，无可用回退）` : '未指派'
+}
+const analystName = computed(() => activeRoleName(analystModel.value))
+const designerName = computed(() => activeRoleName(designerModel.value))
 const enabledCount = computed(() => list.value.filter(m => m.enabled).length)
 const presetMissing = computed(() => !PRESETS.some(p => p.provider === form.value.provider))
 
@@ -95,7 +108,7 @@ onMounted(load)
         <div style="font-size:18px;font-weight:700;margin-top:4px">{{ enabledCount }} <span class="muted" style="font-size:14px">/ {{ list.length }}</span></div>
       </div>
     </div>
-    <div class="muted" style="font-size:12px;margin-top:10px">未单独指派分析角色时，沿用「默认」模型；设计角色需单独指派（建议用排版能力强的模型）。</div>
+    <div class="muted" style="font-size:12px;margin-top:10px">只有“已启用”模型才会被调用；角色指派停用或不可用时，仅回退到已启用的「默认」模型。</div>
   </div>
 
   <!-- 模型卡片网格 -->
@@ -126,10 +139,11 @@ onMounted(load)
         <span v-if="m.is_default" class="tag b">默认</span>
         <span v-if="m.is_analyst" class="tag b">🔍 分析A</span>
         <span v-if="m.is_designer" class="tag o">🎨 设计B</span>
+        <span v-if="!m.enabled" class="tag r">已停用·不会调用</span>
         <span v-if="m.status && m.status !== '未配置Key'" class="tag" :class="m.status === '正常' ? 'g' : (m.status === '连接失败' || m.status?.startsWith('失败') ? 'r' : 'm')">{{ m.status }}</span>
       </div>
       <div class="mcard-actions">
-        <button class="btn o sm" :disabled="testing === m.id" @click="test(m)">{{ testing === m.id ? '测试中…' : '测试' }}</button>
+        <button class="btn o sm" :disabled="testing === m.id || !m.enabled" :title="m.enabled ? '测试模型连接' : '请先启用模型再测试'" @click="test(m)">{{ testing === m.id ? '测试中…' : '测试' }}</button>
         <button class="btn o sm" :disabled="m.is_default" @click="setDefault(m.id)">{{ m.is_default ? '已默认' : '设默认' }}</button>
         <button class="btn o sm" :disabled="m.is_analyst" @click="setRole(m.id, 'analyst')">{{ m.is_analyst ? '✓ 分析A' : '设为分析A' }}</button>
         <button class="btn o sm" :disabled="m.is_designer" @click="setRole(m.id, 'designer')">{{ m.is_designer ? '✓ 设计B' : '设为设计B' }}</button>

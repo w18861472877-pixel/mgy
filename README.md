@@ -1,8 +1,8 @@
 # 财务经营分析系统
 
-> 安全基线（2026-07-14）：已启用 HttpOnly/SameSite 会话 Cookie、CSRF、服务端模块与 `data_scope` 鉴权、AI 会话与报告隔离、限流/日额度、持久化 HMAC 的 AI 风险审计，以及由 Windows DPAPI 密钥环保护的模型 API Key 静态加密。密钥环已迁移到受 ACL 保护的 `C:\ProgramData\FinanceApi\security-keys` 并在同级 `backups` 目录留有校验备份。缺少可验证组织维度的数据源对受限账号采用安全拒绝；部署到 HTTPS 环境时必须设置 `Security:Cookies:Secure=true`。
+> 安全基线（2026-07-28）：已启用 HttpOnly/SameSite 会话 Cookie、CSRF、服务端模块与 `data_scope` 鉴权、AI 会话与报告隔离、分钟级限流、用量审计、专用 AI 只读数据库角色和运行账号最小权限检查。内部部署不设置 AI 每日费用上限，仍受模型供应商账户额度约束。模型 API Key 使用受保护密钥环静态加密；部署到 HTTPS 环境时必须设置 `Security:Cookies:Secure=true`。
 
-汽车外饰件代工厂经营分析系统。当前版本 **v0.7.0**，18 个功能模块已接入真实 PostgreSQL 数据。
+汽车外饰件代工厂经营分析系统。当前版本 **v0.8.0**，18 个功能模块已接入真实 PostgreSQL 数据。
 
 ## 技术栈
 - 前端：Vue 3 + Vite + ECharts（`frontend/`，端口 5173）
@@ -76,4 +76,4 @@ cd frontend && npm install && npm run dev   # http://localhost:5173
 
 ## 已知与待办
 - 机加工时利用率偏低：半成品品号与单位工时表仅约 44% 能匹配（数据覆盖问题，非计算错误）
-- 已启用 HttpOnly 会话、CSRF、PBKDF2、服务端模块与数据范围鉴权、AI 限流/日额度/风险审计及会话与报告隔离；上云前仍需启用 HTTPS Secure Cookie、为生产等数据补充厂区维度、启用分布式限流，并把数据库备份同步到异机/对象存储
+- 已启用 HttpOnly 会话、CSRF、PBKDF2、服务端模块与数据范围鉴权、AI 分钟级限流/用量审计及会话与报告隔离；内部部署明确不设每日 AI 费用上限。上云前仍需启用 HTTPS Secure Cookie、为生产等数据补充厂区维度、启用分布式限流，并把数据库备份同步到异机/对象存储

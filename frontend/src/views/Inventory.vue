@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
-import { fmtMoney, fmtNum, fmtPct, getInventory, moneyUnit } from '../api'
+import { exportInventoryUncoveredDetails, fmtMoney, fmtNum, fmtPct, getInventory, moneyUnit } from '../api'
 
 const props = defineProps({
   period: { type: String, default: 'all' },
@@ -19,7 +19,12 @@ const staleWarehouseFilter = ref('all')
 const staleAgeFilter = ref('all')
 const stalePage = ref(1)
 const stalePageSize = ref(20)
+const agingView = ref('source')
+const uncoveredExporting = ref(false)
+const loading = ref(false)
 const tip = ref({ show: false, text: '', left: 0, top: 0 })
+let loadRequestId = 0
+let loadController = null
 const AGE_COLOR = ['#2f6fed', '#65a8ff', '#ffb15c', '#ef4d63', '#8b7cf6']
 const AGE_TYPES = ['原材料', '半成品', '成品']
 const STALE_PAGE_SIZES = [20, 50, 100]
@@ -65,7 +70,8 @@ function formatTurnoverDays(value) {
 }
 
 function agingForType(type) {
-  return data.value?.aging?.find((item) => item.type === type)?.buckets || []
+  const series = agingView.value === 'standard' ? data.value?.agingStandard : data.value?.aging
+  return series?.find((item) => item.type === type)?.buckets || []
 }
 
 function agingTotal(buckets) {
@@ -94,6 +100,54 @@ function unitLabel() {
   return moneyUnit(props.unit)
 }
 
+const inventoryCostComparison = computed(() => data.value?.comparison?.current?.costComparison || null)
+const agingCostComparison = computed(() => data.value?.agingCostComparison || null)
+
+function coverageText(value) {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return '--'
+  return fmtPct(num)
+}
+
+function standardAmountText(value) {
+  return value == null ? '--' : `${money(value)}${unitLabel()}`
+}
+
+function differenceText(value) {
+  if (value == null) return '--'
+  const num = Number(value)
+  const sign = num > 0 ? '+' : ''
+  return `${sign}${money(num)}${unitLabel()}`
+}
+
+function differenceClass(value) {
+  if (value == null || Number(value) === 0) return 'm'
+  return Number(value) > 0 ? 'u' : 'd'
+}
+
+function pendingText(row) {
+  const items = []
+  if (Number(row?.missingMappingRows || 0) > 0) items.push(`缺映射 ${row.missingMappingRows}`)
+  if (Number(row?.missingCostRows || 0) > 0) items.push(`缺成本 ${row.missingCostRows}`)
+  if (Number(row?.ambiguousCostRows || 0) > 0) items.push(`成本歧义 ${row.ambiguousCostRows}`)
+  return items.length ? items.join(' · ') : '无'
+}
+
+function agingTypeComparison(type) {
+  return agingCostComparison.value?.categories?.find((item) => item.type === type) || null
+}
+
+function hasStandardAging(type) {
+  const row = agingTypeComparison(type)
+  return Number(row?.matchedRows || 0) > 0 || Number(row?.totalRows || 0) === 0
+}
+
+function costStatusClass(status) {
+  if (status === '已匹配' || status === '原材料沿用来源成本') return 'ok'
+  if (status === '缺少映射' || status === '缺少成本' || status === '成本歧义') return 'warn'
+  return 'muted'
+}
+
 function showTip(event, text) {
   const rect = event.currentTarget.getBoundingClientRect()
   const width = Math.min(520, window.innerWidth - 32)
@@ -104,6 +158,41 @@ function showTip(event, text) {
 
 function hideTip() {
   tip.value = { ...tip.value, show: false }
+}
+
+function safeFilePart(value, fallback) {
+  const text = !value || value === 'all' ? fallback : String(value)
+  return text.replace(/[\\/:*?"<>|]+/g, '_')
+}
+
+async function exportUncoveredDetails() {
+  if (uncoveredExporting.value || inventoryCostComparison.value?.fullCoverage) return
+  uncoveredExporting.value = true
+  error.value = ''
+  try {
+    const response = await exportInventoryUncoveredDetails(props.period, props.warehouse)
+    const url = URL.createObjectURL(response.data)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `库存标准成本未覆盖明细_${safeFilePart(data.value?.period || props.period, '最近期间')}_${safeFilePart(props.warehouse, '全部仓库')}.csv`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 0)
+  } catch (e) {
+    let message = e?.message || '未知错误'
+    if (e?.response?.data instanceof Blob) {
+      try {
+        const payload = JSON.parse(await e.response.data.text())
+        message = payload.detail || payload.message || message
+      } catch { /* 保留请求错误信息 */ }
+    } else {
+      message = e?.response?.data?.detail || e?.response?.data?.message || message
+    }
+    error.value = '未覆盖明细导出失败：' + message
+  } finally {
+    uncoveredExporting.value = false
+  }
 }
 
 function inventoryTurnoverTip(type) {
@@ -220,14 +309,24 @@ const staleRows = computed(() => {
       }
       const amount = staleAgeFilter.value === 'all' ? Number(row.amt || 0) : amountMap[staleAgeFilter.value]
       const qty = staleAgeFilter.value === 'all' ? Number(row.qty || 0) : qtyMap[staleAgeFilter.value]
+      const standardAmountMap = {
+        '30': row.standardB30,
+        '30-90': row.standardB3090,
+        '90-180': row.standardB90180,
+        '180-360': row.standardB180360,
+        '360+': row.standardB360
+      }
+      const standardAmount = staleAgeFilter.value === 'all' ? row.standardAmt : standardAmountMap[staleAgeFilter.value]
       return {
         ...row,
         displayAge: option?.label || '全部区间',
         displayQty: qty,
-        displayAmt: amount
+        displayAmt: amount,
+        displayStandardAmt: standardAmount == null ? null : Number(standardAmount),
+        displayDifference: standardAmount == null ? null : Number(standardAmount) - amount
       }
     })
-    .filter((row) => row.displayAmt > 0)
+    .filter((row) => row.displayAmt > 0 || Number(row.displayStandardAmt || 0) > 0)
     .sort((a, b) => b.displayAmt - a.displayAmt)
 })
 
@@ -251,13 +350,13 @@ function nextStalePage() {
 
 function render() {
   if (!data.value) return
-  data.value.aging
-    .filter((item) => item.type !== '其他')
-    .forEach((item) => {
-      const el = els.value[item.type]
+  AGE_TYPES
+    .forEach((type) => {
+      const el = els.value[type]
       if (!el) return
-      const chart = charts[item.type] || echarts.init(el)
-      charts[item.type] = chart
+      const chart = charts[type] || echarts.init(el)
+      charts[type] = chart
+      const buckets = agingForType(type)
       chart.setOption({
         tooltip: {
           trigger: 'item',
@@ -271,9 +370,9 @@ function render() {
           center: ['50%', '42%'],
           itemStyle: { borderRadius: 4, borderColor: '#fff', borderWidth: 2 },
           label: { show: false },
-          data: item.buckets.map((bucket) => ({ name: bucket.name, value: Math.round(bucket.value) }))
+          data: buckets.map((bucket) => ({ name: bucket.name, value: Math.round(bucket.value) }))
         }]
-      })
+      }, true)
     })
 }
 
@@ -282,18 +381,31 @@ function onResize() {
 }
 
 async function load() {
+  const requestId = ++loadRequestId
+  loadController?.abort()
+  loadController = new AbortController()
+  loading.value = true
   error.value = ''
   try {
-    data.value = await getInventory(props.period, props.warehouse)
+    const result = await getInventory(props.period, props.warehouse, loadController.signal)
+    if (requestId !== loadRequestId) return
+    data.value = result
     await nextTick()
     render()
   } catch (e) {
-    error.value = '加载失败：' + (e?.response?.data?.detail || e.message)
+    if (requestId === loadRequestId && e?.code !== 'ERR_CANCELED' && e?.name !== 'CanceledError')
+      error.value = '加载失败：' + (e?.response?.data?.detail || e.message)
+  } finally {
+    if (requestId === loadRequestId) loading.value = false
   }
 }
 
 watch(() => [props.period, props.warehouse], load)
 watch(() => props.unit, render)
+watch(agingView, async () => {
+  await nextTick()
+  render()
+})
 watch(() => [staleTypeFilter.value, staleWarehouseFilter.value, staleAgeFilter.value, stalePageSize.value, data.value], () => {
   stalePage.value = 1
 })
@@ -307,6 +419,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  loadRequestId++
+  loadController?.abort()
   window.removeEventListener('resize', onResize)
   Object.values(charts).forEach((chart) => chart.dispose())
 })
@@ -314,6 +428,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div v-if="error" class="err">{{ error }}</div>
+  <div v-if="loading && data" class="inventory-refreshing">正在切换库存期间…</div>
 
   <template v-if="data">
     <div class="kpis">
@@ -350,6 +465,105 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div v-if="inventoryCostComparison" class="card cost-compare-card">
+      <div class="cost-compare-head">
+        <div>
+          <div class="card-head">
+            <h3>进销存成本口径对比</h3>
+            <span
+              class="source-tip source-tip-managed"
+              tabindex="0"
+              @mouseenter="showTip($event, inventoryCostComparison.basis)"
+              @mouseleave="hideTip"
+              @focus="showTip($event, inventoryCostComparison.basis)"
+              @blur="hideTip"
+            >i</span>
+          </div>
+          <div class="hint">只重算金额，不覆盖进销存原始数据 · 期间：{{ data.period || '--' }}</div>
+        </div>
+        <span class="coverage-chip" :class="inventoryCostComparison.fullCoverage ? 'ok' : 'warn'">
+          成品/半成品覆盖率 {{ coverageText(inventoryCostComparison.producedCoverage) }}
+        </span>
+      </div>
+
+      <div class="cost-summary-grid">
+        <div class="cost-summary-item">
+          <span>当前来源总额</span>
+          <strong>{{ money(inventoryCostComparison.sourceTotal) }}<small>{{ unitLabel() }}</small></strong>
+        </div>
+        <div class="cost-summary-item">
+          <span>{{ inventoryCostComparison.fullCoverage ? '标准成本总额' : '标准成本金额（已覆盖）' }}</span>
+          <strong>{{ money(inventoryCostComparison.standardCoveredAmount) }}<small>{{ unitLabel() }}</small></strong>
+        </div>
+        <div class="cost-summary-item">
+          <span>可比来源金额</span>
+          <strong>{{ money(inventoryCostComparison.comparableSourceAmount) }}<small>{{ unitLabel() }}</small></strong>
+        </div>
+        <div class="cost-summary-item">
+          <span>可比差额</span>
+          <strong :class="differenceClass(inventoryCostComparison.difference)">
+            {{ differenceText(inventoryCostComparison.difference) }}
+          </strong>
+        </div>
+      </div>
+
+      <div v-if="!inventoryCostComparison.fullCoverage" class="cost-warning">
+        <div class="cost-warning-copy">
+          未覆盖的来源金额为 {{ money(inventoryCostComparison.unpricedSourceAmount) }}{{ unitLabel() }}；
+          缺映射 {{ inventoryCostComparison.missingMappingRows }} 行，缺成本 {{ inventoryCostComparison.missingCostRows }} 行
+          <template v-if="inventoryCostComparison.ambiguousCostRows">，成本歧义 {{ inventoryCostComparison.ambiguousCostRows }} 行</template>。
+          未覆盖记录不会按 0 成本计入标准成本总额。
+        </div>
+        <button class="btn o sm cost-export-btn" type="button" :disabled="uncoveredExporting" @click="exportUncoveredDetails">
+          {{ uncoveredExporting ? '正在导出...' : '导出未覆盖明细' }}
+        </button>
+      </div>
+
+      <div class="cost-table-wrap">
+        <table class="cost-compare-table">
+          <thead>
+            <tr>
+              <th>存货类型</th>
+              <th>当前来源金额({{ unitLabel() }})</th>
+              <th>可比来源金额({{ unitLabel() }})</th>
+              <th>标准成本金额({{ unitLabel() }})</th>
+              <th>可比差额({{ unitLabel() }})</th>
+              <th>覆盖率</th>
+              <th>待维护</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in inventoryCostComparison.categories" :key="row.type">
+              <td><strong>{{ row.type }}</strong></td>
+              <td>{{ money(row.sourceAmount) }}</td>
+              <td>{{ money(row.comparableSourceAmount) }}</td>
+              <td>{{ row.standardAmount == null ? '--' : money(row.standardAmount) }}</td>
+              <td :class="differenceClass(row.difference)">{{ row.difference == null ? '--' : differenceText(row.difference).replace(unitLabel(), '') }}</td>
+              <td>
+                <span class="coverage-chip mini" :class="row.fullCoverage ? 'ok' : 'warn'">{{ coverageText(row.coverage) }}</span>
+              </td>
+              <td>{{ pendingText(row) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="aging-toolbar">
+      <div>
+        <h3>库龄成本对比</h3>
+        <div class="hint">
+          当前来源 {{ money(agingCostComparison?.sourceTotal || 0) }}{{ unitLabel() }} ·
+          标准成本已覆盖 {{ money(agingCostComparison?.standardCoveredAmount || 0) }}{{ unitLabel() }} ·
+          成品/半成品覆盖率 {{ coverageText(agingCostComparison?.producedCoverage) }}
+        </div>
+      </div>
+      <div class="cost-view-switch" role="group" aria-label="库龄图金额口径">
+        <button type="button" :class="{ active: agingView === 'source' }" @click="agingView = 'source'">当前金额</button>
+        <button type="button" :class="{ active: agingView === 'standard' }" @click="agingView = 'standard'">标准成本（已覆盖）</button>
+      </div>
+    </div>
+
     <div class="row c3">
       <div v-for="type in AGE_TYPES" :key="type" class="card">
         <div class="card-head">
@@ -357,9 +571,21 @@ onBeforeUnmount(() => {
           <span class="source-tip source-tip-managed" @mouseenter="showTip($event, '来源表：fact_inventory_aging')" @mouseleave="hideTip" @focus="showTip($event, '来源表：fact_inventory_aging')" @blur="hideTip">i</span>
         </div>
         <div class="hint">
-          按账龄分段金额 · 期间：{{ data.agingLegacy ? '历史未标日期' : (data.agingPeriod || '无匹配快照') }}
+          按账龄分段金额 · {{ agingView === 'standard' ? '标准成本（已覆盖）' : '当前来源金额' }} ·
+          期间：{{ data.agingLegacy ? '历史未标日期' : (data.agingPeriod || '无匹配快照') }}
         </div>
-        <div class="chart sm" :ref="(el) => (els[type] = el)"></div>
+        <div class="aging-coverage-line">
+          覆盖 {{ agingTypeComparison(type)?.matchedRows || 0 }}/{{ agingTypeComparison(type)?.totalRows || 0 }} 行
+          <span v-if="agingTypeComparison(type)?.unpricedSourceAmount">
+            · 未覆盖 {{ money(agingTypeComparison(type).unpricedSourceAmount) }}{{ unitLabel() }}
+          </span>
+        </div>
+        <div class="chart-shell">
+          <div class="chart sm" :ref="(el) => (els[type] = el)"></div>
+          <div v-if="agingView === 'standard' && !hasStandardAging(type)" class="chart-empty">
+            暂无可用标准成本，请先补充映射或成本
+          </div>
+        </div>
         <div class="age-breakdown">
           <div v-for="(bucket, index) in agingForType(type)" :key="bucket.name" class="age-breakdown-row">
             <span class="age-breakdown-name">
@@ -409,7 +635,10 @@ onBeforeUnmount(() => {
             <th>仓库</th>
             <th>库龄区间</th>
             <th>数量</th>
-            <th>库存金额({{ unitLabel() }})</th>
+            <th>当前金额({{ unitLabel() }})</th>
+            <th>标准成本金额({{ unitLabel() }})</th>
+            <th>差额({{ unitLabel() }})</th>
+            <th>成本匹配状态</th>
           </tr>
         </thead>
         <tbody>
@@ -421,9 +650,14 @@ onBeforeUnmount(() => {
             <td>{{ row.displayAge }}</td>
             <td>{{ fmtNum(row.displayQty, 2) }}</td>
             <td class="age-amount">{{ money(row.displayAmt) }}</td>
+            <td class="age-amount">{{ row.displayStandardAmt == null ? '--' : money(row.displayStandardAmt) }}</td>
+            <td :class="differenceClass(row.displayDifference)">{{ row.displayDifference == null ? '--' : money(row.displayDifference) }}</td>
+            <td>
+              <span class="cost-status" :class="costStatusClass(row.costStatus)">{{ row.costStatus || '--' }}</span>
+            </td>
           </tr>
           <tr v-if="!staleRows.length">
-            <td colspan="7" class="muted" style="text-align: center">当前筛选下暂无库龄明细</td>
+            <td colspan="10" class="muted" style="text-align: center">当前筛选下暂无库龄明细</td>
           </tr>
         </tbody>
       </table>
@@ -455,10 +689,41 @@ onBeforeUnmount(() => {
     </Teleport>
   </template>
 
-  <div v-else class="loading">正在加载...</div>
+  <div v-else class="loading">正在加载库存数据...</div>
 </template>
 
 <style scoped>
+.inventory-refreshing{position:sticky;top:8px;z-index:8;width:max-content;margin:0 auto -31px;padding:7px 13px;border:1px solid #b9d1ff;border-radius:999px;background:rgba(239,246,255,.96);box-shadow:0 5px 16px rgba(47,111,237,.12);color:#2f6fed;font-size:12px;font-weight:800}
+.cost-compare-card{margin-bottom:16px;overflow:hidden}
+.cost-compare-head,.aging-toolbar{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.cost-summary-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:16px 0}
+.cost-summary-item{display:flex;flex-direction:column;gap:7px;padding:13px 14px;border:1px solid #e4edf8;border-radius:12px;background:#f8fbff}
+.cost-summary-item span{font-size:12px;color:#74859f;font-weight:700}
+.cost-summary-item strong{font-size:19px;color:#182b47;line-height:1.2}
+.cost-summary-item strong small{margin-left:3px;font-size:11px;color:#74859f}
+.cost-summary-item strong.u,.cost-compare-table .u{color:#16845b}
+.cost-summary-item strong.d,.cost-compare-table .d{color:#d64658}
+.coverage-chip{display:inline-flex;align-items:center;justify-content:center;min-height:28px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:800;white-space:nowrap}
+.coverage-chip.ok{background:#e8f7f0;color:#16845b}
+.coverage-chip.warn{background:#fff3db;color:#a96900}
+.coverage-chip.mini{min-height:24px;padding:2px 8px}
+.cost-warning{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:14px;padding:10px 12px;border:1px solid #f2d296;border-radius:10px;background:#fff9ed;color:#8c5b08;font-size:12px;line-height:1.65}
+.cost-warning-copy{min-width:0;flex:1}
+.cost-export-btn{flex-shrink:0;border-color:#dba94e;color:#8c5b08;background:#fff}
+.cost-table-wrap{overflow-x:auto}
+.cost-compare-table{min-width:880px}
+.aging-toolbar{margin:8px 0 12px;padding:14px 16px;border:1px solid #e4edf8;border-radius:12px;background:#fff}
+.aging-toolbar h3{margin:0 0 5px;color:#182b47;font-size:15px}
+.cost-view-switch{display:inline-flex;padding:3px;border:1px solid #dce7f5;border-radius:10px;background:#f4f8fd}
+.cost-view-switch button{border:0;border-radius:7px;background:transparent;color:#617793;padding:8px 12px;font-size:12px;font-weight:800;cursor:pointer;white-space:nowrap}
+.cost-view-switch button.active{background:#2f6fed;color:#fff;box-shadow:0 3px 9px rgba(47,111,237,.2)}
+.aging-coverage-line{min-height:18px;margin-top:7px;color:#74859f;font-size:11px}
+.chart-shell{position:relative}
+.chart-empty{position:absolute;inset:18px 10px 34px;display:flex;align-items:center;justify-content:center;padding:16px;border-radius:10px;background:rgba(248,251,255,.94);color:#8b99ac;font-size:12px;text-align:center;z-index:2}
+.cost-status{display:inline-flex;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:800;white-space:nowrap}
+.cost-status.ok{background:#e8f7f0;color:#16845b}
+.cost-status.warn{background:#fff3db;color:#a96900}
+.cost-status.muted{background:#eef2f7;color:#74859f}
 .age-breakdown{display:flex;flex-direction:column;gap:8px;margin-top:12px;padding-top:12px;border-top:1px dashed #e5edf8}
 .age-breakdown-row{display:grid;grid-template-columns:minmax(92px,1fr) auto 52px;align-items:center;gap:10px;font-size:12px;color:#617793}
 .age-breakdown-name{display:flex;align-items:center;gap:7px;min-width:0;white-space:nowrap}
@@ -478,11 +743,19 @@ onBeforeUnmount(() => {
 .source-tip-managed::before,.source-tip-managed::after{display:none}
 .source-tip-float{position:fixed;z-index:9999;max-width:min(520px,calc(100vw - 32px));transform:translateY(-100%);padding:10px 12px;border-radius:9px;background:rgba(27,37,56,.97);color:#fff;font-size:12px;line-height:1.6;white-space:normal;word-break:break-word;box-shadow:0 12px 28px rgba(20,28,48,.22);pointer-events:none}
 @media (max-width: 900px){
+  .cost-compare-head,.aging-toolbar{flex-direction:column}
+  .cost-summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .cost-view-switch{width:100%}
+  .cost-view-switch button{flex:1}
   .stale-table-head{flex-direction:column}
   .stale-filters{width:100%;justify-content:flex-start}
   .stale-filters label{width:100%}
   .stale-sel{width:100%}
   .stale-pager{align-items:flex-start;flex-direction:column}
   .stale-page-controls{justify-content:flex-start}
+  .cost-warning{align-items:flex-start;flex-direction:column}
+}
+@media (max-width: 560px){
+  .cost-summary-grid{grid-template-columns:1fr}
 }
 </style>

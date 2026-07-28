@@ -90,6 +90,12 @@ public sealed class DataScopeGuard
                     return;
                 }
 
+                if (path.StartsWithSegments("/api/ai"))
+                {
+                    await next();
+                    return;
+                }
+
                 if (IsCompanyScopedEndpoint(path))
                 {
                     var requested = context.Request.Query["company"].FirstOrDefault();
@@ -110,7 +116,6 @@ public sealed class DataScopeGuard
                     || path == "/api/inventory2"
                     || path.StartsWithSegments("/api/production")
                     || path.StartsWithSegments("/api/outsourcing-payment")
-                    || path.StartsWithSegments("/api/ai")
                     || path == "/api/budget"
                     || IsLegacyBudgetStatusEndpoint(path))
                 {
@@ -124,6 +129,12 @@ public sealed class DataScopeGuard
 
             if (policy.Kind == DataScopeKind.Site)
             {
+                if (path.StartsWithSegments("/api/ai"))
+                {
+                    await next();
+                    return;
+                }
+
                 if (path.StartsWithSegments("/api/outsourcing-payment"))
                 {
                     await next();

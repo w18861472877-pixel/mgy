@@ -9,12 +9,17 @@ const chartEl = ref(null); let chart
 const money = (v) => fmtMoney(v, props.unit)
 const unitLabel = () => moneyUnit(props.unit)
 const chartValue = (v) => +(Number(v || 0) / moneyScale(props.unit)).toFixed(props.unit === 'yuan' ? 0 : 2)
+const hasBreakevenRevenue = (v = d.value) => v?.breakevenRev != null && v?.safetyMargin != null
+const hasBreakevenPoint = (v = d.value) => hasBreakevenRevenue(v) && v?.breakevenQty != null
 
 function render() {
   if (!d.value) return
   const v = d.value
-  const maxQty = Math.max(v.breakevenQty * 1.8, v.qty * 1.5, 100)
-  const xs = [0, v.breakevenQty * 0.5, v.breakevenQty, v.qty, maxQty].map(x => Math.round(x)).sort((a, b) => a - b)
+  const showBreakevenPoint = hasBreakevenPoint(v)
+  const maxQty = Math.max(showBreakevenPoint ? v.breakevenQty * 1.8 : 0, v.qty * 1.5, 100)
+  const points = [0, v.qty, maxQty]
+  if (showBreakevenPoint) points.push(v.breakevenQty * 0.5, v.breakevenQty)
+  const xs = [...new Set(points.map(x => Math.max(0, Math.round(x))))].sort((a, b) => a - b)
   chart = chart || echarts.init(chartEl.value)
   chart.setOption({
     tooltip: { trigger: 'axis', valueFormatter: x => fmtNum(x, props.unit === 'yuan' ? 0 : 1) + unitLabel() },
@@ -25,7 +30,7 @@ function render() {
       { name: '销售收入', type: 'line', symbol: 'none', lineStyle: { width: 3, color: '#2f6fed' }, itemStyle: { color: '#2f6fed' }, data: xs.map(x => chartValue(x * v.unitPrice)) },
       { name: '总成本', type: 'line', symbol: 'none', lineStyle: { width: 3, color: '#dc2626' }, itemStyle: { color: '#dc2626' }, data: xs.map(x => chartValue(v.fixedCost + x * v.unitVar)) },
       { name: '固定成本', type: 'line', symbol: 'none', lineStyle: { width: 2, type: 'dashed', color: '#9aa6bd' }, data: xs.map(() => chartValue(v.fixedCost)) },
-      { name: '保本点', type: 'scatter', symbolSize: 12, itemStyle: { color: '#e8843c' }, data: [[String(Math.round(v.breakevenQty)), chartValue(v.breakevenRev)]], markLine: { silent: true, lineStyle: { color: '#e8843c', type: 'dotted' }, data: [{ xAxis: String(Math.round(v.breakevenQty)) }] } },
+      ...(showBreakevenPoint ? [{ name: '保本点', type: 'scatter', symbolSize: 12, itemStyle: { color: '#e8843c' }, data: [[String(Math.round(v.breakevenQty)), chartValue(v.breakevenRev)]], markLine: { silent: true, lineStyle: { color: '#e8843c', type: 'dotted' }, data: [{ xAxis: String(Math.round(v.breakevenQty)) }] } }] : []),
     ]
   })
 }
@@ -50,12 +55,12 @@ watch(() => props.unit, render)
       <div class="kpi"><div class="lab">营业收入</div><div class="val">{{ money(d.revenue) }}<small>{{ unitLabel() }}</small></div><div class="sub">当前筛选口径</div></div>
       <div class="kpi"><div class="lab">变动成本</div><div class="val">{{ money(d.varCost) }}<small>{{ unitLabel() }}</small></div><div class="sub">销售四项成本 + 变动费用</div></div>
       <div class="kpi"><div class="lab">边际贡献率</div><div class="val">{{ fmtPct(d.cmRatio) }}</div><div class="sub">(收入−变动成本)/收入</div></div>
-      <div class="kpi"><div class="lab">保本收入</div><div class="val">{{ money(d.breakevenRev) }}<small>{{ unitLabel() }}</small></div><div class="sub">固定成本/边际贡献率</div></div>
-      <div class="kpi"><div class="lab">安全边际率</div><div class="val">{{ fmtPct(d.safetyMargin) }}</div>
-        <span class="chip" :class="d.safetyMargin >= 0 ? 'u' : 'd'">{{ d.safetyMargin >= 0 ? '安全' : '低于保本' }}</span></div>
+      <div class="kpi"><div class="lab">保本收入</div><div class="val">{{ d.breakevenRev == null ? '--' : money(d.breakevenRev) }}<small v-if="d.breakevenRev != null">{{ unitLabel() }}</small></div><div class="sub">{{ d.breakevenRev == null ? '当前成本结构下无法保本' : '固定成本/边际贡献率' }}</div></div>
+      <div class="kpi"><div class="lab">安全边际率</div><div class="val">{{ d.safetyMargin == null ? '--' : fmtPct(d.safetyMargin) }}</div>
+        <span class="chip" :class="hasBreakevenRevenue() && d.safetyMargin >= 0 ? 'u' : 'd'">{{ !hasBreakevenRevenue() ? '无法保本' : (d.safetyMargin >= 0 ? '安全' : '低于保本') }}</span></div>
       <div class="kpi"><div class="lab">单位边际贡献</div><div class="val">{{ fmtNum(d.unitCm, 1) }}<small>元</small></div></div>
-      <div class="kpi"><div class="lab">固定成本</div><div class="val">{{ money(d.fixedCost) }}<small>{{ unitLabel() }}</small></div><div class="sub">固定成本 + 固定费用</div></div>
-      <div class="kpi"><div class="lab">保本销量</div><div class="val">{{ fmtNum(d.breakevenQty) }}<small>件</small></div></div>
+      <div class="kpi"><div class="lab">固定成本</div><div class="val">{{ money(d.fixedCost) }}<small>{{ unitLabel() }}</small></div><div class="sub">按费用结构表归集固定成本 + 固定费用</div></div>
+      <div class="kpi"><div class="lab">保本销量</div><div class="val">{{ d.breakevenQty == null ? '--' : fmtNum(d.breakevenQty) }}<small v-if="d.breakevenQty != null">件</small></div></div>
     </div>
     <div class="row c21">
       <div class="card"><h3>CVP 本量利模型</h3><div class="hint">收入线 / 总成本线 / 固定成本线 · 交点为保本点</div><div class="chart lg" ref="chartEl"></div></div>

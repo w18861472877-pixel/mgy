@@ -23,6 +23,7 @@ if (-not (Test-Path -LiteralPath $dotnet)) {
 }
 $backendProject = Join-Path $backend "FinanceApi.csproj"
 $backendDll = Join-Path $backend "bin\Debug\net10.0\FinanceApi.dll"
+$databasePasswordFile = "C:\ProgramData\FinanceApi\database-password.dpapi"
 
 $node = $null
 $nodeVersionRoots = @(
@@ -208,6 +209,7 @@ try {
     Require-Path (Join-Path $pgData "PG_VERSION") "PostgreSQL 数据目录"
     Require-Path $dotnet ".NET 运行程序"
     Require-Path $backendProject "后端项目"
+    Require-Path $databasePasswordFile "受 Windows 保护的数据库连接密钥"
     Require-Path $node "Node.js 运行程序"
     Require-Path $proxyScript "AI 转发脚本"
     Require-Path $viteScript "前端 Vite 程序"

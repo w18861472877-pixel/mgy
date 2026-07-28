@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { aiStream } from '../api'
 import { renderMd } from '../md'
 import pandaAnalyze from '../assets/panda/panda-analyze.png'
@@ -13,23 +13,31 @@ const props = defineProps({
 })
 
 const STORAGE_KEY = 'finance-panda-assistant-position-v1'
+const PANEL_STORAGE_KEY = 'finance-panda-assistant-panel-position-v1'
 const HINT_KEY = 'finance-panda-assistant-hint-seen-v1'
 const poses = [pandaWave, pandaAnalyze, pandaCelebrate]
 const petEl = ref(null)
+const panelEl = ref(null)
 const chatEl = ref(null)
 const questionInput = ref(null)
 const position = ref({ x: 0, y: 0 })
+const panelPosition = ref({ x: 24, y: 24 })
 const poseIndex = ref(0)
 const panelOpen = ref(false)
+const panelPositioned = ref(false)
 const dragging = ref(false)
 const moved = ref(false)
+const panelDragging = ref(false)
+const panelMoved = ref(false)
 const busy = ref(false)
 const stopping = ref(false)
 const error = ref('')
 const question = ref('')
 const messages = ref([])
+const conversationId = ref(null)
 const showHint = ref(true)
 let dragStart = null
+let panelDragStart = null
 let requestController = null
 let poseTimer = null
 let celebrateTimer = null
@@ -44,7 +52,15 @@ const periodLabel = computed(() => {
   return values.length ? `已选 ${values.length} 个期间` : '全部期间'
 })
 const companyLabel = computed(() => props.company === 'all' ? '全部公司' : props.company)
+const currentPageGreeting = computed(() =>
+  `你好，我是熊猫经营助手。你现在位于“${props.pageName}”，可以问我经营表现、利润变化、费用异常、SKU盈利、生产成本或改善建议。`
+)
 const petStyle = computed(() => ({ left: `${position.value.x}px`, top: `${position.value.y}px` }))
+const panelStyle = computed(() => ({
+  left: `${panelPosition.value.x}px`,
+  top: `${panelPosition.value.y}px`,
+  visibility: panelPositioned.value ? 'visible' : 'hidden'
+}))
 
 function clampPosition(next) {
   const width = petEl.value?.offsetWidth || 116
@@ -65,6 +81,32 @@ function restorePosition() {
   position.value = clampPosition(saved && Number.isFinite(Number(saved.x)) && Number.isFinite(Number(saved.y))
     ? saved
     : { x: window.innerWidth - 148, y: window.innerHeight - 166 })
+}
+
+function clampPanelPosition(next) {
+  const margin = window.innerWidth <= 640 ? 10 : 12
+  const width = panelEl.value?.offsetWidth || Math.min(440, window.innerWidth - margin * 2)
+  const height = panelEl.value?.offsetHeight || Math.min(680, window.innerHeight - margin * 2)
+  const x = Number(next?.x)
+  const y = Number(next?.y)
+  return {
+    x: Math.min(Math.max(margin, Number.isFinite(x) ? x : margin), Math.max(margin, window.innerWidth - width - margin)),
+    y: Math.min(Math.max(margin, Number.isFinite(y) ? y : margin), Math.max(margin, window.innerHeight - height - margin))
+  }
+}
+
+function savePanelPosition() {
+  try { localStorage.setItem(PANEL_STORAGE_KEY, JSON.stringify(panelPosition.value)) } catch { /* storage may be unavailable */ }
+}
+
+function restorePanelPosition() {
+  let saved = null
+  try { saved = JSON.parse(localStorage.getItem(PANEL_STORAGE_KEY) || 'null') } catch { saved = null }
+  const width = panelEl.value?.offsetWidth || Math.min(440, window.innerWidth - 24)
+  const height = panelEl.value?.offsetHeight || Math.min(680, window.innerHeight - 24)
+  panelPosition.value = clampPanelPosition(saved && Number.isFinite(Number(saved.x)) && Number.isFinite(Number(saved.y))
+    ? saved
+    : { x: window.innerWidth - width - 24, y: window.innerHeight - height - 24 })
 }
 
 function startDrag(event) {
@@ -98,11 +140,44 @@ function finishDrag(event, cancelled = false) {
   else if (!cancelled) togglePanel()
 }
 
+function startPanelDrag(event) {
+  if (event.button !== undefined && event.button !== 0) return
+  if (event.target instanceof Element && event.target.closest('button, input, textarea, select, a')) return
+  panelDragging.value = true
+  panelMoved.value = false
+  panelDragStart = {
+    pointerX: event.clientX,
+    pointerY: event.clientY,
+    x: panelPosition.value.x,
+    y: panelPosition.value.y
+  }
+  event.currentTarget.setPointerCapture?.(event.pointerId)
+  event.preventDefault()
+}
+
+function movePanelDrag(event) {
+  if (!panelDragging.value || !panelDragStart) return
+  const dx = event.clientX - panelDragStart.pointerX
+  const dy = event.clientY - panelDragStart.pointerY
+  if (Math.abs(dx) + Math.abs(dy) > 4) panelMoved.value = true
+  panelPosition.value = clampPanelPosition({ x: panelDragStart.x + dx, y: panelDragStart.y + dy })
+  event.preventDefault()
+}
+
+function finishPanelDrag(event) {
+  if (!panelDragging.value) return
+  panelDragging.value = false
+  panelDragStart = null
+  event.currentTarget.releasePointerCapture?.(event.pointerId)
+  if (panelMoved.value) savePanelPosition()
+}
+
 function initializeConversation() {
   if (messages.value.length) return
   messages.value = [{
     role: 'assistant',
-    text: `你好，我是熊猫经营助手。你现在位于“${props.pageName}”，可以问我经营表现、利润变化、费用异常、SKU盈利、生产成本或改善建议。`
+    text: currentPageGreeting.value,
+    isGreeting: true
   }]
 }
 
@@ -111,7 +186,11 @@ async function togglePanel() {
   try { localStorage.setItem(HINT_KEY, '1') } catch { /* storage may be unavailable */ }
   panelOpen.value = !panelOpen.value
   if (!panelOpen.value) return
+  panelPositioned.value = false
   initializeConversation()
+  await nextTick()
+  restorePanelPosition()
+  panelPositioned.value = true
   await scrollChat()
   questionInput.value?.focus()
 }
@@ -155,10 +234,13 @@ async function askAssistant() {
   question.value = ''
   const answer = messages.value[messages.value.push({ role: 'assistant', text: '', model: '', streaming: true }) - 1]
   await scrollChat()
-  const scopedQuestion = `当前页面：${props.pageName}。用户问题：${userQuestion}`
   try {
-    await aiStream(scopedQuestion, props.period, props.company, null, {
-      onMeta: (meta) => { answer.model = meta.model || '' },
+    await aiStream(userQuestion, props.period, props.company, conversationId.value, {
+      sourcePage: props.pageName,
+      onMeta: (meta) => {
+        answer.model = meta.model || ''
+        if (meta.conversationId) conversationId.value = Number(meta.conversationId)
+      },
       onDelta: async (text) => {
         answer.text += text
         await scrollChat()
@@ -180,6 +262,11 @@ async function askAssistant() {
     answer.streaming = false
     busy.value = false
     stopping.value = false
+    if (conversationId.value) {
+      window.dispatchEvent(new CustomEvent('finance-ai-conversations-changed', {
+        detail: { conversationId: conversationId.value, source: 'panda' }
+      }))
+    }
     await scrollChat()
   }
 }
@@ -193,6 +280,10 @@ function askPreset(value) {
 function onResize() {
   position.value = clampPosition(position.value)
   savePosition()
+  if (panelOpen.value && panelPositioned.value) {
+    panelPosition.value = clampPanelPosition(panelPosition.value)
+    savePanelPosition()
+  }
 }
 
 function onKeydown(event) {
@@ -218,6 +309,11 @@ onBeforeUnmount(() => {
   window.clearTimeout(hintTimer)
   window.removeEventListener('resize', onResize)
   window.removeEventListener('keydown', onKeydown)
+})
+
+watch(() => props.pageName, () => {
+  const greeting = messages.value.find(message => message.isGreeting)
+  if (greeting) greeting.text = currentPageGreeting.value
 })
 </script>
 
@@ -251,8 +347,24 @@ onBeforeUnmount(() => {
       </div>
 
       <Transition name="panda-panel">
-        <section v-if="panelOpen" class="panda-panel" role="dialog" aria-modal="false" aria-label="熊猫经营助手提问框">
-          <header class="panda-panel-head">
+        <section
+          v-if="panelOpen"
+          ref="panelEl"
+          class="panda-panel"
+          :class="{ dragging: panelDragging }"
+          :style="panelStyle"
+          role="dialog"
+          aria-modal="false"
+          aria-label="熊猫经营助手提问框"
+        >
+          <header
+            class="panda-panel-head"
+            title="按住标题栏拖动对话框"
+            @pointerdown="startPanelDrag"
+            @pointermove="movePanelDrag"
+            @pointerup="finishPanelDrag"
+            @pointercancel="finishPanelDrag"
+          >
             <div class="panda-panel-identity">
               <img :src="pandaWave" alt="" />
               <div>
@@ -262,6 +374,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="panda-panel-actions">
               <span v-if="busy" class="panda-status">{{ stopping ? '正在停止…' : '正在分析…' }}</span>
+              <span class="panda-drag-grip" aria-hidden="true">⠿</span>
               <button type="button" class="panda-close" aria-label="关闭提问框" @click="closePanel">×</button>
             </div>
           </header>
@@ -321,11 +434,13 @@ onBeforeUnmount(() => {
 .panda-thinking{position:absolute;right:4px;top:4px;display:flex;gap:3px;padding:7px 8px;border-radius:14px;background:#fff;box-shadow:0 6px 18px rgba(35,80,140,.18)}
 .panda-thinking i{width:5px;height:5px;border-radius:50%;background:#2f6fed;animation:panda-dot 1s ease-in-out infinite}
 .panda-thinking i:nth-child(2){animation-delay:.15s}.panda-thinking i:nth-child(3){animation-delay:.3s}
-.panda-panel{position:fixed;right:24px;bottom:24px;width:min(440px,calc(100vw - 32px));max-height:min(680px,calc(100vh - 32px));display:flex;flex-direction:column;pointer-events:auto;overflow:hidden;border:1px solid rgba(185,207,239,.88);border-radius:22px;background:linear-gradient(180deg,#fff 0%,#f6faff 100%);box-shadow:0 24px 70px rgba(24,55,95,.24);z-index:4}
-.panda-panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid #e4edf9;background:linear-gradient(135deg,#f8fbff,#edf5ff)}
+.panda-panel{position:fixed;width:min(440px,calc(100vw - 24px));max-height:min(680px,calc(100vh - 24px));display:flex;flex-direction:column;pointer-events:auto;overflow:hidden;border:1px solid rgba(185,207,239,.88);border-radius:22px;background:linear-gradient(180deg,#fff 0%,#f6faff 100%);box-shadow:0 24px 70px rgba(24,55,95,.24);z-index:4;will-change:left,top}
+.panda-panel.dragging{transition:none!important;box-shadow:0 30px 80px rgba(24,55,95,.3)}
+.panda-panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid #e4edf9;background:linear-gradient(135deg,#f8fbff,#edf5ff);cursor:grab;touch-action:none;user-select:none}
+.panda-panel.dragging .panda-panel-head{cursor:grabbing}
 .panda-panel-identity{display:flex;align-items:center;min-width:0;gap:10px}.panda-panel-identity>img{width:48px;height:48px;object-fit:contain}.panda-panel-identity div{min-width:0}
 .panda-panel-identity h3{margin:0;color:#172d4b;font-size:17px}.panda-panel-identity p{margin:3px 0 0;max-width:275px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#71839d;font-size:11px}
-.panda-panel-actions{display:flex;align-items:center;gap:8px}.panda-status{color:#2f6fed;font-size:11px;font-weight:800;white-space:nowrap}.panda-close{width:32px;height:32px;border:1px solid #dbe7f7;border-radius:10px;background:#fff;color:#647995;font-size:23px;line-height:1;cursor:pointer}.panda-close:hover{background:#edf5ff;color:#2f6fed}
+.panda-panel-actions{display:flex;align-items:center;gap:8px}.panda-status{color:#2f6fed;font-size:11px;font-weight:800;white-space:nowrap}.panda-drag-grip{color:#91a6c2;font-size:20px;line-height:1;pointer-events:none}.panda-close{width:32px;height:32px;border:1px solid #dbe7f7;border-radius:10px;background:#fff;color:#647995;font-size:23px;line-height:1;cursor:pointer}.panda-close:hover{background:#edf5ff;color:#2f6fed}
 .panda-chat{min-height:250px;max-height:360px;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:12px;scrollbar-width:thin;scrollbar-color:#c9d9ef transparent}
 .panda-message{display:flex;align-items:flex-start;gap:8px}.panda-message.user{flex-direction:row-reverse}.panda-message-avatar{width:34px;height:34px;flex:0 0 34px;display:grid;place-items:center;border-radius:11px;background:#eaf3ff;color:#59718f;font-size:12px;font-weight:800;overflow:hidden}.panda-message-avatar img{width:36px;height:36px;object-fit:contain}
 .panda-bubble{max-width:calc(100% - 48px);padding:10px 12px;border:1px solid #e1eaf7;border-radius:14px;background:#fff;color:#253b58;font-size:13px;line-height:1.65;box-shadow:0 4px 14px rgba(39,84,145,.06)}.panda-message.user .panda-bubble{border-color:#2f6fed;background:#2f6fed;color:#fff}.panda-bubble small{display:block;margin-top:5px;color:#8394aa;font-size:10px}.panda-message.user .panda-bubble small{color:rgba(255,255,255,.72)}
@@ -340,6 +455,6 @@ onBeforeUnmount(() => {
 @keyframes panda-shadow{0%,100%{transform:scaleX(1);opacity:.8}50%{transform:scaleX(.82);opacity:.5}}
 @keyframes panda-dot{0%,60%,100%{transform:translateY(0);opacity:.45}30%{transform:translateY(-3px);opacity:1}}
 @keyframes panda-tip-in{from{opacity:0;transform:translateX(8px) scale(.96)}to{opacity:1;transform:none}}
-@media(max-width:640px){.panda-pet{width:96px;height:96px}.panda-tip{right:76px;top:-4px}.panda-panel{left:10px;right:10px;bottom:10px;width:auto;max-height:calc(100vh - 20px);border-radius:18px}.panda-chat{min-height:220px;max-height:calc(100vh - 280px)}.panda-panel-identity p{max-width:190px}.panda-input-row{grid-template-columns:1fr 74px;padding:10px 12px 12px}.panda-presets{padding-left:12px;padding-right:12px}}
+@media(max-width:640px){.panda-pet{width:96px;height:96px}.panda-tip{right:76px;top:-4px}.panda-panel{width:calc(100vw - 20px);max-height:calc(100vh - 20px);border-radius:18px}.panda-chat{min-height:220px;max-height:calc(100vh - 280px)}.panda-panel-identity p{max-width:190px}.panda-input-row{grid-template-columns:1fr 74px;padding:10px 12px 12px}.panda-presets{padding-left:12px;padding-right:12px}}
 @media(prefers-reduced-motion:reduce){.panda-motion,.panda-ground,.panda-thinking i{animation:none!important}.panda-pose-enter-active,.panda-pose-leave-active,.panda-panel-enter-active,.panda-panel-leave-active{transition:none!important}}
 </style>

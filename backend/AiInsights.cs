@@ -23,7 +23,13 @@ public sealed record AiInsightReport(
     string Company,
     int Count,
     int CriticalCount,
-    IReadOnlyList<AiInsight> Items);
+    IReadOnlyList<AiInsight> Items)
+{
+    public string ScanStatus { get; init; } = "complete";
+    public string ScopeMessage { get; init; } = "";
+    public IReadOnlyList<string> CoveredCategories { get; init; } = [];
+    public IReadOnlyList<string> OmittedCategories { get; init; } = [];
+}
 
 public sealed class AiInsightService
 {
@@ -31,16 +37,45 @@ public sealed class AiInsightService
 
     public AiInsightService(string connectionString) => _connectionString = connectionString;
 
-    public async Task<AiInsightReport> GenerateAsync(string? requestedPeriod, string? requestedCompany, CancellationToken cancellationToken = default)
+    public Task<AiInsightReport> GenerateAsync(
+        string? requestedPeriod,
+        string? requestedCompany,
+        CancellationToken cancellationToken = default)
+        => GenerateAsync(
+            requestedPeriod,
+            requestedCompany,
+            new DataScopePolicy(DataScopeKind.All, "全部厂区 / 全部事业部"),
+            cancellationToken);
+
+    public async Task<AiInsightReport> GenerateAsync(
+        string? requestedPeriod,
+        string? requestedCompany,
+        DataScopePolicy dataScope,
+        CancellationToken cancellationToken = default)
     {
         var period = NormalizePeriod(requestedPeriod);
-        var company = string.IsNullOrWhiteSpace(requestedCompany) ? "all" : requestedCompany.Trim();
-        var args = new { period, company };
+        var requestedCompanyValue = string.IsNullOrWhiteSpace(requestedCompany) ? "all" : requestedCompany.Trim();
+        var company = dataScope.Kind switch
+        {
+            DataScopeKind.Company => dataScope.Value ?? dataScope.Label,
+            DataScopeKind.Site => dataScope.Label,
+            _ => requestedCompanyValue
+        };
+        var canScanCompanyData = dataScope.Kind is DataScopeKind.All or DataScopeKind.Company;
+        var canScanGlobalOnlyData = dataScope.Kind == DataScopeKind.All
+                                    && company.Equals("all", StringComparison.OrdinalIgnoreCase);
+        var canScanSiteOutsourcing = dataScope.Kind == DataScopeKind.Site
+                                     && !string.IsNullOrWhiteSpace(dataScope.Value);
+        var companyFilter = dataScope.Kind == DataScopeKind.Site ? "all" : company;
+        var sitePrefix = canScanSiteOutsourcing ? dataScope.Value + "%" : null;
+        var args = new { period, company = companyFilter, sitePrefix };
         var candidates = new List<AiInsight>();
         await using var db = new NpgsqlConnection(_connectionString);
         await db.OpenAsync(cancellationToken);
 
-        var overview = await db.QuerySingleAsync<OverviewRow>(new CommandDefinition($@"
+        if (canScanCompanyData)
+        {
+            var overview = await db.QuerySingleAsync<OverviewRow>(new CommandDefinition($@"
             WITH sales AS (
                 SELECT
                     COALESCE(SUM(""销售价格""),0)::float8 AS Revenue,
@@ -60,24 +95,27 @@ public sealed class AiInsightService
                    Revenue-DirectCost-Manufacturing-PeriodExpense AS OperatingProfit
             FROM sales CROSS JOIN expense", args, cancellationToken: cancellationToken));
 
-        AddOverviewInsights(candidates, overview, period, company);
+            AddOverviewInsights(candidates, overview, period, company);
 
-        var cash = await db.QuerySingleAsync<CashRow>(new CommandDefinition($@"
+            var cash = await db.QuerySingleAsync<CashRow>(new CommandDefinition($@"
             SELECT
                 COALESCE(SUM(NULLIF(regexp_replace(COALESCE(""收入金额（元）""::text,''),',','','g'),'')::numeric),0)::float8 AS Income,
                 COALESCE(SUM(NULLIF(regexp_replace(COALESCE(""付款金额(元)""::text,''),',','','g'),'')::numeric),0)::float8 AS Payment
             FROM fact_cash_flow
             WHERE {PeriodFilter("月")} AND {CompanyFilter()}", args, cancellationToken: cancellationToken));
-        AddCashInsights(candidates, cash, period, company);
+            AddCashInsights(candidates, cash, period, company);
+        }
 
-        var inventory = await db.QuerySingleAsync<InventoryRow>(new CommandDefinition(@"
+        if (canScanGlobalOnlyData)
+        {
+            var inventory = await db.QuerySingleAsync<InventoryRow>(new CommandDefinition(@"
             SELECT
                 COALESCE(SUM(""30日以内库存金额""+""30 至 60日库存金额""+""60 至 90日库存金额""+""90 至 180日库存金额""+""180 至 360日库存金额""+""360日以上库存金额""),0)::float8 AS Total,
                 COALESCE(SUM(""180 至 360日库存金额""+""360日以上库存金额""),0)::float8 AS Stale
             FROM fact_inventory_aging", cancellationToken: cancellationToken));
-        AddInventorySummary(candidates, inventory, period, company);
+            AddInventorySummary(candidates, inventory, period, company);
 
-        var staleItems = await db.QueryAsync<StaleItemRow>(new CommandDefinition(@"
+            var staleItems = await db.QueryAsync<StaleItemRow>(new CommandDefinition(@"
             SELECT COALESCE(NULLIF(""品号"",''),'未编码') AS Sku,
                    COALESCE(NULLIF(""品名"",''),NULLIF(""品号"",''),'未命名') AS Name,
                    COALESCE(NULLIF(""仓库名称"",''),NULLIF(""仓库"",''),'未分类') AS Warehouse,
@@ -86,14 +124,17 @@ public sealed class AiInsightService
             GROUP BY COALESCE(NULLIF(""品号"",''),'未编码'), COALESCE(NULLIF(""品名"",''),NULLIF(""品号"",''),'未命名'), COALESCE(NULLIF(""仓库名称"",''),NULLIF(""仓库"",''),'未分类')
             HAVING COALESCE(SUM(""180 至 360日库存金额""+""360日以上库存金额""),0) > 0
             ORDER BY Stale DESC LIMIT 4", cancellationToken: cancellationToken));
-        foreach (var item in staleItems)
-            candidates.Add(Build("inventory", "库存", item.Stale >= 100000 ? "high" : "medium", 62 + Math.Min(18, item.Stale / 100000),
-                $"{item.Sku} 呆滞库存占用较高", $"{item.Name} 在{item.Warehouse}的 180 天以上库存金额为 {Wan(item.Stale)}。", Wan(item.Stale),
-                ["fact_inventory_aging.品号/仓库/180 至 360日库存金额/360日以上库存金额"],
-                "呆滞金额 = 180至360日库存金额 + 360日以上库存金额", "inv", "查看库存明细",
-                new Dictionary<string, string> { ["sku"] = item.Sku, ["warehouse"] = item.Warehouse }));
+            foreach (var item in staleItems)
+                candidates.Add(Build("inventory", "库存", item.Stale >= 100000 ? "high" : "medium", 62 + Math.Min(18, item.Stale / 100000),
+                    $"{item.Sku} 呆滞库存占用较高", $"{item.Name} 在{item.Warehouse}的 180 天以上库存金额为 {Wan(item.Stale)}。", Wan(item.Stale),
+                    ["fact_inventory_aging.品号/仓库/180 至 360日库存金额/360日以上库存金额"],
+                    "呆滞金额 = 180至360日库存金额 + 360日以上库存金额", "inv", "查看库存明细",
+                    new Dictionary<string, string> { ["sku"] = item.Sku, ["warehouse"] = item.Warehouse }));
+        }
 
-        var skuRows = await db.QueryAsync<SkuRow>(new CommandDefinition($@"
+        if (canScanCompanyData)
+        {
+            var skuRows = await db.QueryAsync<SkuRow>(new CommandDefinition($@"
             WITH sales AS (
                 SELECT COALESCE(NULLIF(""SKU2"",''),NULLIF(""SKU"",''),'未编码') AS Sku,
                        COALESCE(SUM(""销售价格""),0)::float8 AS Revenue,
@@ -114,21 +155,25 @@ public sealed class AiInsightService
             FROM sales s CROSS JOIN totals t CROSS JOIN expense e
             WHERE s.Revenue <> 0
             ORDER BY OperatingProfit ASC LIMIT 12", args, cancellationToken: cancellationToken));
-        foreach (var sku in skuRows.Where(x => x.OperatingProfit < 0 || Margin(x.OperatingProfit, x.Revenue) < .05).Take(7))
-        {
-            var margin = Margin(sku.OperatingProfit, sku.Revenue);
-            var materialLoss = sku.OperatingProfit <= -5000;
-            candidates.Add(Build("sku", "SKU盈利", sku.OperatingProfit < 0 ? (materialLoss ? "critical" : "high") : "high",
-                sku.OperatingProfit < 0 ? (materialLoss ? 88 + Math.Min(12, Math.Abs(sku.OperatingProfit) / 100000) : 76 + Math.Min(10, Math.Abs(margin) * 20)) : 72 + Math.Min(10, (.05 - margin) * 100),
-                sku.OperatingProfit < 0 ? $"{sku.Sku} 分摊后经营亏损" : $"{sku.Sku} 经营利润率偏低",
-                $"SKU {sku.Sku} 收入 {Wan(sku.Revenue)}，分摊后经营利润 {Wan(sku.OperatingProfit)}，经营利润率 {Pct(margin)}。",
-                $"{Wan(sku.OperatingProfit)} / {Pct(margin)}",
-                ["fact_sales.SKU2/销售价格/直接材料/委外加工/机加人工/包装人工", "fact_expense.一级科目/金额"],
-                "经营利润 = 收入 - 直接成本 - 按直接成本比分摊制造费用 - 按收入比分摊营业税金及附加/管理费用/销售费用/财务费用；经营利润率 = 经营利润 ÷ 收入",
-                "sku-profitability", "查看 SKU 盈利明细", new Dictionary<string, string> { ["sku"] = sku.Sku }));
+            foreach (var sku in skuRows.Where(x => x.OperatingProfit < 0 || Margin(x.OperatingProfit, x.Revenue) < .05).Take(7))
+            {
+                var margin = Margin(sku.OperatingProfit, sku.Revenue);
+                var materialLoss = sku.OperatingProfit <= -5000;
+                candidates.Add(Build("sku", "SKU盈利", sku.OperatingProfit < 0 ? (materialLoss ? "critical" : "high") : "high",
+                    sku.OperatingProfit < 0 ? (materialLoss ? 88 + Math.Min(12, Math.Abs(sku.OperatingProfit) / 100000) : 76 + Math.Min(10, Math.Abs(margin) * 20)) : 72 + Math.Min(10, (.05 - margin) * 100),
+                    sku.OperatingProfit < 0 ? $"{sku.Sku} 分摊后经营亏损" : $"{sku.Sku} 经营利润率偏低",
+                    $"SKU {sku.Sku} 收入 {Wan(sku.Revenue)}，分摊后经营利润 {Wan(sku.OperatingProfit)}，经营利润率 {Pct(margin)}。",
+                    $"{Wan(sku.OperatingProfit)} / {Pct(margin)}",
+                    ["fact_sales.SKU2/销售价格/直接材料/委外加工/机加人工/包装人工", "fact_expense.一级科目/金额"],
+                    "经营利润 = 收入 - 直接成本 - 按直接成本比分摊制造费用 - 按收入比分摊营业税金及附加/管理费用/销售费用/财务费用；经营利润率 = 经营利润 ÷ 收入",
+                    "sku-profitability", "查看 SKU 盈利明细",
+                    new Dictionary<string, string> { ["sku"] = sku.Sku, ["period"] = period, ["company"] = company }));
+            }
         }
 
-        var production = await db.QueryAsync<ProductionVarianceRow>(new CommandDefinition($@"
+        if (canScanGlobalOnlyData)
+        {
+            var production = await db.QueryAsync<ProductionVarianceRow>(new CommandDefinition($@"
             SELECT r.""SKU2"" AS Sku,
                    COALESCE(SUM(r.""材料成本""+r.""人工成本""+r.""加工费用""),0)::float8 AS Actual,
                    COALESCE(SUM(r.""生产入库""*c.""单位成本""),0)::float8 AS Standard
@@ -155,36 +200,42 @@ public sealed class AiInsightService
             HAVING COALESCE(SUM(r.""生产入库""*c.""单位成本""),0) > 0
             ORDER BY (COALESCE(SUM(r.""材料成本""+r.""人工成本""+r.""加工费用""),0)-COALESCE(SUM(r.""生产入库""*c.""单位成本""),0)) DESC
             LIMIT 5", args, cancellationToken: cancellationToken));
-        foreach (var row in production.Where(x => Margin(x.Actual - x.Standard, x.Standard) > .02).Take(4))
-        {
-            var variance = row.Actual - row.Standard;
-            var rate = Margin(variance, row.Standard);
-            candidates.Add(Build("production", "生产成本", rate >= .1 ? "high" : "medium", 65 + Math.Min(20, rate * 100),
-                $"{row.Sku} 实际主成本超过标准", $"SKU {row.Sku} 实际主成本比标准高 {Wan(variance)}，超支率 {Pct(rate)}。",
-                $"+{Wan(variance)} / {Pct(rate)}", ["fact_finished_goods_receipt.SKU2/生产入库/材料成本/人工成本/加工费用", "fact_standard_cost.SKU2/单位成本"],
-                "成本差异 = 实际材料+人工+加工费用 - 生产入库数量×标准单位成本；差异率 = 成本差异 ÷ 标准成本",
-                "prod", "查看生产成本明细", new Dictionary<string, string> { ["sku"] = row.Sku }));
+            foreach (var row in production.Where(x => Margin(x.Actual - x.Standard, x.Standard) > .02).Take(4))
+            {
+                var variance = row.Actual - row.Standard;
+                var rate = Margin(variance, row.Standard);
+                candidates.Add(Build("production", "生产成本", rate >= .1 ? "high" : "medium", 65 + Math.Min(20, rate * 100),
+                    $"{row.Sku} 实际主成本超过标准", $"SKU {row.Sku} 实际主成本比标准高 {Wan(variance)}，超支率 {Pct(rate)}。",
+                    $"+{Wan(variance)} / {Pct(rate)}", ["fact_finished_goods_receipt.SKU2/生产入库/材料成本/人工成本/加工费用", "fact_standard_cost.SKU2/单位成本"],
+                    "成本差异 = 实际材料+人工+加工费用 - 生产入库数量×标准单位成本；差异率 = 成本差异 ÷ 标准成本",
+                    "prod", "查看生产成本明细", new Dictionary<string, string> { ["sku"] = row.Sku }));
+            }
         }
 
-        var outsourcing = await db.QueryAsync<OutsourcingRow>(new CommandDefinition($@"
+        if (canScanGlobalOnlyData || canScanSiteOutsourcing)
+        {
+            var outsourcing = await db.QueryAsync<OutsourcingRow>(new CommandDefinition($@"
             SELECT COALESCE(NULLIF(""供应商简称"",''),NULLIF(""委外供应商"",''),'未分类') AS Supplier,
                    COALESCE(SUM(ABS(""验收/退货数量"")),0)::float8 AS ReceiptQty,
                    COALESCE(SUM(""报废数量""),0)::float8 AS ScrapQty,
                    COALESCE(SUM(""扣款金额""),0)::float8 AS Deduct
             FROM fact_outsourcing_receipt
             WHERE {PeriodFilter("验收/退货日")}
+              AND (@sitePrefix IS NULL OR ""仓库名称"" LIKE @sitePrefix)
             GROUP BY COALESCE(NULLIF(""供应商简称"",''),NULLIF(""委外供应商"",''),'未分类')
             HAVING COALESCE(SUM(ABS(""验收/退货数量"")),0) > 0
             ORDER BY COALESCE(SUM(""报废数量""),0)/NULLIF(COALESCE(SUM(ABS(""验收/退货数量"")),0),0) DESC
             LIMIT 5", args, cancellationToken: cancellationToken));
-        foreach (var row in outsourcing.Where(x => Margin(x.ScrapQty, x.ReceiptQty) > .005).Take(3))
-        {
-            var rate = Margin(row.ScrapQty, row.ReceiptQty);
-            candidates.Add(Build("outsourcing", "委外", rate >= .02 ? "high" : "medium", 60 + Math.Min(25, rate * 500),
-                $"{row.Supplier} 委外报废率偏高", $"验收数量 {row.ReceiptQty:N0}，报废 {row.ScrapQty:N0}，报废率 {Pct(rate)}，已记录扣款 {Wan(row.Deduct)}。",
-                Pct(rate), ["fact_outsourcing_receipt.供应商简称/验收退货数量/报废数量/扣款金额"],
-                "委外报废率 = 报废数量 ÷ 验收/退货数量绝对值；扣款取单据扣款金额合计",
-                "outsourcing-payment", "查看委外付款明细", new Dictionary<string, string> { ["supplier"] = row.Supplier }));
+            foreach (var row in outsourcing.Where(x => Margin(x.ScrapQty, x.ReceiptQty) > .005).Take(3))
+            {
+                var rate = Margin(row.ScrapQty, row.ReceiptQty);
+                candidates.Add(Build("outsourcing", "委外", rate >= .02 ? "high" : "medium", 60 + Math.Min(25, rate * 500),
+                    $"{row.Supplier} 委外报废率偏高", $"验收数量 {row.ReceiptQty:N0}，报废 {row.ScrapQty:N0}，报废率 {Pct(rate)}，已记录扣款 {Wan(row.Deduct)}。",
+                    Pct(rate), ["fact_outsourcing_receipt.供应商简称/验收退货数量/报废数量/扣款金额/仓库名称"],
+                    "委外报废率 = 报废数量 ÷ 验收/退货数量绝对值；扣款取单据扣款金额合计",
+                    "outsourcing-payment", "查看委外付款明细",
+                    new Dictionary<string, string> { ["supplier"] = row.Supplier, ["period"] = period }));
+            }
         }
 
         var ordered = candidates
@@ -204,14 +255,44 @@ public sealed class AiInsightService
         var top = balanced
             .Select((item, index) => item with { Rank = index + 1, Score = Math.Round(item.Score, 1) })
             .ToList();
+        var coveredCategories = new List<string>();
+        if (canScanCompanyData) coveredCategories.AddRange(["经营", "现金流", "SKU盈利"]);
+        if (canScanGlobalOnlyData) coveredCategories.AddRange(["库存", "生产成本", "委外"]);
+        if (canScanSiteOutsourcing) coveredCategories.Add("委外");
+        var allCategories = new[] { "经营", "现金流", "SKU盈利", "库存", "生产成本", "委外" };
+        var omittedCategories = allCategories.Except(coveredCategories, StringComparer.Ordinal).ToList();
+        var scanStatus = coveredCategories.Count == 0
+            ? "unsupported"
+            : omittedCategories.Count == 0 ? "complete" : "partial";
+        var scopeMessage = dataScope.Kind switch
+        {
+            DataScopeKind.Company =>
+                $"已按“{company}”扫描可可靠隔离的经营、现金流和 SKU 盈利数据；库存、生产成本和委外数据缺少公司维度，未纳入本次异常结论。",
+            DataScopeKind.Site when canScanSiteOutsourcing =>
+                $"已按“{dataScope.Label}”扫描可按仓库隔离的委外数据；其他模块缺少可靠厂区维度，未纳入本次异常结论。",
+            DataScopeKind.All when !canScanGlobalOnlyData =>
+                $"已按“{company}”扫描可可靠隔离的经营、现金流和 SKU 盈利数据；库存、生产成本和委外数据缺少公司维度，未纳入本次异常结论。",
+            DataScopeKind.All => "已完成全部可用数据的异常扫描。",
+            _ => "当前账号的数据范围没有可可靠隔离的异常扫描数据源，未执行扫描。"
+        };
         return new AiInsightReport(DateTime.Now, period, company, top.Count,
-            top.Count(x => x.Severity == "critical"), top);
+            top.Count(x => x.Severity == "critical"), top)
+        {
+            ScanStatus = scanStatus,
+            ScopeMessage = scopeMessage,
+            CoveredCategories = coveredCategories,
+            OmittedCategories = omittedCategories
+        };
     }
 
     public string ToPromptContext(AiInsightReport report)
     {
-        if (report.Items.Count == 0) return "自动异常扫描未发现达到阈值的项目。";
-        var text = new StringBuilder("【自动异常 Top10（固定口径，回答时优先引用）】\n");
+        var coverage = report.CoveredCategories.Count == 0
+            ? "无"
+            : string.Join("、", report.CoveredCategories);
+        if (report.Items.Count == 0)
+            return $"{report.ScopeMessage}\n自动异常扫描覆盖：{coverage}。在上述已覆盖范围内未发现达到阈值的项目；不得表述为全局无异常。";
+        var text = new StringBuilder($"【自动异常 Top10（固定口径，回答时优先引用）】\n扫描覆盖：{coverage}。{report.ScopeMessage}\n");
         foreach (var item in report.Items)
             text.AppendLine($"{item.Rank}. {item.Title}：{item.Conclusion}\n   数据来源：{string.Join("；", item.DataSources)}\n   计算口径：{item.Calculation}");
         return text.ToString();
@@ -310,7 +391,14 @@ public static class AiInsightEndpoints
 {
     public static void MapAiInsightEndpoints(this WebApplication app, AiInsightService insights)
     {
-        app.MapGet("/api/ai/insights", async (string? period, string? company, CancellationToken cancellationToken) =>
-            Results.Ok(await insights.GenerateAsync(period, company, cancellationToken)));
+        app.MapGet("/api/ai/insights", async (
+            HttpContext context,
+            string? period,
+            string? company,
+            CancellationToken cancellationToken) =>
+        {
+            var scope = DataScopeGuard.Current(context);
+            return Results.Ok(await insights.GenerateAsync(period, company, scope, cancellationToken));
+        });
     }
 }

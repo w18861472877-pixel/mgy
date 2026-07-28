@@ -12,6 +12,8 @@ public sealed class AiAbuseGuard
 {
     readonly string _connectionString;
     readonly byte[] _hmacKey;
+    readonly string _dailyBudgetMode;
+    readonly bool _dailyBudgetEnabled;
     readonly int _dailyRequests;
     readonly long _dailyInputChars;
     readonly long _dailyOutputChars;
@@ -23,6 +25,14 @@ public sealed class AiAbuseGuard
     public AiAbuseGuard(string connectionString, IConfiguration configuration)
     {
         _connectionString = connectionString;
+        var configuredBudgetMode = (configuration["Security:AiDailyBudget:Mode"] ?? "").Trim().ToLowerInvariant();
+        _dailyBudgetEnabled = configuredBudgetMode switch
+        {
+            "disabled" => false,
+            "enforced" => true,
+            _ => configuration.GetValue("Security:AiDailyBudget:Enabled", false)
+        };
+        _dailyBudgetMode = _dailyBudgetEnabled ? "enforced" : "disabled";
         _dailyRequests = Math.Max(1, configuration.GetValue("Security:AiDailyBudget:Requests", 200));
         _dailyInputChars = Math.Max(10_000, configuration.GetValue<long>("Security:AiDailyBudget:InputChars", 500_000));
         _dailyOutputChars = Math.Max(10_000, configuration.GetValue<long>("Security:AiDailyBudget:OutputChars", 2_000_000));
@@ -137,9 +147,10 @@ public sealed class AiAbuseGuard
         if (automation > 0) reasons.Add("AUTOMATION_SIGNAL");
 
         var riskScore = Math.Min(100, velocity + coverage + similarity + extraction + automation);
-        var budgetExceeded = usage.RequestCount > _dailyRequests
-            || usage.InputChars > _dailyInputChars
-            || usage.OutputChars >= _dailyOutputChars;
+        var budgetExceeded = _dailyBudgetEnabled
+            && (usage.RequestCount > _dailyRequests
+                || usage.InputChars > _dailyInputChars
+                || usage.OutputChars >= _dailyOutputChars);
         if (budgetExceeded) reasons.Add("DAILY_BUDGET_EXCEEDED");
         var decision = budgetExceeded ? "block_budget" : riskScore >= 60 ? "shadow_review" : riskScore >= 30 ? "observe" : "allow";
 
@@ -215,7 +226,22 @@ public sealed class AiAbuseGuard
             FROM data_scope_security_event
             WHERE occurred_at>now()-interval '24 hours'
             GROUP BY reason_code ORDER BY count DESC,reason_code", cancellationToken: cancellationToken));
-        return new { window = "24h", totals, reasons, scopeDenials, today = usage };
+        return new
+        {
+            window = "24h",
+            budget = new
+            {
+                mode = _dailyBudgetMode,
+                enabled = _dailyBudgetEnabled,
+                requests = _dailyRequests,
+                inputChars = _dailyInputChars,
+                outputChars = _dailyOutputChars
+            },
+            totals,
+            reasons,
+            scopeDenials,
+            today = usage
+        };
     }
 
     static async Task<string> ReadPrompt(HttpRequest request, CancellationToken cancellationToken)

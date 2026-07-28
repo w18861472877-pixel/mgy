@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Data;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Dapper;
@@ -11,7 +12,10 @@ public sealed record BackupOptions(
     int MaxFiles,
     string Directory,
     string ToolDirectory,
-    int CommandTimeoutMinutes);
+    int CommandTimeoutMinutes,
+    string AdminRole = "",
+    string AdminConnectionString = "",
+    string RestoreTemplateDatabase = "template0");
 
 public sealed record RestoreDrillResult(
     bool Success,
@@ -20,6 +24,11 @@ public sealed record RestoreDrillResult(
     int TableCount,
     long RowCount,
     string Message);
+
+public sealed record BackupSnapshotManifest(
+    int Version,
+    DateTime CapturedAt,
+    Dictionary<string, long> TableRowCounts);
 
 public sealed record BackupMetadata(
     string FileName,
@@ -30,7 +39,8 @@ public sealed record BackupMetadata(
     string Reason,
     bool Success,
     string? Error,
-    RestoreDrillResult? LastRestoreDrill);
+    RestoreDrillResult? LastRestoreDrill,
+    BackupSnapshotManifest? SnapshotManifest = null);
 
 public sealed class BackupBusyException : Exception
 {
@@ -44,6 +54,8 @@ public sealed class DatabaseBackupService
     readonly string _host;
     readonly string _username;
     readonly string _sourceDatabase;
+    readonly string? _adminConnectionString;
+    readonly NpgsqlConnectionStringBuilder? _adminConnection;
     readonly BackupOptions _options;
     readonly string _backupDirectory;
     readonly SemaphoreSlim _operationLock = new(1, 1);
@@ -57,6 +69,19 @@ public sealed class DatabaseBackupService
         _host = string.IsNullOrWhiteSpace(_connection.Host) ? "localhost" : _connection.Host;
         _username = string.IsNullOrWhiteSpace(_connection.Username) ? Environment.UserName : _connection.Username;
         _sourceDatabase = string.IsNullOrWhiteSpace(_connection.Database) ? "postgres" : _connection.Database;
+        _adminConnectionString = string.IsNullOrWhiteSpace(options.AdminConnectionString)
+            ? null
+            : options.AdminConnectionString.Trim();
+        _adminConnection = _adminConnectionString == null
+            ? null
+            : new NpgsqlConnectionStringBuilder(_adminConnectionString);
+        if (!string.IsNullOrWhiteSpace(options.AdminRole) && _adminConnection == null)
+            throw new InvalidOperationException(
+                "Backup:AdminConnectionString must use a dedicated login when Backup:AdminRole is configured.");
+        if (_adminConnection != null
+            && string.Equals(_adminConnection.Username, _connection.Username, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                "Backup:AdminConnectionString must not reuse the daily application database login.");
         _options = options with
         {
             RetentionDays = Math.Clamp(options.RetentionDays, 1, 3650),
@@ -72,7 +97,8 @@ public sealed class DatabaseBackupService
     public BackupOptions PublicOptions => _options with
     {
         Directory = _backupDirectory,
-        ToolDirectory = string.IsNullOrWhiteSpace(_options.ToolDirectory) ? "PATH" : _options.ToolDirectory
+        ToolDirectory = string.IsNullOrWhiteSpace(_options.ToolDirectory) ? "PATH" : _options.ToolDirectory,
+        AdminConnectionString = _adminConnection == null ? "" : "<configured>"
     };
 
     public async Task<object> GetStatusAsync(CancellationToken cancellationToken = default)
@@ -118,7 +144,25 @@ public sealed class DatabaseBackupService
             try
             {
                 var metadata = JsonSerializer.Deserialize<BackupMetadata>(await File.ReadAllTextAsync(path, cancellationToken), _json);
-                if (metadata != null) result.Add(metadata);
+                if (metadata != null)
+                {
+                    if (metadata.Success)
+                    {
+                        try
+                        {
+                            var backup = new FileInfo(SafeBackupPath(metadata.FileName));
+                            if (!backup.Exists)
+                                metadata = metadata with { Success = false, Error = "备份元数据存在，但实际备份文件已丢失。" };
+                            else if (backup.Length != metadata.SizeBytes)
+                                metadata = metadata with { Success = false, Error = "实际备份文件大小与元数据不一致，备份可能不完整。" };
+                        }
+                        catch (ArgumentException ex)
+                        {
+                            metadata = metadata with { Success = false, Error = ex.Message };
+                        }
+                    }
+                    result.Add(metadata);
+                }
             }
             catch (JsonException) { }
         }
@@ -135,6 +179,24 @@ public sealed class DatabaseBackupService
         var metadataPath = backupPath + ".json";
         try
         {
+            await using var snapshotConnection = new NpgsqlConnection(_connectionString);
+            await snapshotConnection.OpenAsync(cancellationToken);
+            await using var snapshotTransaction = await snapshotConnection.BeginTransactionAsync(
+                IsolationLevel.RepeatableRead, cancellationToken);
+            await snapshotConnection.ExecuteAsync(new CommandDefinition(
+                "SET TRANSACTION READ ONLY",
+                transaction: snapshotTransaction,
+                cancellationToken: cancellationToken));
+            var snapshotId = await snapshotConnection.ExecuteScalarAsync<string>(new CommandDefinition(
+                "SELECT pg_export_snapshot()",
+                transaction: snapshotTransaction,
+                cancellationToken: cancellationToken));
+            if (string.IsNullOrWhiteSpace(snapshotId))
+                throw new InvalidOperationException("PostgreSQL did not export a backup snapshot.");
+            var snapshotCapturedAt = DateTime.Now;
+            var snapshotCounts = await ReadTableCountsAsync(
+                snapshotConnection, snapshotTransaction, cancellationToken);
+
             var arguments = new[]
             {
                 "-h", _host,
@@ -142,13 +204,20 @@ public sealed class DatabaseBackupService
                 "-U", _username,
                 "-d", _sourceDatabase,
                 "-Fc", "-Z", "6", "--no-owner", "--no-acl",
+                "--snapshot", snapshotId,
                 "-f", backupPath
             };
-            await RunToolAsync("pg_dump", arguments, cancellationToken);
+                await RunToolAsync("pg_dump", arguments, cancellationToken, _connection);
+            await snapshotTransaction.CommitAsync(cancellationToken);
             var info = new FileInfo(backupPath);
             if (!info.Exists || info.Length == 0) throw new InvalidOperationException("pg_dump did not create a valid backup file.");
+            var snapshotManifest = new BackupSnapshotManifest(
+                1,
+                snapshotCapturedAt,
+                new Dictionary<string, long>(snapshotCounts, StringComparer.Ordinal));
             var metadata = new BackupMetadata(fileName, createdAt, info.Length,
-                await ComputeSha256Async(backupPath, cancellationToken), _sourceDatabase, reason, true, null, null);
+                await ComputeSha256Async(backupPath, cancellationToken), _sourceDatabase, reason, true, null, null,
+                snapshotManifest);
             await WriteMetadataAsync(metadataPath, metadata, cancellationToken);
             await ApplyRetentionAsync(fileName, cancellationToken);
             return metadata;
@@ -187,38 +256,78 @@ public sealed class DatabaseBackupService
                 throw new InvalidOperationException("Backup checksum validation failed; the file may be damaged.");
 
             drillDatabase = $"finance_restore_drill_{Guid.NewGuid():N}";
-            await using (var admin = new NpgsqlConnection(_connectionString))
+                await using (var admin = OpenAdminConnection())
             {
                 await admin.OpenAsync(cancellationToken);
-                await admin.ExecuteAsync(new CommandDefinition($"CREATE DATABASE {QuoteIdentifier(drillDatabase)} TEMPLATE template0", cancellationToken: cancellationToken));
+                await AssumeBackupAdminRoleAsync(admin, cancellationToken);
+                var restoreTemplate = string.IsNullOrWhiteSpace(_options.RestoreTemplateDatabase)
+                    ? "template0"
+                    : _options.RestoreTemplateDatabase.Trim();
+                var ownerClause = string.IsNullOrWhiteSpace(_options.AdminRole)
+                    ? ""
+                    : $" OWNER {QuoteIdentifier(_options.AdminRole.Trim())}";
+                await admin.ExecuteAsync(new CommandDefinition(
+                    $"CREATE DATABASE {QuoteIdentifier(drillDatabase)} TEMPLATE {QuoteIdentifier(restoreTemplate)}{ownerClause}",
+                    cancellationToken: cancellationToken));
+            }
+            if (!string.IsNullOrWhiteSpace(_options.AdminRole))
+            {
+                var builder = BuildAdminConnection(drillDatabase);
+                await using var drillAdmin = new NpgsqlConnection(builder.ConnectionString);
+                await drillAdmin.OpenAsync(cancellationToken);
+                await AssumeBackupAdminRoleAsync(drillAdmin, cancellationToken);
+                await drillAdmin.ExecuteAsync(new CommandDefinition(
+                    $"GRANT USAGE, CREATE ON SCHEMA public TO {QuoteIdentifier(_options.AdminRole.Trim())}",
+                    cancellationToken: cancellationToken));
             }
 
-            var restoreArguments = new[]
+            var restoreConnection = BuildAdminConnection(drillDatabase);
+            var restoreUsername = string.IsNullOrWhiteSpace(restoreConnection.Username)
+                ? throw new InvalidOperationException(
+                    "The dedicated backup administration connection has no username.")
+                : restoreConnection.Username;
+            var restoreArguments = new List<string>
             {
-                "-h", _host,
-                "-p", _connection.Port.ToString(),
-                "-U", _username,
+                "-h", string.IsNullOrWhiteSpace(restoreConnection.Host) ? "localhost" : restoreConnection.Host,
+                "-p", restoreConnection.Port.ToString(),
+                "-U", restoreUsername,
                 "-d", drillDatabase,
                 "--exit-on-error", "--single-transaction", "--no-owner", "--no-acl",
                 backupPath
             };
-            await RunToolAsync("pg_restore", restoreArguments, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(_options.AdminRole))
+            {
+                restoreArguments.Insert(8, "--role");
+                restoreArguments.Insert(9, _options.AdminRole);
+            }
+            await RunToolAsync("pg_restore", restoreArguments, cancellationToken, restoreConnection);
 
-            var sourceCounts = await ReadTableCountsAsync(_sourceDatabase, cancellationToken);
             var restoredCounts = await ReadTableCountsAsync(drillDatabase, cancellationToken);
-            var mismatch = sourceCounts
-                .Where(item => !restoredCounts.TryGetValue(item.Key, out var count) || count != item.Value)
-                .Select(item => item.Key)
-                .Concat(restoredCounts.Keys.Where(key => !sourceCounts.ContainsKey(key)))
-                .Distinct(StringComparer.Ordinal)
-                .Take(10)
-                .ToList();
-            if (mismatch.Count > 0)
-                throw new InvalidOperationException($"Restore data comparison failed for: {string.Join(", ", mismatch)}");
+            string successMessage;
+            if (metadata.SnapshotManifest is { } manifest)
+            {
+                if (manifest.Version != 1 || manifest.TableRowCounts == null)
+                    throw new InvalidOperationException("Backup snapshot manifest is invalid or uses an unsupported version.");
+                var expectedCounts = manifest.TableRowCounts;
+                var mismatch = expectedCounts
+                    .Where(item => !restoredCounts.TryGetValue(item.Key, out var count) || count != item.Value)
+                    .Select(item => item.Key)
+                    .Concat(restoredCounts.Keys.Where(key => !expectedCounts.ContainsKey(key)))
+                    .Distinct(StringComparer.Ordinal)
+                    .Take(10)
+                    .ToList();
+                if (mismatch.Count > 0)
+                    throw new InvalidOperationException($"Restore data comparison failed for backup snapshot tables: {string.Join(", ", mismatch)}");
+                successMessage = $"Checksum, schema and row counts match the backup snapshot captured at {manifest.CapturedAt:yyyy-MM-dd HH:mm:ss}.";
+            }
+            else
+            {
+                successMessage = "Checksum and restore completed successfully. This legacy backup has no snapshot manifest, so historical row-count equivalence could not be verified.";
+            }
 
             started.Stop();
             var result = new RestoreDrillResult(true, DateTime.Now, started.ElapsedMilliseconds,
-                restoredCounts.Count, restoredCounts.Values.Sum(), "Checksum, schema and row counts all match the source database.");
+                restoredCounts.Count, restoredCounts.Values.Sum(), successMessage);
             await WriteMetadataAsync(metadataPath, metadata with { LastRestoreDrill = result }, cancellationToken);
             return result;
         }
@@ -257,36 +366,87 @@ public sealed class DatabaseBackupService
 
     async Task<Dictionary<string, long>> ReadTableCountsAsync(string database, CancellationToken cancellationToken)
     {
-        var builder = new NpgsqlConnectionStringBuilder(_connectionString) { Database = database };
+        var builder = BuildAdminConnection(database);
         await using var connection = new NpgsqlConnection(builder.ConnectionString);
         await connection.OpenAsync(cancellationToken);
+        await AssumeBackupAdminRoleAsync(connection, cancellationToken);
+        return await ReadTableCountsAsync(connection, null, cancellationToken);
+    }
+
+    static async Task<Dictionary<string, long>> ReadTableCountsAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        CancellationToken cancellationToken)
+    {
         var tables = await connection.QueryAsync<(string SchemaName, string TableName)>(new CommandDefinition(@"
             SELECT schemaname AS SchemaName, tablename AS TableName
             FROM pg_tables
             WHERE schemaname NOT IN ('pg_catalog','information_schema')
-            ORDER BY schemaname, tablename", cancellationToken: cancellationToken));
+            ORDER BY schemaname, tablename",
+            transaction: transaction,
+            cancellationToken: cancellationToken));
         var counts = new Dictionary<string, long>(StringComparer.Ordinal);
         foreach (var table in tables)
         {
             var count = await connection.ExecuteScalarAsync<long>(new CommandDefinition(
-                $"SELECT COUNT(*) FROM {QuoteIdentifier(table.SchemaName)}.{QuoteIdentifier(table.TableName)}", cancellationToken: cancellationToken));
+                $"SELECT COUNT(*) FROM {QuoteIdentifier(table.SchemaName)}.{QuoteIdentifier(table.TableName)}",
+                transaction: transaction,
+                cancellationToken: cancellationToken));
             counts[$"{table.SchemaName}.{table.TableName}"] = count;
         }
         return counts;
+    }
+
+    async Task AssumeBackupAdminRoleAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(_options.AdminRole)) return;
+        var role = _options.AdminRole.Trim();
+        var state = await connection.QuerySingleOrDefaultAsync<BackupAdminRoleState>(new CommandDefinition(@"
+            SELECT rolcanlogin AS ""CanLogin"",
+                   rolsuper AS ""IsSuperuser"",
+                   rolcreatedb AS ""CanCreateDatabase"",
+                   rolcreaterole AS ""CanCreateRole"",
+                   rolinherit AS ""InheritsPrivileges"",
+                   rolreplication AS ""CanReplicate"",
+                   rolbypassrls AS ""BypassesRowSecurity"",
+                   pg_has_role(current_user, rolname, 'MEMBER') AS ""CanAssume""
+            FROM pg_roles
+            WHERE rolname = @role",
+            new { role },
+            cancellationToken: cancellationToken));
+        if (state == null
+            || state.CanLogin
+            || state.IsSuperuser
+            || !state.CanCreateDatabase
+            || state.CanCreateRole
+            || state.InheritsPrivileges
+            || state.CanReplicate
+            || state.BypassesRowSecurity
+            || !state.CanAssume)
+            throw new InvalidOperationException(
+                $"Backup administration role {role} is missing, unsafe, or cannot be assumed by the application account.");
+        await connection.ExecuteAsync(new CommandDefinition(
+            $"SET ROLE {QuoteIdentifier(role)}",
+            cancellationToken: cancellationToken));
     }
 
     async Task DropDrillDatabaseAsync(string database)
     {
         try
         {
-            await using var admin = new NpgsqlConnection(_connectionString);
+            await using var admin = OpenAdminConnection();
             await admin.OpenAsync();
+            await AssumeBackupAdminRoleAsync(admin, CancellationToken.None);
             await admin.ExecuteAsync($"DROP DATABASE IF EXISTS {QuoteIdentifier(database)} WITH (FORCE)");
         }
         catch { }
     }
 
-    async Task RunToolAsync(string tool, IReadOnlyList<string> arguments, CancellationToken cancellationToken)
+    async Task RunToolAsync(
+        string tool,
+        IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken,
+        NpgsqlConnectionStringBuilder connection)
     {
         var start = new ProcessStartInfo
         {
@@ -297,7 +457,7 @@ public sealed class DatabaseBackupService
             CreateNoWindow = true
         };
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
-        if (!string.IsNullOrEmpty(_connection.Password)) start.Environment["PGPASSWORD"] = _connection.Password;
+        if (!string.IsNullOrEmpty(connection.Password)) start.Environment["PGPASSWORD"] = connection.Password;
         using var process = Process.Start(start) ?? throw new InvalidOperationException($"Unable to start {tool}.");
         var outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
         var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
@@ -321,6 +481,19 @@ public sealed class DatabaseBackupService
         return string.IsNullOrWhiteSpace(_options.ToolDirectory)
             ? executable
             : Path.Combine(_options.ToolDirectory, executable);
+    }
+
+    NpgsqlConnection OpenAdminConnection()
+        => new(_adminConnectionString
+            ?? throw new InvalidOperationException(
+                "A dedicated backup administration connection is not configured."));
+
+    NpgsqlConnectionStringBuilder BuildAdminConnection(string database)
+    {
+        if (_adminConnectionString == null)
+            throw new InvalidOperationException(
+                "A dedicated backup administration connection is not configured.");
+        return new NpgsqlConnectionStringBuilder(_adminConnectionString) { Database = database };
     }
 
     string SafeBackupPath(string fileName)
@@ -361,6 +534,16 @@ public sealed class DatabaseBackupService
     static string QuoteIdentifier(string value) => $"\"{value.Replace("\"", "\"\"")}\"";
     static string LimitMessage(string value) => value.Length <= 2000 ? value.Trim() : value[..2000].Trim();
     static void TryDelete(string path) { try { if (File.Exists(path)) File.Delete(path); } catch { } }
+
+    sealed record BackupAdminRoleState(
+        bool CanLogin,
+        bool IsSuperuser,
+        bool CanCreateDatabase,
+        bool CanCreateRole,
+        bool InheritsPrivileges,
+        bool CanReplicate,
+        bool BypassesRowSecurity,
+        bool CanAssume);
 }
 
 public sealed class DatabaseBackupWorker : BackgroundService

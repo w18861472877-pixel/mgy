@@ -66,7 +66,11 @@ export const importDetailTable = (table, file, mode = 'replace', confirm = false
   return api.post('/detail/import', form, { timeout: 180000 }).then(r => r.data)
 }
 export const getWarehouses = () => api.get('/inventory/warehouses').then(r => r.data)
-export const getInventory = (period, wh) => api.get('/inventory2', { params: { period, wh } }).then(r => r.data)
+export const getInventoryPeriods = () => api.get('/inventory/periods').then(r => r.data)
+export const getInventory = (period, wh, signal) =>
+  api.get('/inventory2', { params: { period, wh }, signal }).then(r => r.data)
+export const exportInventoryUncoveredDetails = (period, wh) =>
+  api.get('/inventory/uncovered-export', { params: { period, wh }, responseType: 'blob', timeout: 180000 })
 export const getCvp = (period, company) => api.get('/cvp', { params: { period, company } }).then(r => r.data)
 export const getSkuProfitability = (period, company) => api.get('/sku-profitability', { params: { period, company } }).then(r => r.data)
 export const exportSkuPriceImpactDetails = (period, company, type = 'all') =>
@@ -156,12 +160,12 @@ export const setLlmRole = (id, role) => api.post(`/llm/${id}/role`, { role }).th
 // 流式 AI 分析（SSE）：回调 onMeta({period,model,context}) 与 onDelta(textPiece)
 export const getAiInsights = (period, company) => api.get('/ai/insights', { params: { period, company } }).then(r => r.data)
 
-export async function aiStream(question, period, company, convId, { onMeta, onInsights, onDelta, onTool, onSubagents, onSubDone, signal } = {}) {
+export async function aiStream(question, period, company, convId, { sourcePage, onMeta, onInsights, onDelta, onTool, onSubagents, onSubDone, signal } = {}) {
   const resp = await fetch('/api/ai/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...csrfHeaders('POST') },
     credentials: 'same-origin',
-    body: JSON.stringify({ question, period, company, convId }),
+    body: JSON.stringify({ question, period, company, convId, sourcePage }),
     signal
   })
   if (resp.status === 401) {
@@ -195,8 +199,18 @@ export async function aiStream(question, period, company, convId, { onMeta, onIn
   }
 }
 
-// 设计(B)角色流式：把 A 的分析结论排成研报幻灯片(HTML)。回调 onMeta({model}) / onDelta(htmlPiece) / onError(msg)
-export async function aiDesign(payload, { onMeta, onDelta, onError, signal } = {}) {
+// 设计(B)角色分批流式：每批完整性校验通过后才追加 HTML；只有服务端明确 complete=true 才允许保存。
+export async function aiDesign(payload, {
+  onMeta,
+  onPlan,
+  onResume,
+  onProgress,
+  onBatchDone,
+  onDelta,
+  onError,
+  onDone,
+  signal
+} = {}) {
   const resp = await fetch('/api/ai/design', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...csrfHeaders('POST') },
@@ -224,11 +238,19 @@ export async function aiDesign(payload, { onMeta, onDelta, onError, signal } = {
       const p = line.slice(5).trim(); if (!p) continue
       let obj; try { obj = JSON.parse(p) } catch { continue }
       if (obj.meta && onMeta) onMeta(obj.meta)
+      if (obj.plan && onPlan) onPlan(obj.plan)
+      if (obj.resume && onResume) onResume(obj.resume)
+      if (obj.progress && onProgress) onProgress(obj.progress)
+      if (obj.batchDone && onBatchDone) onBatchDone(obj.batchDone)
       if (obj.error && onError) onError(obj.error)
       if (obj.delta && onDelta) onDelta(obj.delta)
-      if (obj.done) return
+      if (obj.done) {
+        if (onDone) onDone(obj)
+        return obj
+      }
     }
   }
+  throw new Error('设计连接提前结束，系统未确认报告完整')
 }
 
 // 格式化

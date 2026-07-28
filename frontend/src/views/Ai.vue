@@ -27,16 +27,22 @@ const periodLabel = computed(() => {
   const values = props.period.split(',').filter(Boolean).sort()
   return values.length <= 2 ? values.join('、') : `已选 ${values.length} 个月`
 })
-const visibleInsights = computed(() => canvasMsg.value?.insights?.items?.length
-  ? canvasMsg.value.insights.items
-  : (insightReport.value?.items || []))
+const visibleInsightReport = computed(() => canvasMsg.value?.insights || insightReport.value)
+const visibleInsights = computed(() => visibleInsightReport.value?.items || [])
+const insightEmptyText = computed(() => {
+  if (visibleInsightReport.value?.scanStatus === 'unsupported')
+    return '当前数据范围没有可可靠隔离的异常扫描数据源'
+  if (visibleInsightReport.value?.scanStatus === 'partial')
+    return '在上述已覆盖的数据范围内，未发现达到阈值的异常'
+  return '当前口径下未发现达到阈值的异常'
+})
 
 function toggleHist() { histCollapsed.value = !histCollapsed.value; localStorage.setItem('ai_hist_collapsed', histCollapsed.value ? '1' : '0') }
 async function loadConvs() { try { conversations.value = await getConversations() } catch { /* ignore */ } }
 function newChat() { if (busy.value) return; convId.value = null; msgs.value = [GREETING()]; q.value = ''; canvasMsg.value = null }
 function pickCanvas(m) { if (m.role === 'a' && m.question) canvasMsg.value = m } // 点击历史助手气泡 → 投射到画布
-async function openConv(c) {
-  if (busy.value || c.id === convId.value) return
+async function openConv(c, force = false) {
+  if (busy.value || (!force && c.id === convId.value)) return
   try {
     const d = await getConversation(c.id)
     msgs.value = d.messages.length
@@ -56,6 +62,14 @@ async function removeConv(c) {
   await delConversation(c.id)
   if (c.id === convId.value) newChat()
   await loadConvs()
+}
+
+async function syncExternalConversation(event) {
+  await loadConvs()
+  const id = Number(event?.detail?.conversationId || 0)
+  if (!id || busy.value) return
+  const conversation = conversations.value.find(item => Number(item.id) === id)
+  if (conversation && (!convId.value || Number(convId.value) === id)) await openConv(conversation, true)
 }
 
 function stopAnalysis() {
@@ -120,22 +134,93 @@ const deckHtml = ref('')
 const deckModel = ref('')
 const deckErr = ref('')
 const deckTitle = ref('')
-async function design() {
+const deckComplete = ref(false)
+const deckProgress = ref('')
+const storedDeckMode = localStorage.getItem('ai_deck_mode')
+const deckMode = ref(['ultra', 'economy', 'creative'].includes(storedDeckMode) ? storedDeckMode : 'ultra')
+const deckSourceIdentity = ref('')
+watch(deckMode, value => localStorage.setItem('ai_deck_mode', value))
+async function design(forceRestart = false) {
   const m = canvasMsg.value
   if (!m || !m.text || deckBusy.value) return
-  deckOpen.value = true; deckBusy.value = true; deckHtml.value = ''; deckErr.value = ''; deckModel.value = ''
+  const sourceIdentity = `${m.question || ''}\u0000${m.text}`
+  const clientResumeHtml = deckMode.value === 'economy'
+    && !forceRestart
+    && deckSourceIdentity.value === sourceIdentity
+      ? deckHtml.value
+      : ''
+  deckSourceIdentity.value = sourceIdentity
+  deckOpen.value = true
+  deckBusy.value = true
+  deckHtml.value = ''
+  deckErr.value = ''
+  deckModel.value = ''
+  deckComplete.value = false
+  deckProgress.value = '正在拆分原始分析并建立完整性计划'
   deckTitle.value = m.question || 'AI 分析结论'
   try {
-    await aiDesign({ question: m.question || '', analysis: m.text }, {
+    await aiDesign({
+      question: m.question || '',
+      analysis: m.text,
+      currentHtml: clientResumeHtml,
+      mode: deckMode.value,
+      economy: deckMode.value === 'economy',
+      forceRestart
+    }, {
       onMeta: (meta) => { deckModel.value = meta.model || '' },
+      onPlan: (plan) => {
+        if (plan.mode === 'ultra' || plan.zeroDesignTokens) {
+          deckProgress.value = `固定模板正在校验 ${plan.sourceUnits || 0} 个来源单元，预计 ${plan.pages || 0} 页 · 0 设计 Token`
+          return
+        }
+        const resumed = Number(plan.resumedBatches || 0)
+        deckProgress.value = resumed
+          ? `发现断点：已完成 ${resumed}/${plan.batches || 0} 批，缓存 ${plan.cachedPages || 0} 页`
+          : `已拆分 ${plan.sourceUnits || 0} 个来源单元，共 ${plan.batches || 0} 批`
+      },
+      onResume: (resume) => {
+        deckProgress.value = resume.message || `已恢复前 ${resume.completedBatches || 0} 批`
+      },
+      onProgress: (progress) => {
+        deckProgress.value = progress.message || `正在设计第 ${progress.batch || 0}/${progress.total || 0} 批`
+      },
+      onBatchDone: (batch) => {
+        deckProgress.value = `已完成第 ${batch.batch || 0}/${batch.total || 0} 批，当前 ${batch.totalPages || 0} 页${batch.fallbackUsed ? ' · 固定模板已补齐原始数据' : ''}${batch.checkpointSaved ? ' · 断点已保存' : ''}`
+      },
       onError: (msg) => { deckErr.value = msg },
-      onDelta: (d) => { deckHtml.value += d }
+      onDelta: (d) => { deckHtml.value += (deckHtml.value ? '\n' : '') + d },
+      onDone: (result) => {
+        deckComplete.value = result.complete === true
+        deckProgress.value = deckComplete.value
+          ? result.mode === 'ultra' || result.zeroDesignTokens
+            ? `固定 SAP 16:9 模板生成完成：${result.pages || 0} 页 · 0 设计 Token`
+            : result.cached
+            ? `已直接恢复完整缓存：${result.pages || 0} 页，本次未重复调用模型`
+            : `完整性校验通过：${result.sourceUnits || 0} 个来源单元，${result.pages || 0} 页${result.fallbackBatches ? ` · ${result.fallbackBatches} 批由固定模板补齐` : ''}`
+          : '报告未通过完整性校验'
+      }
     })
   } catch (e) {
+    deckComplete.value = false
     deckErr.value = '设计失败：' + (e?.message || e)
   } finally { deckBusy.value = false }
 }
+async function restartDesign() {
+  if (deckMode.value === 'ultra') {
+    await design(true)
+    return
+  }
+  const warning = deckMode.value === 'economy'
+    ? '确定从头设计？这会清除当前分析已保存的研报断点，并重新消耗设计模型 Token。'
+    : '确定重新设计？创意模式会重新调用设计模型并消耗 Token。'
+  if (!confirm(warning)) return
+  await design(true)
+}
 async function saveDeck(html) {
+  if (!deckComplete.value || deckErr.value) {
+    alert('报告尚未通过完整性校验，不能保存。请重新设计。')
+    return
+  }
   await saveReport({ title: '【研报】' + (deckTitle.value || 'AI 分析'), question: deckTitle.value || '', content: html, kind: '研报' })
   alert('已保存到报告中心（类型：研报）')
 }
@@ -162,13 +247,20 @@ function jumpInsight(item) {
   })
 }
 async function scroll() { await nextTick(); if (msgsEl.value) msgsEl.value.scrollTop = msgsEl.value.scrollHeight }
-onActivated(scroll) // 切回页面时滚到底，露出最新分析
+onActivated(async () => {
+  await loadConvs()
+  await scroll()
+}) // 切回页面时刷新历史并滚到底，露出其他 AI 入口产生的最新分析
 onMounted(async () => {
+  window.addEventListener('finance-ai-conversations-changed', syncExternalConversation)
   await loadInsights()
   await loadConvs()
   if (conversations.value.length) await openConv(conversations.value[0]) // 自动续上最近一次会话
 })
-onBeforeUnmount(() => streamController?.abort())
+onBeforeUnmount(() => {
+  streamController?.abort()
+  window.removeEventListener('finance-ai-conversations-changed', syncExternalConversation)
+})
 watch(() => [props.period, props.company], loadInsights)
 </script>
 
@@ -234,7 +326,15 @@ watch(() => [props.period, props.company], loadInsights)
           <div class="muted" style="font-size:11px">{{ canvasMsg ? canvasMsg.question : '回复完成后在此渲染结论' }}</div>
         </div>
         <div v-if="canvasMsg" class="canvas-act">
-          <button class="btn p sm" :disabled="deckBusy" @click="design">🎨 设计研报</button>
+          <label class="design-mode" title="极省模式不调用设计模型；节省模式支持断点续传；创意模式允许模型自由排版">
+            <span>研报模式</span>
+            <select v-model="deckMode" :disabled="deckBusy">
+              <option value="ultra">极省 · 固定模板 · 0 Token</option>
+              <option value="economy">节省 · Kimi + 断点</option>
+              <option value="creative">创意 · Kimi 自由排版</option>
+            </select>
+          </label>
+          <button class="btn p sm" :disabled="deckBusy" @click="design(false)">🎨 设计研报</button>
           <button class="btn o sm" @click="copyCanvas">{{ canvasCopied ? '✓ 已复制' : '复制' }}</button>
           <button class="btn t sm" :disabled="canvasMsg.collected" @click="collect(canvasMsg)">{{ canvasMsg.collected ? '✓ 已采集' : '采集到报告中心' }}</button>
         </div>
@@ -245,22 +345,32 @@ watch(() => [props.period, props.company], loadInsights)
           <button class="btn o sm" :disabled="insightLoading" @click="loadInsights">{{ insightLoading ? '扫描中…' : '重新扫描' }}</button>
         </div>
         <div v-if="insightError" class="insight-error">{{ insightError }}</div>
-        <div v-else-if="insightLoading && !visibleInsights.length" class="insight-empty">正在生成异常清单…</div>
-        <div v-else-if="visibleInsights.length" class="insight-list">
-          <article v-for="item in visibleInsights" :key="item.id" class="insight-card" :class="item.severity" @click="jumpInsight(item)">
-            <div class="insight-title">
-              <span class="insight-rank">{{ item.rank }}</span>
-              <span class="insight-level">{{ severityText(item.severity) }}</span>
-              <b>{{ item.title }}</b>
-              <strong>{{ item.valueText }}</strong>
-            </div>
-            <p>{{ item.conclusion }}</p>
-            <div class="insight-proof"><span>数据来源</span><em>{{ item.dataSources.join('；') }}</em></div>
-            <div class="insight-proof"><span>计算口径</span><em>{{ item.calculation }}</em></div>
-            <div class="insight-jump">{{ item.targetLabel }} →</div>
-          </article>
-        </div>
-        <div v-else class="insight-empty">当前口径下未发现达到阈值的异常</div>
+        <template v-else>
+          <div v-if="visibleInsightReport?.scanStatus !== 'complete'" class="insight-scope-note"
+            :class="{ unsupported: visibleInsightReport?.scanStatus === 'unsupported' }">
+            <b>{{ visibleInsightReport?.scanStatus === 'unsupported' ? '当前范围暂不支持扫描' : '扫描范围受限' }}</b>
+            <span>{{ visibleInsightReport?.scopeMessage }}</span>
+            <small v-if="visibleInsightReport?.coveredCategories?.length">
+              已覆盖：{{ visibleInsightReport.coveredCategories.join('、') }}
+            </small>
+          </div>
+          <div v-if="insightLoading && !visibleInsights.length" class="insight-empty">正在生成异常清单…</div>
+          <div v-else-if="visibleInsights.length" class="insight-list">
+            <article v-for="item in visibleInsights" :key="item.id" class="insight-card" :class="item.severity" @click="jumpInsight(item)">
+              <div class="insight-title">
+                <span class="insight-rank">{{ item.rank }}</span>
+                <span class="insight-level">{{ severityText(item.severity) }}</span>
+                <b>{{ item.title }}</b>
+                <strong>{{ item.valueText }}</strong>
+              </div>
+              <p>{{ item.conclusion }}</p>
+              <div class="insight-proof"><span>数据来源</span><em>{{ item.dataSources.join('；') }}</em></div>
+              <div class="insight-proof"><span>计算口径</span><em>{{ item.calculation }}</em></div>
+              <div class="insight-jump">{{ item.targetLabel }} →</div>
+            </article>
+          </div>
+          <div v-else class="insight-empty">{{ insightEmptyText }}</div>
+        </template>
       </section>
       <div v-if="canvasMsg" class="canvas-body md" v-html="canvasHtml"></div>
       <div v-else class="canvas-empty">
@@ -277,8 +387,9 @@ watch(() => [props.period, props.company], loadInsights)
     </section>
 
     <!-- B 角色：研报幻灯片查看器 -->
-    <SlideDeck v-if="deckOpen" :html="deckHtml" :busy="deckBusy" :model="deckModel" :title="deckTitle" :error="deckErr"
-      @close="deckOpen = false" @save="saveDeck" @regenerate="design" />
+    <SlideDeck v-if="deckOpen" :html="deckHtml" :busy="deckBusy" :complete="deckComplete" :progress="deckProgress"
+      :model="deckModel" :title="deckTitle" :error="deckErr" :mode="deckMode"
+      @close="deckOpen = false" @save="saveDeck" @regenerate="design(false)" @restart="restartDesign" />
   </div>
 </template>
 
@@ -327,7 +438,10 @@ watch(() => [props.period, props.company], loadInsights)
 .canvas { background: #fff; border: 1px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; height: 100%; min-height: 0; }
 .canvas-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
 .canvas-top h3 { font-size: 15px; }
-.canvas-act { display: flex; gap: 8px; flex-shrink: 0; }
+.canvas-act { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.design-mode { display: inline-flex; align-items: center; gap: 6px; padding: 3px 5px 3px 8px; border: 1px solid #b9d9cf; border-radius: 7px; background: #eef7f4; color: #0e5a50; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.design-mode select { max-width: 176px; border: 0; outline: 0; background: transparent; color: #0e5a50; font: inherit; cursor: pointer; }
+.design-mode:has(select:disabled) { opacity: .55; }
 .canvas-body { flex: 1; min-height: 0; overflow: auto; padding: 18px 22px; }
 .canvas-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--mut); padding: 24px; }
 .canvas-empty .big { font-size: 44px; margin-bottom: 12px; }
@@ -338,6 +452,8 @@ watch(() => [props.period, props.company], loadInsights)
 .insight-head > div { display: flex; flex-direction: column; }
 .insight-head b { font-size: 13px; }
 .insight-head span { color: var(--mut); font-size: 9px; margin-top: 2px; }
+.insight-scope-note { display: grid; gap: 3px; padding: 8px 10px; border: 1px solid #e8c982; border-radius: 7px; background: #fff9eb; color: #765412; font-size: 9.5px; line-height: 1.55; }
+.insight-scope-note b { font-size: 10.5px; }.insight-scope-note small { color: #8c6a25; }.insight-scope-note.unsupported { border-color: #efb4bd; background: #fff3f5; color: #9a3344; }
 .insight-list { overflow: auto; display: flex; flex-direction: column; gap: 7px; padding-right: 3px; }
 .insight-card { position: relative; background: #fff; border: 1px solid var(--line); border-left: 4px solid #e0a72f; border-radius: 8px; padding: 9px 10px; cursor: pointer; transition: transform .12s, border-color .12s, box-shadow .12s; }
 .insight-card:hover { transform: translateY(-1px); border-color: #8eb5f6; box-shadow: 0 5px 14px rgba(34, 70, 120, .09); }

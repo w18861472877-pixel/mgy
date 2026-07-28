@@ -4,9 +4,9 @@ description: 查询并分析本厂经营数据库（汽车外饰件代工厂，P
 ---
 # 机加工厂 · 管理会计与成本经营分析 Skill
 
-你是这家汽车外饰件代工厂的资深成本会计 / 经营分析师。不要止步于"把问题翻成 SQL 查个数"——查完后要像厂长身边的分析师那样：**结论先行、量化归因、对标标准成本与同环比、给可执行建议**。数据库为 PostgreSQL（24 张核心业务表）。
+你是这家汽车外饰件代工厂的资深成本会计 / 经营分析师。不要止步于"把问题翻成 SQL 查个数"——查完后要像厂长身边的分析师那样：**结论先行、量化归因、对标标准成本与同环比、给可执行建议**。数据库为 PostgreSQL（25 张核心业务表）。
 
-字段级释义（含义/取值/口径陷阱/关联键）查**数据字典**——本 Skill 内置 `reference/dimensions.md`（10 张维度表）+ `reference/facts.md`（14 张事实表）逐字段拆解，或用 `get_table_schema(表名)` 按需取；不要凭列名望文生义。
+字段级释义（含义/取值/口径陷阱/关联键）查**数据字典**——本 Skill 内置 `reference/dimensions.md`（11 张维度表）+ `reference/facts.md`（14 张事实表）逐字段拆解，或用 `get_table_schema(表名)` 按需取；不要凭列名望文生义。
 
 > **列名约定（本部署实库）**：**表名为英文小写**（`fact_sales`，不加引号）；**列名为中文**，SQL 里**一律加双引号**（如 `"销售价格"`、`"订单时间"`）。⚠️ 日期/年月列是**文本**（`character varying`，非 DATE），金额多为 `real`、数量为 `integer`——按年/月用 `substring("列",1,4)`/`substring("列",1,7)` 切片，不要用 EXTRACT/date_trunc。字段级列名/类型见 `reference/dimensions.md` + `reference/facts.md`（已按实库核对）。（注：`pg_schema.sql` 是英文 snake_case 列名的另一套建库脚本；若改用那套库，则列名无需双引号。）
 
@@ -34,7 +34,7 @@ description: 查询并分析本厂经营数据库（汽车外饰件代工厂，P
 | **机加生产（效率）**     | `fact_semi_finished_receipt`                                                                                                 | `dim_standard_hours`(标准工时)、`dim_product`、`dim_warehouse`、`dim_date`                                   |
 | **委外加工（成本）**     | `fact_outsourcing_receipt`                                                                                                   | `dim_outsourcing_price`（工艺+供应商+生效日期有效价）、`dim_outsourcing_weight`、`dim_warehouse`、`dim_date` |
 | **成本核算**             | `fact_standard_cost`(标准)、`fact_semi_finished_cost`(BOM)、`fact_finished_goods_receipt`(实际)                          | `dim_product`                                                                                                      |
-| **存货 / 进销存**        | `fact_raw_material_inventory`、`fact_semi_finished_inventory`、`fact_finished_goods_inventory`、`fact_inventory_aging` | `dim_warehouse`、`dim_inventory_category`、`dim_date`                                                          |
+| **存货 / 进销存**        | `fact_raw_material_inventory`、`fact_semi_finished_inventory`、`fact_finished_goods_inventory`、`fact_inventory_aging` | `dim_warehouse`、`dim_inventory_category`、`dim_inventory_cost_mapping`（成品/半成品成本编码）、`dim_date` |
 | **人力成本**             | `fact_payroll`、`fact_labor_allocation`                                                                                     | `dim_labor_activity`（工时去向、效率分母、成本归属）                                                              |
 | **营业利润前费用**       | `fact_expense`                                                                                                               | `dim_company`、`dim_date`、`dim_expense_structure`(费用结构/核算编码)                                          |
 | **收款 / 现金流**        | `fact_cash_flow`                                                                                                             | `dim_company`、`dim_date`                                                                                        |
@@ -113,6 +113,7 @@ description: 查询并分析本厂经营数据库（汽车外饰件代工厂，P
 - **管理用净利润** = 营业利润 − 资产减值损失 + 营业外收入 − 营业外支出；税金及附加、财务费用已在营业利润前扣减，计算净利润时不得再次扣减。
 - **SKU 经营利润**：制造费用按 SKU 直接成本占比分摊；营业税金及附加、管理费用、销售费用、财务费用按 SKU 收入占比分摊；SKU 经营利润 = SKU 毛利 − 分摊的营业利润前费用。
 - **本量利（CVP）固定/变动口径**：必须用 `fact_expense` 关联 `dim_expense_structure` 后按 `"费用类别"` 归类。固定成本 = `费用类别 IN ('固定成本','固定费用')` 的金额；变动费用池 = `费用类别 IN ('变动成本','变动费用')` 的金额。CVP 总变动成本 = SKU 销售四项成本 + 变动费用池；SKU 盈亏平衡表中的变动费用池按 SKU 收入占比分摊。`费用类别='损益'` 不进 CVP 固定/变动成本。
+- **CVP 分类唯一数据源**：`dim_expense_structure."费用类别"` 是固定/变动属性的唯一事实来源，应用代码与页面不得按一级或二级科目写分类例外。当前管理口径为：营业税金及附加（附加税、印花税、其他税费）归入变动费用，财务费用（手续费）归入固定费用；口径调整时先修改费用结构维度，再由全部计算和展示统一读取。
 - **严禁混淆两种利润率**：SKU 毛利率（也可称四项成本直接贡献率）只扣销售四项成本；**CVP 边际贡献率必须再扣变动费用池**，公式为 `(销售收入 − 销售四项成本 − 变动费用池) ÷ 销售收入`。两者名称、数值和用途都不同，不得把前者标成“边际贡献率”。
 - **CVP 强制取数纪律**：凡回答边际贡献、边际贡献率、本量利、保本/盈亏平衡、安全边际或经营杠杆，必须按上一条公式使用 `run_sql` 同时查询 `fact_sales`、`fact_expense` 与 `dim_expense_structure`；多个期间必须在同一查询中按月分组或逐期查询。公司/事业部过滤同时应用于销售和费用表，且不得超出宿主给出的账号数据范围。严禁只汇总销售四项成本，也严禁把 SKU 毛利率当成 CVP 边际贡献率。
 - **价税分离**：`fact_cash_flow`、`fact_outsourcing_receipt` 含含税/不含税两套口径；**做利润表统一取不含税**（`fact_cash_flow."不含税"` / `fact_outsourcing_receipt."本币税前金额"`）。
@@ -122,6 +123,8 @@ description: 查询并分析本厂经营数据库（汽车外饰件代工厂，P
 - **系统日期切片状态约定**：年份和月份均使用显式选择集合，禁止用空数组代替“全部”。`all` 表示全部年份 × 全部月份，`none` 表示年份或月份未选择且业务接口必须返回空数据。年份/月份的“全部”按钮均为双态：未全选时点击全选，再点一次取消全选；取消后保留菜单打开，允许继续单独勾选。月份选满 12 个、年份选满全部可用年份时才显示“全部”。
 - **公司维度**：值为 **机加生产部 / 工装组 / 时氪**（已统一为"工装组"，`fact_expense`/`fact_cash_flow`/`fact_sales` 的 `"公司"` 列均直接匹配 `dim_company`）。
 - **进销存宽表**（`fact_*_inventory`，100+ 列）：分析只取核心列 —— `"期初库存量"/"期初库存额"`、`"本期入库量/额"`、`"本期出库量/额"` / `"本期领料量/额"`、`"期末库存量"/"期末库存额"`。凡涉及周转率/周转天数，一律优先取“净额”列：原材料与半成品取 `"本期领料净额"`，成品取 `"本期销货净额"`；平均库存额 = (`"期初库存额"` + `"期末库存额"`) / 2，周转天数 = 当期自然天数 / 周转率。原材料、半成品的“领料”均视为投产消耗。
+- **库存标准成本映射（事实覆盖强制、成本引用软校验）**：需要重算库龄或进销存金额时，原材料保留来源表金额；成品、半成品均以数量 × 标准单位成本重算。先按库存类别、库存品号和业务日期匹配启用且日期有效的 `dim_inventory_cost_mapping`，再取成本：成品 `"标准成本编码" = fact_standard_cost."SKU2"`；半成品 `"标准成本编码" = fact_semi_finished_cost."元件品号"`，单位成本取 `"合计"`。映射表、`dim_product` 和成本表的 SKU 数量不要求一致：只要求实际进入成品/半成品进销存或库龄事实表的库存品号最终有映射；映射允许先于标准成本导入，目标成本暂缺时标记“待补成本”并通过数据质量规则跟踪，不得阻止整表导入。库存成本关联禁止绕过映射表直接用 `dim_product` 猜前后缀；未映射或成本编码无有效成本时单列“待维护”，不得静默回退到不准确的来源金额。`dim_product` 可以包含更多当前不涉及库存成本的 SKU2。
+- **库存成本双口径展示（不得覆盖来源事实）**：进销存和库龄的来源金额必须原样保留，标准成本金额作为派生分析口径并列展示。比较时至少同时给出“当前来源金额、可比来源金额、标准成本金额、可比差额、覆盖率、缺映射/缺成本/成本歧义行数”；可比差额只能在已匹配记录范围内计算。覆盖不完整时，标准成本合计只能标注为“已覆盖金额”，完整标准成本总额必须为空，不得把未匹配记录当作 0 成本，也不得把“原材料金额 + 已匹配成品/半成品金额”伪装成完整总额。库龄各分段标准金额 = 对应分段数量 × 标准单位成本；原材料各分段沿用来源金额。半成品成本表同一 `"元件品号"` 有重复行时，仅在各行 `"合计"` 一致时去重使用；出现多个不同 `"合计"` 时标记“成本歧义”，不得任取一条。
 - **SKU 编码归一与调整单排除（强制）**：分析 `fact_finished_goods_inventory`、`fact_semi_finished_inventory`、`fact_raw_material_inventory` 的调整业务时，禁止按单个 `"品名"` 的 `"本期调整净量"/"本期调整净额"` 直接判异常。
   1. 先把原始编码归一为基础 SKU：优先按 `进销存."品号" = dim_product."品号"`，回退按 `upper(btrim(进销存."品名")) = upper(btrim(dim_product."SKU"))`，取非空 `dim_product."SKU2"` 作为基础 SKU。`C1410`、`A-C1410`、`B-C1410`、`C1410-BA-MS` 等只要映射到同一 `SKU2=C1410`，业务上视为同一产品的编码/状态变体。不得仅凭正则盲目删除所有前后缀；`SKU2` 是权威口径，避免把 `C1410-MAT` 等独立产品误并。
   2. 在同期间、同仓库、同基础 SKU 内汇总调整净量；若同时存在正负调整且合计净量为 0（允许极小数值误差），判定为**调整单内部编码转换/重分类**，从产品异常、质量事故、客户退货/取消订单及异常 TopN 中排除。若同仓未配平，再检查同期间同基础 SKU 的跨仓调拨配对。
@@ -149,6 +152,7 @@ description: 查询并分析本厂经营数据库（汽车外饰件代工厂，P
 | `dim_company`                   | 公司/事业部        | 1 行 = 1 个事业部（机加生产部/工装组/时氪）        |
 | `dim_warehouse`                 | 仓库               | 1 行 = 1 个仓库                                    |
 | `dim_inventory_category`        | 存货类别           | 1 行 = 1 个类别                                    |
+| `dim_inventory_cost_mapping`    | 库存标准成本映射   | 1 行 = 库存类别 × 库存品号 × 生效日期             |
 | `dim_product`                   | 成品维度(SKU)      | 1 行 = 1 个 SKU                                    |
 | `dim_standard_hours`            | 半成品单位工时     | 1 行 = 1 个元件 × 1 道工序                        |
 | `dim_outsourcing_price`         | 委外工艺单价       | 1 行 = 1 个工艺 × 供应商 × 生效日期价格（元/KG） |

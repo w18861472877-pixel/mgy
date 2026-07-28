@@ -19,6 +19,7 @@ const loading = ref(false)
 const error = ref('')
 const currentTime = ref(new Date())
 let greetingTimer = null
+let loadRequestId = 0
 const expanded = ref({
   制造费用: false,
   管理费用: false,
@@ -865,6 +866,7 @@ function render() {
 }
 
 async function load() {
+  const requestId = ++loadRequestId
   loading.value = true
   error.value = ''
   ytdData.value = null
@@ -879,6 +881,7 @@ async function load() {
       yearPeriod ? getOverview(yearPeriod, props.company) : Promise.resolve(null)
     ])
     const ytd = await getYtdOverview(props.period, props.company, current)
+    if (requestId !== loadRequestId) return
     data.value = current
     ytdData.value = ytd
     prevMonthData.value = prevMonth
@@ -886,9 +889,9 @@ async function load() {
     await nextTick()
     render()
   } catch (e) {
-    error.value = '加载失败：' + (e?.response?.data?.detail || e.message)
+    if (requestId === loadRequestId) error.value = '加载失败：' + (e?.response?.data?.detail || e.message)
   } finally {
-    loading.value = false
+    if (requestId === loadRequestId) loading.value = false
   }
 }
 
@@ -904,18 +907,13 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  loadRequestId++
   if (greetingTimer) window.clearInterval(greetingTimer)
   window.removeEventListener('resize', onResize)
   flowChart?.dispose()
 })
 
-watch(() => [props.period, props.company], () => {
-  aiRequestController?.abort()
-  aiMessages.value = []
-  aiQuestion.value = ''
-  aiError.value = ''
-  load()
-})
+watch(() => [props.period, props.company], load)
 watch(() => props.unit, render)
 </script>
 

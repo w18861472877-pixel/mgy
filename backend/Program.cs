@@ -30,15 +30,17 @@ var dataProtection = builder.Services.AddDataProtection()
 if (OperatingSystem.IsWindows()) dataProtection.ProtectKeysWithDpapi();
 builder.Services.AddSingleton<ModelKeyProtector>();
 
-var connStr = builder.Configuration.GetConnectionString("Pg")
-    ?? "Host=127.0.0.1;Port=5433;Database=postgres;Username=postgres;Password=postgres";
+var connStr = DatabaseConnectionResolver.Resolve(
+    builder.Configuration.GetConnectionString("Pg"),
+    builder.Configuration);
+await DatabasePrivilegeGuard.EnsureLeastPrivilegeAsync(connStr);
 var slowRequestMs = builder.Configuration.GetValue("Monitoring:SlowRequestMs", 800);
 var slowSqlMs = builder.Configuration.GetValue("Monitoring:SlowSqlMs", 500);
 var maxMonitorEvents = builder.Configuration.GetValue("Monitoring:MaxMemoryEvents", 2000);
 var sessionHours = Math.Clamp(builder.Configuration.GetValue("Security:SessionHours", 12), 1, 168);
 var secureCookies = builder.Configuration.GetValue("Security:Cookies:Secure", false);
 var knownDefaultPasswords = builder.Configuration.GetSection("Security:PasswordPolicy:KnownDefaults").Get<string[]>() ?? ["123456"];
-var minimumPasswordLength = Math.Clamp(builder.Configuration.GetValue("Security:PasswordPolicy:MinimumLength", 12), 10, 128);
+var minimumPasswordLength = Math.Clamp(builder.Configuration.GetValue("Security:PasswordPolicy:MinimumLength", 8), 8, 128);
 var systemMonitor = new SystemMonitor(Path.Combine(builder.Environment.ContentRootPath, "logs"), slowRequestMs, slowSqlMs, maxMonitorEvents);
 builder.Services.AddSingleton(systemMonitor);
 builder.Services.AddHostedService(sp => new SqlMonitorWorker(connStr, sp.GetRequiredService<SystemMonitor>()));
@@ -49,13 +51,19 @@ var backupOptions = new BackupOptions(
     builder.Configuration.GetValue("Backup:MaxFiles", 30),
     builder.Configuration.GetValue("Backup:Directory", "backups") ?? "backups",
     builder.Configuration.GetValue("Backup:ToolDirectory", "") ?? "",
-    builder.Configuration.GetValue("Backup:CommandTimeoutMinutes", 15));
+    builder.Configuration.GetValue("Backup:CommandTimeoutMinutes", 15),
+    builder.Configuration.GetValue("Backup:AdminRole", "") ?? "",
+    builder.Configuration.GetValue("Backup:AdminConnectionString", "") ?? "",
+    builder.Configuration.GetValue("Backup:RestoreTemplateDatabase", "template0") ?? "template0");
 var databaseBackup = new DatabaseBackupService(connStr, backupOptions, builder.Environment.ContentRootPath);
 builder.Services.AddSingleton(databaseBackup);
 builder.Services.AddHostedService(sp => new DatabaseBackupWorker(
     sp.GetRequiredService<DatabaseBackupService>(), sp.GetRequiredService<SystemMonitor>()));
 var aiInsightService = new AiInsightService(connStr);
 builder.Services.AddSingleton(aiInsightService);
+var aiScopedDataTools = new AiScopedDataTools(connStr);
+await aiScopedDataTools.EnsureDatabaseSecurityAsync();
+builder.Services.AddSingleton(aiScopedDataTools);
 var aiAbuseGuard = new AiAbuseGuard(connStr, builder.Configuration);
 builder.Services.AddSingleton(aiAbuseGuard);
 var dataScopeGuard = new DataScopeGuard(connStr, builder.Configuration);
@@ -84,10 +92,12 @@ app.UseRequestMonitoring(systemMonitor);
 NpgsqlConnection Db() => new(connStr);
 var httpRaw = new HttpClient { Timeout = Timeout.InfiniteTimeSpan }; // 原生流式：超时由请求取消令牌控制
 
-// 启动迁移：模型配置、服务端会话、密码哈希与 AI 会话所有权
-using (var initDb = Db())
-    try
-    {
+// 数据库结构迁移必须由独立迁移管理员执行，运行账号默认不具备 DDL/对象所有权。
+if (builder.Configuration.GetValue("Database:RunStartupMigrations", false))
+{
+    using (var initDb = Db())
+        try
+        {
         await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS llm_config(
             id serial PRIMARY KEY,
             provider text NOT NULL DEFAULT '',
@@ -142,6 +152,23 @@ using (var initDb = Db())
         await initDb.ExecuteAsync("ALTER TABLE ai_report ADD COLUMN IF NOT EXISTS owner_user_id int REFERENCES app_user(id)");
         await initDb.ExecuteAsync("ALTER TABLE ai_report ADD COLUMN IF NOT EXISTS data_scope text NOT NULL DEFAULT ''");
         await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_ai_report_owner_time ON ai_report(owner_user_id, created_at DESC)");
+        await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS ai_design_draft(
+            owner_user_id int NOT NULL REFERENCES app_user(id) ON DELETE CASCADE,
+            source_hash char(64) NOT NULL,
+            data_scope text NOT NULL DEFAULT '',
+            question text NOT NULL DEFAULT '',
+            content text NOT NULL DEFAULT '',
+            completed_batches int NOT NULL DEFAULT 0,
+            total_batches int NOT NULL DEFAULT 0,
+            source_units int NOT NULL DEFAULT 0,
+            page_count int NOT NULL DEFAULT 0,
+            status text NOT NULL DEFAULT 'draft',
+            model text NOT NULL DEFAULT '',
+            skill_version text NOT NULL DEFAULT '',
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY(owner_user_id,source_hash))");
+        await initDb.ExecuteAsync("CREATE INDEX IF NOT EXISTS idx_ai_design_draft_updated ON ai_design_draft(owner_user_id,updated_at DESC)");
         await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS ai_usage_daily(
             user_id int NOT NULL REFERENCES app_user(id) ON DELETE CASCADE,
             usage_date date NOT NULL,
@@ -254,6 +281,40 @@ using (var initDb = Db())
             ON fact_standard_cost(""SKU2"",""生效日期"") WHERE COALESCE(TRIM(""SKU2""),'')<>''");
         await initDb.ExecuteAsync(@"CREATE INDEX IF NOT EXISTS idx_standard_cost_active
             ON fact_standard_cost(""SKU2"",""状态"",""生效日期"" DESC)");
+        // 库存标准成本映射：库存品号直接映射到成品 SKU2 或半成品元件品号。
+        // 原材料不进入本表，继续使用来源表金额。
+        await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS dim_inventory_cost_mapping (
+            ""库存类别"" text NOT NULL,
+            ""库存品号"" text NOT NULL,
+            ""库存品名"" text,
+            ""标准成本编码"" text NOT NULL,
+            ""生效日期"" date NOT NULL,
+            ""失效日期"" date,
+            ""状态"" text NOT NULL DEFAULT '启用',
+            ""备注"" text,
+            CONSTRAINT dim_inventory_cost_mapping_category_ck CHECK (btrim(""库存类别"") IN ('成品','半成品')),
+            CONSTRAINT dim_inventory_cost_mapping_item_ck CHECK (btrim(""库存品号"")<>''),
+            CONSTRAINT dim_inventory_cost_mapping_cost_code_ck CHECK (btrim(""标准成本编码"")<>''),
+            CONSTRAINT dim_inventory_cost_mapping_status_ck CHECK (btrim(""状态"") IN ('启用','停用')),
+            CONSTRAINT dim_inventory_cost_mapping_date_ck CHECK (""失效日期"" IS NULL OR ""失效日期"">""生效日期"")
+        )");
+        // 云端表由受控迁移账号持有；应用账号只有业务 DML 权限，不能重复执行表级 DDL。
+        // 仅当当前连接拥有该表时补建索引和注释，避免启动迁移中断并跳过后续兼容升级。
+        var ownsInventoryCostMapping = await initDb.ExecuteScalarAsync<bool>(@"
+            SELECT pg_get_userbyid(c.relowner)=current_user
+            FROM pg_class c
+            WHERE c.oid='dim_inventory_cost_mapping'::regclass");
+        if (ownsInventoryCostMapping)
+        {
+            await initDb.ExecuteAsync(@"CREATE UNIQUE INDEX IF NOT EXISTS idx_inventory_cost_mapping_version
+                ON dim_inventory_cost_mapping(""库存类别"",""库存品号"",""生效日期"")");
+            await initDb.ExecuteAsync(@"CREATE INDEX IF NOT EXISTS idx_inventory_cost_mapping_lookup
+                ON dim_inventory_cost_mapping(""库存类别"",""库存品号"",""状态"",""生效日期"" DESC)");
+            await initDb.ExecuteAsync(@"CREATE INDEX IF NOT EXISTS idx_inventory_cost_mapping_cost_code
+                ON dim_inventory_cost_mapping(""库存类别"",""标准成本编码"",""状态"")");
+            await initDb.ExecuteAsync(@"COMMENT ON TABLE dim_inventory_cost_mapping IS
+                '库存标准成本映射：只需覆盖实际库存事实品号；目标成本允许随后补齐，不要求映射表、成品 SKU 表和成本表数量一致'");
+        }
         // 委外计价规则按委外进货品名匹配：空品名为工艺通用价，非空品名为品名专用价。
         // 旧数据按单位自动识别为按重量；按件规则不再依赖子件重量表。
         // 兼容上一版刚增加的“品号”字段：升级时原位改名，保留已经维护的值和字段顺序。
@@ -607,14 +668,19 @@ using (var initDb = Db())
         await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS budget_design_message(
             id serial PRIMARY KEY, session_id int NOT NULL, role text NOT NULL, content text,
             created_at timestamp DEFAULT now())");
-    }
-    catch (Exception ex)
-    {
-        Console.Error.WriteLine($"[startup migration] {ex}");
-    }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[startup migration] {ex}");
+        }
+}
+else
+{
+    Console.WriteLine("[database-security] startup DDL migrations are disabled for the runtime role");
+}
 
 // ── 装配共享状态 + 启动种子模板 ──
-var state = AppState.Build(app);
+var state = AppState.Build(app, connStr);
 await BudgetEndpoints.SeedManufacturingTemplates(state);
 
 static string NormPeriod(string? p)
@@ -637,6 +703,33 @@ static List<string> PeriodParts(string? period)
             .ToList();
 static bool PeriodIncludes(string period, string month)
     => period == "all" || PeriodParts(period).Any(value => value.Length == 4 ? month.StartsWith(value + "-", StringComparison.Ordinal) : month == value);
+static string? ResolveAvailablePeriod(IReadOnlyList<string> availablePeriods, string requested)
+{
+    if (requested == "all") return availablePeriods.LastOrDefault();
+    var requestedValues = PeriodParts(requested);
+    if (requestedValues.Count > 1)
+    {
+        var selected = availablePeriods
+            .Where(month => requestedValues.Any(value => value.Length == 4
+                ? month.StartsWith(value + "-", StringComparison.Ordinal)
+                : month == value))
+            .ToList();
+        if (selected.Count > 0) return selected[^1];
+        var latestRequestedMonth = requestedValues.Where(value => value.Length == 7)
+            .OrderBy(value => value, StringComparer.Ordinal)
+            .LastOrDefault();
+        if (latestRequestedMonth != null)
+            return availablePeriods.Where(x => string.CompareOrdinal(x, latestRequestedMonth) <= 0).LastOrDefault();
+    }
+    if (Regex.IsMatch(requested, @"^\d{4}$"))
+        return availablePeriods.Where(x => x.StartsWith(requested + "-", StringComparison.Ordinal)).LastOrDefault();
+    if (Regex.IsMatch(requested, @"^\d{4}-\d{2}$"))
+    {
+        if (availablePeriods.Contains(requested)) return requested;
+        return availablePeriods.Where(x => string.CompareOrdinal(x, requested) <= 0).LastOrDefault();
+    }
+    return availablePeriods.LastOrDefault();
+}
 static string Where(string period, string col)
 {
     if (period == "all") return "1=1";
@@ -661,7 +754,7 @@ static string NormCompany(string? c) => string.IsNullOrWhiteSpace(c) || c == "al
 static string CompanyAnd(string company, string col = "公司")
     => company == "all" ? "" : $" AND \"{col}\"='{company.Replace("'", "''")}'";
 
-app.MapGet("/", () => Results.Ok(new { ok = true, service = "FinanceApi v0.7.0" }));
+app.MapGet("/", () => Results.Ok(new { ok = true, service = "FinanceApi v0.8.0" }));
 app.MapGet("/api/health", async () =>
 {
     try { using var db = Db(); await db.ExecuteScalarAsync<int>("SELECT 1"); return Results.Ok(new { db = "ok" }); }
@@ -920,6 +1013,205 @@ static string ConvertLaborAllocationCsvToCsv(string csvText)
         output.AppendLine(string.Join(',', wanted.Select(column => CsvCell(values.GetValueOrDefault(column)))));
     }
     return output.ToString();
+}
+static string NormalizeZipEntryPath(string path)
+{
+    var parts = new List<string>();
+    foreach (var part in (path ?? "").Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries))
+    {
+        if (part == ".") continue;
+        if (part == "..")
+        {
+            if (parts.Count == 0) throw new InvalidDataException("Excel 工作表路径无效");
+            parts.RemoveAt(parts.Count - 1);
+            continue;
+        }
+        parts.Add(part);
+    }
+    return string.Join('/', parts);
+}
+static ZipArchiveEntry FindWorkbookSheetEntry(ZipArchive archive, string sheetName)
+{
+    var workbookEntry = archive.GetEntry("xl/workbook.xml")
+        ?? throw new InvalidDataException("Excel 文件缺少工作簿定义");
+    var relationshipsEntry = archive.GetEntry("xl/_rels/workbook.xml.rels")
+        ?? throw new InvalidDataException("Excel 文件缺少工作表关系定义");
+    XNamespace spreadsheetNs = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    XNamespace officeRelationshipNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    XNamespace packageRelationshipNs = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+    XDocument workbook;
+    using (var stream = workbookEntry.Open()) workbook = XDocument.Load(stream);
+    var sheet = workbook.Descendants(spreadsheetNs + "sheet")
+        .FirstOrDefault(item => string.Equals((string?)item.Attribute("name"), sheetName, StringComparison.Ordinal));
+    if (sheet == null) throw new InvalidDataException($"Excel 文件中未找到“{sheetName}”工作表，请使用系统下载的映射模板");
+    var relationshipId = (string?)sheet.Attribute(officeRelationshipNs + "id");
+    if (string.IsNullOrWhiteSpace(relationshipId)) throw new InvalidDataException($"“{sheetName}”工作表缺少关系标识");
+
+    XDocument relationships;
+    using (var stream = relationshipsEntry.Open()) relationships = XDocument.Load(stream);
+    var relationship = relationships.Descendants(packageRelationshipNs + "Relationship")
+        .FirstOrDefault(item => string.Equals((string?)item.Attribute("Id"), relationshipId, StringComparison.Ordinal));
+    var target = (string?)relationship?.Attribute("Target");
+    if (string.IsNullOrWhiteSpace(target)) throw new InvalidDataException($"无法定位“{sheetName}”工作表内容");
+    var entryPath = target.StartsWith('/') ? target.TrimStart('/') : "xl/" + target;
+    entryPath = NormalizeZipEntryPath(entryPath);
+    return archive.GetEntry(entryPath)
+        ?? throw new InvalidDataException($"Excel 文件缺少“{sheetName}”工作表内容");
+}
+static List<(int RowNumber, List<string> Cells)> ReadWorkbookSheetRows(byte[] bytes, string sheetName)
+{
+    using var memory = new MemoryStream(bytes, writable: false);
+    using var archive = new ZipArchive(memory, ZipArchiveMode.Read, leaveOpen: false);
+    XNamespace ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    var sharedStrings = new List<string>();
+    var sharedEntry = archive.GetEntry("xl/sharedStrings.xml");
+    if (sharedEntry != null)
+    {
+        using var sharedStream = sharedEntry.Open();
+        var sharedDoc = XDocument.Load(sharedStream);
+        sharedStrings.AddRange(sharedDoc.Descendants(ns + "si")
+            .Select(item => string.Concat(item.Descendants(ns + "t").Select(text => text.Value))));
+    }
+
+    var sheetEntry = FindWorkbookSheetEntry(archive, sheetName);
+    XDocument sheet;
+    using (var sheetStream = sheetEntry.Open()) sheet = XDocument.Load(sheetStream);
+    var result = new List<(int RowNumber, List<string> Cells)>();
+    foreach (var row in sheet.Descendants(ns + "row"))
+    {
+        var cellsByColumn = row.Elements(ns + "c")
+            .Select(cell => new
+            {
+                Column = ExcelColumnIndex((string?)cell.Attribute("r") ?? ""),
+                Value = ExcelCellText(cell, sharedStrings, ns)
+            })
+            .Where(cell => cell.Column > 0)
+            .ToList();
+        if (cellsByColumn.Count == 0) continue;
+        var values = Enumerable.Repeat("", cellsByColumn.Max(cell => cell.Column)).ToList();
+        foreach (var cell in cellsByColumn) values[cell.Column - 1] = cell.Value;
+        result.Add(((int?)row.Attribute("r") ?? result.Count + 1, values));
+    }
+    return result;
+}
+static IReadOnlyList<string> InventoryCostMappingImportColumns() =>
+[
+    "库存类别", "库存品号", "库存品名", "标准成本编码", "生效日期", "失效日期", "状态", "备注"
+];
+static string NormalizeInventoryCostMappingColumnName(string name)
+{
+    var normalized = NormalizeCsvColumnName(name);
+    return normalized switch
+    {
+        "库存类型" => "库存类别",
+        "标准成本关联键" => "标准成本编码",
+        _ => normalized
+    };
+}
+static string NormalizeInventoryCostMappingDate(string raw, int rowNumber, string columnName)
+{
+    var value = (raw ?? "").Trim();
+    if (string.IsNullOrWhiteSpace(value)) return "";
+    if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var serial)
+        && serial is >= 1 and <= 2958465)
+    {
+        try { return DateTime.FromOADate(serial).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); }
+        catch { }
+    }
+    string[] formats = ["yyyy-M-d", "yyyy/M/d", "yyyy.MM.dd", "yyyyMMdd", "M/d/yyyy"];
+    if (DateTime.TryParseExact(value, formats, CultureInfo.InvariantCulture,
+        DateTimeStyles.AllowWhiteSpaces, out var exact))
+        return exact.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    if (DateTime.TryParse(value, CultureInfo.GetCultureInfo("zh-CN"),
+        DateTimeStyles.AllowWhiteSpaces, out var parsed))
+        return parsed.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    throw new InvalidDataException($"第 {rowNumber} 行“{columnName}”无法识别为日期：{value}");
+}
+static string ConvertInventoryCostMappingRowsToCsv(
+    IReadOnlyList<(int RowNumber, List<string> Cells)> rows, string sourceLabel)
+{
+    Dictionary<int, string>? headerByColumn = null;
+    var headerRowNumber = 0;
+    foreach (var row in rows.Take(30))
+    {
+        var values = row.Cells
+            .Select((value, column) => new { column, name = NormalizeInventoryCostMappingColumnName(value) })
+            .Where(item => !string.IsNullOrWhiteSpace(item.name))
+            .ToDictionary(item => item.column, item => item.name);
+        if (values.Values.Contains("库存类别") && values.Values.Contains("库存品号")
+            && values.Values.Contains("标准成本编码"))
+        {
+            headerByColumn = values;
+            headerRowNumber = row.RowNumber;
+            break;
+        }
+    }
+    if (headerByColumn == null)
+        throw new InvalidDataException($"{sourceLabel}未找到映射表头；请使用“映射导入”模板并保留库存类别、库存品号、标准成本编码等列");
+
+    var wanted = InventoryCostMappingImportColumns();
+    string[] required = ["库存类别", "库存品号", "标准成本编码", "生效日期"];
+    var missing = required.Where(column => !headerByColumn.Values.Contains(column, StringComparer.Ordinal)).ToList();
+    if (missing.Count > 0)
+        throw new InvalidDataException($"{sourceLabel}缺少必需列：" + string.Join("、", missing));
+
+    var sourceColumns = headerByColumn
+        .Where(pair => wanted.Contains(pair.Value, StringComparer.Ordinal))
+        .ToDictionary(pair => pair.Key, pair => pair.Value);
+    var output = new StringBuilder();
+    output.AppendLine(string.Join(',', wanted.Select(CsvCell)));
+    var uniqueRows = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    var importedRows = 0;
+    foreach (var row in rows.Where(row => row.RowNumber > headerRowNumber))
+    {
+        var values = wanted.ToDictionary(column => column, _ => "", StringComparer.Ordinal);
+        foreach (var pair in sourceColumns)
+            if (pair.Key < row.Cells.Count) values[pair.Value] = row.Cells[pair.Key].Trim();
+        if (values.Values.All(string.IsNullOrWhiteSpace)) continue;
+
+        var category = values["库存类别"].Trim();
+        if (category is not ("成品" or "半成品"))
+            throw new InvalidDataException($"第 {row.RowNumber} 行库存类别必须为“成品”或“半成品”");
+        values["库存类别"] = category;
+        values["库存品号"] = values["库存品号"].Trim();
+        values["库存品名"] = values["库存品名"].Trim();
+        values["标准成本编码"] = values["标准成本编码"].Trim();
+        values["状态"] = string.IsNullOrWhiteSpace(values["状态"]) ? "启用" : values["状态"].Trim();
+        values["备注"] = values["备注"].Trim();
+        if (string.IsNullOrWhiteSpace(values["库存品号"]))
+            throw new InvalidDataException($"第 {row.RowNumber} 行库存品号为空");
+        if (string.IsNullOrWhiteSpace(values["标准成本编码"]))
+            throw new InvalidDataException($"第 {row.RowNumber} 行标准成本编码为空");
+        if (values["状态"] is not ("启用" or "停用"))
+            throw new InvalidDataException($"第 {row.RowNumber} 行状态必须为“启用”或“停用”");
+
+        values["生效日期"] = NormalizeInventoryCostMappingDate(values["生效日期"], row.RowNumber, "生效日期");
+        if (string.IsNullOrWhiteSpace(values["生效日期"]))
+            throw new InvalidDataException($"第 {row.RowNumber} 行生效日期为空");
+        values["失效日期"] = NormalizeInventoryCostMappingDate(values["失效日期"], row.RowNumber, "失效日期");
+        if (!string.IsNullOrWhiteSpace(values["失效日期"])
+            && DateOnly.ParseExact(values["失效日期"], "yyyy-MM-dd", CultureInfo.InvariantCulture)
+                <= DateOnly.ParseExact(values["生效日期"], "yyyy-MM-dd", CultureInfo.InvariantCulture))
+            throw new InvalidDataException($"第 {row.RowNumber} 行失效日期必须晚于生效日期");
+
+        var uniqueKey = $"{category}\u001f{values["库存品号"]}\u001f{values["生效日期"]}";
+        if (!uniqueRows.Add(uniqueKey))
+            throw new InvalidDataException($"第 {row.RowNumber} 行与文件内其他记录重复：{category}/{values["库存品号"]}/{values["生效日期"]}");
+        output.AppendLine(string.Join(',', wanted.Select(column => CsvCell(values[column]))));
+        importedRows++;
+    }
+    if (importedRows == 0) throw new InvalidDataException($"{sourceLabel}没有可导入的映射数据");
+    return output.ToString();
+}
+static string ConvertInventoryCostMappingWorkbookToCsv(byte[] bytes) =>
+    ConvertInventoryCostMappingRowsToCsv(ReadWorkbookSheetRows(bytes, "映射导入"), "Excel“映射导入”工作表");
+static string ConvertInventoryCostMappingCsvToCsv(string csvText)
+{
+    var rows = ParseCsvRecords(csvText)
+        .Select((cells, index) => (RowNumber: index + 1, Cells: cells))
+        .ToList();
+    return ConvertInventoryCostMappingRowsToCsv(rows, "CSV 文件");
 }
 static List<string>? ResolveCsvImportColumns(string table, IReadOnlyList<string> targetColumns, IReadOnlyList<string> csvColumns)
 {
@@ -1649,6 +1941,33 @@ static async Task<SalesPricingNormalization> NormalizeSalesCsvForImportAsync(
 static async Task ValidateImportedTableAsync(NpgsqlConnection db, NpgsqlTransaction tx, string table,
     CancellationToken cancellationToken)
 {
+    if (string.Equals(table, "dim_inventory_cost_mapping", StringComparison.OrdinalIgnoreCase))
+    {
+        await db.ExecuteAsync(new CommandDefinition(@"
+            UPDATE dim_inventory_cost_mapping
+            SET ""库存类别""=btrim(""库存类别""),
+                ""库存品号""=btrim(""库存品号""),
+                ""库存品名""=NULLIF(btrim(COALESCE(""库存品名"",'')),''),
+                ""标准成本编码""=btrim(""标准成本编码""),
+                ""状态""=COALESCE(NULLIF(btrim(""状态""),''),'启用'),
+                ""备注""=NULLIF(btrim(COALESCE(""备注"",'')),'')",
+            transaction: tx, cancellationToken: cancellationToken));
+        var overlap = await db.ExecuteScalarAsync<string?>(new CommandDefinition(@"
+            SELECT CONCAT(p.""库存类别"",'/',p.""库存品号"",'：',
+                          p.""生效日期"",COALESCE('~'||p.""失效日期""::text,'~长期'),' 与 ',
+                          x.""生效日期"",COALESCE('~'||x.""失效日期""::text,'~长期'))
+            FROM dim_inventory_cost_mapping p
+            JOIN dim_inventory_cost_mapping x ON x.ctid>p.ctid
+             AND x.""库存类别""=p.""库存类别"" AND x.""库存品号""=p.""库存品号""
+             AND x.""状态""='启用' AND p.""状态""='启用'
+             AND daterange(x.""生效日期"",x.""失效日期"",'[)')
+                 && daterange(p.""生效日期"",p.""失效日期"",'[)')
+            LIMIT 1", transaction: tx, cancellationToken: cancellationToken));
+        if (!string.IsNullOrWhiteSpace(overlap))
+            throw new InvalidDataException($"库存标准成本映射生效期间重叠：{overlap}");
+
+        return;
+    }
     if (string.Equals(table, "dim_outsourcing_price", StringComparison.OrdinalIgnoreCase))
     {
         await db.ExecuteAsync(new CommandDefinition(@"
@@ -1745,7 +2064,74 @@ static async Task ValidateImportedTableAsync(NpgsqlConnection db, NpgsqlTransact
     if (imbalance != null)
         throw new InvalidDataException($"标准成本校验失败：{imbalance.Sku2} 的单位成本 {imbalance.UnitCost:N4} 与四项成本合计 {imbalance.ComponentCost:N4} 不一致，或缺少 SKU2/成本版本");
 }
-static async Task<long> SimulateCsvImportAsync(NpgsqlConnection db, string table, IReadOnlyList<string> columns,
+static async Task<InventoryCostMappingQualitySummary> GetInventoryCostMappingQualityAsync(
+    NpgsqlConnection db, NpgsqlTransaction tx, CancellationToken cancellationToken)
+{
+    return await db.QuerySingleAsync<InventoryCostMappingQualitySummary>(new CommandDefinition(@"
+        WITH active_mapping AS (
+            SELECT btrim(""库存类别"") AS category,
+                   btrim(""库存品号"") AS inventory_no,
+                   btrim(""标准成本编码"") AS cost_code,
+                   ""生效日期"" AS effective_date
+            FROM dim_inventory_cost_mapping
+            WHERE COALESCE(btrim(""状态""),'启用')='启用'
+        ),
+        finished_required AS (
+            SELECT DISTINCT btrim(""品号"") AS inventory_no
+            FROM fact_finished_goods_inventory
+            WHERE COALESCE(btrim(""品号""),'')<>''
+            UNION
+            SELECT DISTINCT btrim(""品号"") AS inventory_no
+            FROM fact_inventory_aging
+            WHERE COALESCE(btrim(""品号""),'')<>''
+              AND COALESCE(""仓库名称"",'') LIKE '%成品%'
+        ),
+        semi_required AS (
+            SELECT DISTINCT btrim(""品号"") AS inventory_no
+            FROM fact_semi_finished_inventory
+            WHERE COALESCE(btrim(""品号""),'')<>''
+            UNION
+            SELECT DISTINCT btrim(""品号"") AS inventory_no
+            FROM fact_inventory_aging
+            WHERE COALESCE(btrim(""品号""),'')<>''
+              AND COALESCE(""仓库名称"",'') LIKE '%半成品%'
+        )
+        SELECT
+            (SELECT COUNT(*) FROM active_mapping WHERE category='成品')::bigint AS ""FinishedMappings"",
+            (SELECT COUNT(*) FROM active_mapping WHERE category='半成品')::bigint AS ""SemiMappings"",
+            (SELECT COUNT(DISTINCT m.cost_code)
+             FROM active_mapping m
+             WHERE m.category='成品' AND NOT EXISTS (
+                 SELECT 1 FROM fact_standard_cost c
+                 WHERE btrim(c.""SKU2"")=m.cost_code
+                   AND COALESCE(c.""状态"",'启用')='启用'
+                   AND c.""生效日期""<=m.effective_date
+                   AND (c.""失效日期"" IS NULL OR c.""失效日期"">m.effective_date)
+             ))::bigint AS ""FinishedCostMissing"",
+            (SELECT COUNT(DISTINCT m.cost_code)
+             FROM active_mapping m
+             WHERE m.category='半成品' AND NOT EXISTS (
+                 SELECT 1 FROM fact_semi_finished_cost c
+                 WHERE btrim(c.""元件品号"")=m.cost_code
+                   AND c.""合计"" IS NOT NULL
+             ))::bigint AS ""SemiCostMissing"",
+            (SELECT COUNT(*) FROM finished_required r WHERE NOT EXISTS (
+                 SELECT 1 FROM active_mapping m
+                 WHERE m.category='成品' AND m.inventory_no=r.inventory_no
+             ))::bigint AS ""FinishedInventoryUnmapped"",
+            (SELECT COUNT(*) FROM semi_required r WHERE NOT EXISTS (
+                 SELECT 1 FROM active_mapping m
+                 WHERE m.category='半成品' AND m.inventory_no=r.inventory_no
+             ))::bigint AS ""SemiInventoryUnmapped"",
+            (SELECT COUNT(DISTINCT m.cost_code)
+             FROM active_mapping m
+             WHERE m.category='成品' AND NOT EXISTS (
+                 SELECT 1 FROM dim_product p WHERE btrim(p.""SKU2"")=m.cost_code
+             ))::bigint AS ""FinishedProductSku2Missing""",
+        transaction: tx, cancellationToken: cancellationToken));
+}
+
+static async Task<CsvImportSimulation> SimulateCsvImportAsync(NpgsqlConnection db, string table, IReadOnlyList<string> columns,
     string csvText, string mode, CancellationToken cancellationToken)
 {
     await using var tx = await db.BeginTransactionAsync(cancellationToken);
@@ -1760,10 +2146,15 @@ static async Task<long> SimulateCsvImportAsync(NpgsqlConnection db, string table
         await writer.WriteAsync(csvText.AsMemory(), cancellationToken);
     }
     await ValidateImportedTableAsync(db, tx, table, cancellationToken);
+    var inventoryCostMappingQuality = string.Equals(table, "dim_inventory_cost_mapping", StringComparison.OrdinalIgnoreCase)
+        ? await GetInventoryCostMappingQualityAsync(db, tx, cancellationToken)
+        : null;
     var finalRows = await db.ExecuteScalarAsync<long>(new CommandDefinition(
         $"SELECT COUNT(*) FROM {QuoteIdent(table)}", transaction: tx, cancellationToken: cancellationToken));
     await tx.RollbackAsync(cancellationToken);
-    return mode == "append" ? Math.Max(0, finalRows - existingRows) : finalRows;
+    return new CsvImportSimulation(
+        mode == "append" ? Math.Max(0, finalRows - existingRows) : finalRows,
+        inventoryCostMappingQuality);
 }
 static async Task<ImportBackupInfo> CreateImportBackupAsync(NpgsqlConnection db, NpgsqlTransaction tx,
     string table, IReadOnlyList<string> columns, string backupDirectory, string sourceFile, string user,
@@ -1832,6 +2223,7 @@ static string TableCnName(string table) => table switch
     "dim_company" => "事业部",
     "dim_warehouse" => "仓库",
     "dim_inventory_category" => "存货类别",
+    "dim_inventory_cost_mapping" => "库存标准成本映射",
     "dim_product" => "成品SKU",
     "dim_standard_hours" => "半成品单位工时",
     "dim_outsourcing_price" => "委外工艺单价",
@@ -1904,6 +2296,7 @@ app.MapGet("/api/detail/tables", async () =>
                  il.imported_at, il.file_name, il.import_mode, il.imported_rows, il.imported_by
         ORDER BY
             CASE
+                WHEN t.table_name = 'dim_inventory_cost_mapping' THEN 0
                 WHEN t.table_name LIKE 'fact_%' THEN 1
                 WHEN t.table_name LIKE 'dim_%' THEN 2
                 WHEN t.table_name LIKE 'app_%' THEN 3
@@ -2032,16 +2425,40 @@ app.MapGet("/api/detail/export", async (HttpContext ctx, string table) =>
     await writer.FlushAsync(ctx.RequestAborted);
 });
 
-app.MapGet("/api/detail/import-template", (HttpContext ctx, string table) =>
+app.MapGet("/api/detail/import-template", (HttpContext ctx, string table, string? format) =>
 {
     var isLaborAllocation = string.Equals(table, "fact_labor_allocation", StringComparison.OrdinalIgnoreCase);
     var isPayroll = string.Equals(table, "fact_payroll", StringComparison.OrdinalIgnoreCase);
     var isSales = string.Equals(table, "fact_sales", StringComparison.OrdinalIgnoreCase);
     var isProduct = string.Equals(table, "dim_product", StringComparison.OrdinalIgnoreCase);
+    var isInventoryCostMapping = string.Equals(table, "dim_inventory_cost_mapping", StringComparison.OrdinalIgnoreCase);
     var isProductPrice = string.Equals(table, "dim_product_price", StringComparison.OrdinalIgnoreCase);
     var isStandardCost = string.Equals(table, "fact_standard_cost", StringComparison.OrdinalIgnoreCase);
     var isOutsourcingPrice = string.Equals(table, "dim_outsourcing_price", StringComparison.OrdinalIgnoreCase);
     var isOutsourcingWeight = string.Equals(table, "dim_outsourcing_weight", StringComparison.OrdinalIgnoreCase);
+    if (isInventoryCostMapping)
+    {
+        if (string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase))
+        {
+            var columns = new[]
+            {
+                "库存类别*", "库存品号*", "库存品名", "标准成本编码*", "生效日期*",
+                "失效日期", "状态*", "备注", "系统读取成本表", "校验结果"
+            };
+            var content = "\uFEFF" + string.Join(',', columns.Select(CsvCell)) + "\r\n";
+            return Results.File(Encoding.UTF8.GetBytes(content), "text/csv; charset=utf-8", "库存标准成本映射导入模板.csv");
+        }
+        var mappingTemplateName = "库存标准成本映射导入模板.xlsx";
+        var mappingTemplatePath = Path.GetFullPath(Path.Combine(
+            builder.Environment.ContentRootPath, "..", "templates", mappingTemplateName));
+        if (!File.Exists(mappingTemplatePath))
+            return Results.NotFound(new { message = "库存标准成本映射导入模板文件不存在" });
+        ctx.Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+        ctx.Response.Headers.Pragma = "no-cache";
+        ctx.Response.Headers.Expires = "0";
+        return Results.File(mappingTemplatePath,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", mappingTemplateName);
+    }
     if (isSales || isProduct || isProductPrice || isStandardCost || isOutsourcingPrice || isOutsourcingWeight)
     {
         var columns = isSales
@@ -2106,10 +2523,20 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
         if (file == null || file.Length == 0) return Results.BadRequest(new { message = "请选择要导入的数据文件" });
         var isCsv = file.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase);
         var isLaborAllocation = string.Equals(table, "fact_labor_allocation", StringComparison.OrdinalIgnoreCase);
+        var isInventoryCostMapping = string.Equals(table, "dim_inventory_cost_mapping", StringComparison.OrdinalIgnoreCase);
         var isLaborWorkbook = isLaborAllocation
             && file.FileName.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase);
-        if (!isCsv && !isLaborWorkbook)
-            return Results.BadRequest(new { message = table == "fact_labor_allocation" ? "人工工时分摊支持 XLSX 模板或 CSV 文件" : "当前仅支持 CSV 文件导入" });
+        var isInventoryMappingWorkbook = isInventoryCostMapping
+            && file.FileName.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase);
+        if (!isCsv && !isLaborWorkbook && !isInventoryMappingWorkbook)
+            return Results.BadRequest(new
+            {
+                message = isLaborAllocation
+                    ? "人工工时分摊支持 XLSX 模板或 CSV 文件"
+                    : isInventoryCostMapping
+                        ? "库存标准成本映射支持 XLSX 模板或 CSV 文件"
+                        : "当前仅支持 CSV 文件导入"
+            });
         if (file.Length > 50L * 1024 * 1024)
             return Results.BadRequest(new { message = "导入文件不能超过 50 MB" });
 
@@ -2137,11 +2564,15 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
             await upload.CopyToAsync(ms);
             fileBytes = ms.ToArray();
         }
-        var decodedText = isLaborWorkbook ? "" : DecodeCsvBytes(fileBytes);
+        var decodedText = isLaborWorkbook || isInventoryMappingWorkbook ? "" : DecodeCsvBytes(fileBytes);
         var csvText = isLaborWorkbook
             ? ConvertLaborAllocationWorkbookToCsv(fileBytes)
+            : isInventoryMappingWorkbook
+                ? ConvertInventoryCostMappingWorkbookToCsv(fileBytes)
             : isLaborAllocation && isCsv
                 ? ConvertLaborAllocationCsvToCsv(decodedText)
+            : isInventoryCostMapping && isCsv
+                ? ConvertInventoryCostMappingCsvToCsv(decodedText)
                 : decodedText;
         var csvNormalized = false;
         if (isCsv && string.Equals(table, "dim_product", StringComparison.OrdinalIgnoreCase))
@@ -2200,7 +2631,9 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
             $"SELECT COUNT(*) FROM {QuoteIdent(table)}", cancellationToken: cancellationToken));
         if (!confirmed)
         {
-            var importedRows = await SimulateCsvImportAsync(db, table, importColumns, csvText, mode, cancellationToken);
+            var simulation = await SimulateCsvImportAsync(db, table, importColumns, csvText, mode, cancellationToken);
+            var importedRows = simulation.ImportedRows;
+            var previewInventoryCostMappingQuality = simulation.InventoryCostMappingQuality;
             return Results.Ok(new
             {
                 ok = true,
@@ -2217,10 +2650,14 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
                 omittedColumns,
                 csvNormalized,
                 salesPricing,
+                inventoryCostMappingQuality = previewInventoryCostMappingQuality,
                 duplicateFile = duplicate != null,
                 previousImport = duplicate,
                 message = (csvNormalized ? "已自动规范化 WPS CSV；" : "")
                     + (salesPricing != null ? $"销售收入已自动处理：实际收入 {salesPricing.ActualRevenueRows:N0} 行、成交单价计算 {salesPricing.TransactionPriceRows:N0} 行、价格表估算 {salesPricing.PriceTableRows:N0} 行；四项成本已按标准成本自动计算 {salesPricing.CostMatchedRows:N0} 行；" : "")
+                    + (previewInventoryCostMappingQuality != null
+                        ? $"映射结构校验通过；成本表暂缺成品 {previewInventoryCostMappingQuality.FinishedCostMissing:N0} 个编码、半成品 {previewInventoryCostMappingQuality.SemiCostMissing:N0} 个编码，允许先导入后补成本；"
+                        : "")
                     + (duplicate != null
                     ? $"检测到相同内容曾于 {duplicate.ImportedAt} 导入（文件：{duplicate.FileName}）"
                     : mode == "replace"
@@ -2245,6 +2682,9 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
             await writer.WriteAsync(csvText.AsMemory(), cancellationToken);
         }
         await ValidateImportedTableAsync(db, tx, table, cancellationToken);
+        var inventoryCostMappingQuality = isInventoryCostMapping
+            ? await GetInventoryCostMappingQualityAsync(db, tx, cancellationToken)
+            : null;
         var rowCount = await db.ExecuteScalarAsync<long>(new CommandDefinition(
             $"SELECT COUNT(*) FROM {QuoteIdent(table)}", transaction: tx, cancellationToken: cancellationToken));
         var importedCount = mode == "replace" ? rowCount : Math.Max(0, rowCount - existingRows);
@@ -2282,6 +2722,7 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
             omittedColumns,
             csvNormalized,
             salesPricing,
+            inventoryCostMappingQuality,
             importedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
             backup
         });
@@ -2806,6 +3247,20 @@ app.MapGet("/api/cashflow", async (string? period, string? company) =>
 });
 
 // ============ 库存分析（快照，无期间；按仓库切片）============
+app.MapGet("/api/inventory/periods", async () =>
+{
+    using var db = Db();
+    return Results.Ok(await db.QueryAsync<string>(@"
+        SELECT DISTINCT ym FROM (
+            SELECT substring(""日期"",1,7) ym FROM fact_raw_material_inventory WHERE ""日期"" IS NOT NULL
+            UNION
+            SELECT substring(""日期"",1,7) ym FROM fact_semi_finished_inventory WHERE ""日期"" IS NOT NULL
+            UNION
+            SELECT substring(""日期"",1,7) ym FROM fact_finished_goods_inventory WHERE ""日期"" IS NOT NULL
+        ) t
+        WHERE ym ~ '^\d{4}-\d{2}$'
+        ORDER BY ym DESC"));
+});
 app.MapGet("/api/inventory/warehouses", async () =>
 {
     using var db = Db();
@@ -2909,32 +3364,6 @@ app.MapGet("/api/inventory2", async (string? period, string? wh) =>
         if (invPeriods.Count == 0)
             return Results.Ok(new { total = 0d, stale = 0d, staleRatio = 0d, byType = Array.Empty<object>(), aging = Array.Empty<object>(), staleTop = Array.Empty<object>() });
 
-        static string? ResolveAvailablePeriod(IReadOnlyList<string> availablePeriods, string requested)
-        {
-            if (requested == "all") return availablePeriods.LastOrDefault();
-            var requestedValues = PeriodParts(requested);
-            if (requestedValues.Count > 1)
-            {
-                var selected = availablePeriods
-                    .Where(month => requestedValues.Any(value => value.Length == 4
-                        ? month.StartsWith(value + "-", StringComparison.Ordinal)
-                        : month == value))
-                    .ToList();
-                if (selected.Count > 0) return selected[^1];
-                var latestRequestedMonth = requestedValues.Where(value => value.Length == 7).OrderBy(value => value, StringComparer.Ordinal).LastOrDefault();
-                if (latestRequestedMonth != null)
-                    return availablePeriods.Where(x => string.CompareOrdinal(x, latestRequestedMonth) <= 0).LastOrDefault();
-            }
-            if (Regex.IsMatch(requested, @"^\d{4}$"))
-                return availablePeriods.Where(x => x.StartsWith(requested + "-")).LastOrDefault();
-            if (Regex.IsMatch(requested, @"^\d{4}-\d{2}$"))
-            {
-                if (availablePeriods.Contains(requested)) return requested;
-                return availablePeriods.Where(x => string.CompareOrdinal(x, requested) <= 0).LastOrDefault();
-            }
-            return availablePeriods.LastOrDefault();
-        }
-
         DateTime ParseYm(string ym) => DateTime.Parse(ym + "-01");
         string PrevMonth(string ym) => ParseYm(ym).AddMonths(-1).ToString("yyyy-MM");
         int PeriodDays(string ym)
@@ -2945,57 +3374,201 @@ app.MapGet("/api/inventory2", async (string? period, string? wh) =>
 
         async Task<dynamic> BuildInventorySnapshot(string ym)
         {
-            async Task<double> SumInventory(string table)
-            {
-                return await db.ExecuteScalarAsync<double>($@"
-                    SELECT COALESCE(SUM(""期末库存额""),0)::float8
-                    FROM {table}
-                    WHERE substring(""日期"",1,7)=@ym
-                      AND {(w == "all" ? "1=1" : @"""仓库名称""=@wh")}",
-                    new { ym, wh = w });
-            }
+            var businessDate = new DateTime(ParseYm(ym).Year, ParseYm(ym).Month, PeriodDays(ym));
+            var warehousePredicate = w == "all" ? "1=1" : @"""仓库名称""=@wh";
 
-            async Task<(double opening, double closing, double outbound)> LoadTurnover(string table, string outboundColumn)
+            object CalcTurnover(double opening, double closing, double outbound)
             {
-                var row = await db.QuerySingleAsync($@"
-                    SELECT
-                        COALESCE(SUM(""期初库存额""),0)::float8 opening,
-                        COALESCE(SUM(""期末库存额""),0)::float8 closing,
-                        COALESCE(SUM(""{outboundColumn}""),0)::float8 outbound
-                    FROM {table}
-                    WHERE substring(""日期"",1,7)=@ym
-                      AND {(w == "all" ? "1=1" : @"""仓库名称""=@wh")}",
-                    new { ym, wh = w });
-                return ((double)row.opening, (double)row.closing, (double)row.outbound);
-            }
-
-            object CalcTurnover((double opening, double closing, double outbound) row, int days)
-            {
-                var averageInventory = (row.opening + row.closing) / 2d;
-                var rate = averageInventory <= 0 ? 0d : row.outbound / averageInventory;
-                var turnoverDays = rate <= 0 ? 0d : days / rate;
+                var averageInventory = (opening + closing) / 2d;
+                var rate = averageInventory <= 0 ? 0d : outbound / averageInventory;
+                var turnoverDays = rate <= 0 ? 0d : PeriodDays(ym) / rate;
                 return new { rate, days = turnoverDays };
             }
 
-            var periodDays = PeriodDays(ym);
-            var raw = await SumInventory("fact_raw_material_inventory");
-            var semi = await SumInventory("fact_semi_finished_inventory");
-            var finished = await SumInventory("fact_finished_goods_inventory");
-            // Inventory turnover follows the shared analysis-skill rules:
-            // raw/semi use current-period issue net amount, finished goods use sales net amount.
-            var rawTurnover = CalcTurnover(await LoadTurnover("fact_raw_material_inventory", "本期领料净额"), periodDays);
-            var semiTurnover = CalcTurnover(await LoadTurnover("fact_semi_finished_inventory", "本期领料净额"), periodDays);
-            var finishedTurnover = CalcTurnover(await LoadTurnover("fact_finished_goods_inventory", "本期销货净额"), periodDays);
+            async Task<InventoryCostAggregate> LoadRawCost()
+            {
+                return await db.QuerySingleAsync<InventoryCostAggregate>($@"
+                    SELECT
+                        COALESCE(SUM(""期初库存额""),0)::float8 SourceOpening,
+                        COALESCE(SUM(""期末库存额""),0)::float8 SourceClosing,
+                        COALESCE(SUM(""本期领料净额""),0)::float8 SourceOutbound,
+                        COALESCE(SUM(""期初库存额""),0)::float8 MatchedSourceOpening,
+                        COALESCE(SUM(""期末库存额""),0)::float8 MatchedSourceClosing,
+                        COALESCE(SUM(""本期领料净额""),0)::float8 MatchedSourceOutbound,
+                        COALESCE(SUM(""期初库存额""),0)::float8 StandardOpening,
+                        COALESCE(SUM(""期末库存额""),0)::float8 StandardClosing,
+                        COALESCE(SUM(""本期领料净额""),0)::float8 StandardOutbound,
+                        COUNT(*)::bigint TotalRows,
+                        COUNT(*)::bigint MatchedRows,
+                        0::bigint MissingMappingRows,
+                        0::bigint MissingCostRows,
+                        0::bigint AmbiguousCostRows
+                    FROM fact_raw_material_inventory
+                    WHERE substring(""日期"",1,7)=@ym AND {warehousePredicate}",
+                    new { ym, wh = w });
+            }
+
+            async Task<InventoryCostAggregate> LoadMappedCost(
+                string table,
+                string category,
+                string outboundQtyColumn,
+                string outboundAmountColumn)
+            {
+                var effectiveCostCte = category == "成品"
+                    ? @"
+                        effective_cost AS (
+                            SELECT DISTINCT ON (c.""SKU2"")
+                                   c.""SKU2"" cost_code,
+                                   c.""单位成本""::numeric unit_cost,
+                                   false ambiguous
+                            FROM fact_standard_cost c
+                            WHERE c.""状态""='启用'
+                              AND c.""生效日期""<=@businessDate
+                              AND (c.""失效日期"" IS NULL OR @businessDate<c.""失效日期"")
+                            ORDER BY c.""SKU2"", c.""生效日期"" DESC
+                        )"
+                    : @"
+                        effective_cost AS (
+                            SELECT
+                                btrim(c.""元件品号"") cost_code,
+                                CASE WHEN COUNT(DISTINCT round(c.""合计""::numeric,6)) FILTER (WHERE c.""合计"" IS NOT NULL)<=1
+                                     THEN MAX(c.""合计"")::numeric ELSE NULL END unit_cost,
+                                COUNT(DISTINCT round(c.""合计""::numeric,6)) FILTER (WHERE c.""合计"" IS NOT NULL)>1 ambiguous
+                            FROM fact_semi_finished_cost c
+                            WHERE COALESCE(btrim(c.""元件品号""),'')<>''
+                            GROUP BY btrim(c.""元件品号"")
+                        )";
+
+                return await db.QuerySingleAsync<InventoryCostAggregate>($@"
+                    WITH inventory_rows AS (
+                        SELECT
+                            btrim(""品号"") inventory_no,
+                            COALESCE(""期初库存量"",0)::numeric opening_qty,
+                            COALESCE(""期末库存量"",0)::numeric closing_qty,
+                            COALESCE(""{outboundQtyColumn}"",0)::numeric outbound_qty,
+                            COALESCE(""期初库存额"",0)::numeric source_opening,
+                            COALESCE(""期末库存额"",0)::numeric source_closing,
+                            COALESCE(""{outboundAmountColumn}"",0)::numeric source_outbound
+                        FROM {table}
+                        WHERE substring(""日期"",1,7)=@ym AND {warehousePredicate}
+                    ),
+                    effective_mapping AS (
+                        SELECT DISTINCT ON (x.""库存品号"")
+                               x.""库存品号"" inventory_no,
+                               x.""标准成本编码"" cost_code
+                        FROM dim_inventory_cost_mapping x
+                        WHERE x.""库存类别""=@category
+                          AND x.""状态""='启用'
+                          AND x.""生效日期""<=@businessDate
+                          AND (x.""失效日期"" IS NULL OR @businessDate<x.""失效日期"")
+                        ORDER BY x.""库存品号"", x.""生效日期"" DESC
+                    ),
+                    {effectiveCostCte},
+                    priced AS (
+                        SELECT i.*, m.cost_code, cost.unit_cost,
+                               COALESCE(cost.ambiguous,false) ambiguous,
+                               (m.cost_code IS NOT NULL
+                                AND cost.unit_cost IS NOT NULL
+                                 AND NOT COALESCE(cost.ambiguous,false)) is_matched
+                        FROM inventory_rows i
+                        LEFT JOIN effective_mapping m ON m.inventory_no=i.inventory_no
+                        LEFT JOIN effective_cost cost ON cost.cost_code=m.cost_code
+                    )
+                    SELECT
+                        COALESCE(SUM(source_opening),0)::float8 SourceOpening,
+                        COALESCE(SUM(source_closing),0)::float8 SourceClosing,
+                        COALESCE(SUM(source_outbound),0)::float8 SourceOutbound,
+                        COALESCE(SUM(source_opening) FILTER (WHERE is_matched),0)::float8 MatchedSourceOpening,
+                        COALESCE(SUM(source_closing) FILTER (WHERE is_matched),0)::float8 MatchedSourceClosing,
+                        COALESCE(SUM(source_outbound) FILTER (WHERE is_matched),0)::float8 MatchedSourceOutbound,
+                        COALESCE(SUM(opening_qty*unit_cost) FILTER (WHERE is_matched),0)::float8 StandardOpening,
+                        COALESCE(SUM(closing_qty*unit_cost) FILTER (WHERE is_matched),0)::float8 StandardClosing,
+                        COALESCE(SUM(outbound_qty*unit_cost) FILTER (WHERE is_matched),0)::float8 StandardOutbound,
+                        COUNT(*)::bigint TotalRows,
+                        COUNT(*) FILTER (WHERE is_matched)::bigint MatchedRows,
+                        COUNT(*) FILTER (WHERE cost_code IS NULL)::bigint MissingMappingRows,
+                        COUNT(*) FILTER (WHERE cost_code IS NOT NULL AND unit_cost IS NULL AND NOT ambiguous)::bigint MissingCostRows,
+                        COUNT(*) FILTER (WHERE cost_code IS NOT NULL AND ambiguous)::bigint AmbiguousCostRows
+                    FROM priced",
+                    new { ym, wh = w, category, businessDate });
+            }
+
+            object CategoryComparison(string type, InventoryCostAggregate row)
+            {
+                var isRaw = type == "原材料";
+                var hasComparableRows = isRaw || row.MatchedRows > 0;
+                var fullCoverage = row.TotalRows == row.MatchedRows;
+                var coverage = row.TotalRows == 0 ? 1d : (double)row.MatchedRows / row.TotalRows;
+                double? standardAmount = hasComparableRows ? row.StandardClosing : null;
+                double? difference = hasComparableRows ? row.StandardClosing - row.MatchedSourceClosing : null;
+                object? standardTurnover = hasComparableRows
+                    ? CalcTurnover(row.StandardOpening, row.StandardClosing, row.StandardOutbound)
+                    : null;
+                return new
+                {
+                    type,
+                    sourceAmount = row.SourceClosing,
+                    comparableSourceAmount = row.MatchedSourceClosing,
+                    standardAmount,
+                    difference,
+                    unpricedSourceAmount = Math.Max(0d, row.SourceClosing - row.MatchedSourceClosing),
+                    totalRows = row.TotalRows,
+                    matchedRows = row.MatchedRows,
+                    missingMappingRows = row.MissingMappingRows,
+                    missingCostRows = row.MissingCostRows,
+                    ambiguousCostRows = row.AmbiguousCostRows,
+                    coverage,
+                    fullCoverage,
+                    sourceTurnover = CalcTurnover(row.SourceOpening, row.SourceClosing, row.SourceOutbound),
+                    standardTurnover
+                };
+            }
+
+            var rawCost = await LoadRawCost();
+            var semiCost = await LoadMappedCost(
+                "fact_semi_finished_inventory", "半成品", "本期领料净量", "本期领料净额");
+            var finishedCost = await LoadMappedCost(
+                "fact_finished_goods_inventory", "成品", "本期销货净量", "本期销货净额");
+            var rawComparison = CategoryComparison("原材料", rawCost);
+            var semiComparison = CategoryComparison("半成品", semiCost);
+            var finishedComparison = CategoryComparison("成品", finishedCost);
+            var producedTotalRows = semiCost.TotalRows + finishedCost.TotalRows;
+            var producedMatchedRows = semiCost.MatchedRows + finishedCost.MatchedRows;
+            var producedCoverage = producedTotalRows == 0 ? 1d : (double)producedMatchedRows / producedTotalRows;
+            var fullCoverage = producedTotalRows == producedMatchedRows;
+            var sourceTotal = rawCost.SourceClosing + semiCost.SourceClosing + finishedCost.SourceClosing;
+            var comparableSourceAmount = rawCost.SourceClosing + semiCost.MatchedSourceClosing + finishedCost.MatchedSourceClosing;
+            var standardCoveredAmount = rawCost.StandardClosing + semiCost.StandardClosing + finishedCost.StandardClosing;
+            var standardTotal = fullCoverage ? standardCoveredAmount : (double?)null;
+
             return new
             {
                 period = ym,
-                raw,
-                semi,
-                finished,
-                total = raw + semi + finished,
-                rawTurnover,
-                semiTurnover,
-                finishedTurnover
+                raw = rawCost.SourceClosing,
+                semi = semiCost.SourceClosing,
+                finished = finishedCost.SourceClosing,
+                total = sourceTotal,
+                rawTurnover = CalcTurnover(rawCost.SourceOpening, rawCost.SourceClosing, rawCost.SourceOutbound),
+                semiTurnover = CalcTurnover(semiCost.SourceOpening, semiCost.SourceClosing, semiCost.SourceOutbound),
+                finishedTurnover = CalcTurnover(finishedCost.SourceOpening, finishedCost.SourceClosing, finishedCost.SourceOutbound),
+                costComparison = new
+                {
+                    sourceTotal,
+                    comparableSourceAmount,
+                    standardCoveredAmount,
+                    standardTotal,
+                    difference = standardCoveredAmount - comparableSourceAmount,
+                    unpricedSourceAmount = Math.Max(0d, sourceTotal - comparableSourceAmount),
+                    producedCoverage,
+                    fullCoverage,
+                    totalRows = producedTotalRows,
+                    matchedRows = producedMatchedRows,
+                    missingMappingRows = semiCost.MissingMappingRows + finishedCost.MissingMappingRows,
+                    missingCostRows = semiCost.MissingCostRows + finishedCost.MissingCostRows,
+                    ambiguousCostRows = semiCost.AmbiguousCostRows + finishedCost.AmbiguousCostRows,
+                    categories = new[] { rawComparison, semiComparison, finishedComparison },
+                    basis = "原材料沿用来源金额；成品/半成品按库存数量×有效标准单位成本，仅对已匹配记录计算差额"
+                }
             };
         }
 
@@ -3015,53 +3588,213 @@ app.MapGet("/api/inventory2", async (string? period, string? wh) =>
         var agingPeriod = agingLegacy ? null : ResolveAvailablePeriod(agingPeriods, p);
         var agingDateFilter = agingLegacy ? "1=1" : agingPeriod == null ? "1=0" : $"({agingYmExpr})=@agingPeriod";
         var agingWhere = $"({whf}) AND ({agingDateFilter})";
-        var rows = (await db.QueryAsync<InvRow>($@"
-            SELECT CASE WHEN ""仓库名称"" LIKE '%原材料%' THEN '原材料'
-                        WHEN ""仓库名称"" LIKE '%半成品%' THEN '半成品'
-                        WHEN ""仓库名称"" LIKE '%成品%' THEN '成品' ELSE '其他' END AS Type,
-                   SUM(""30日以内库存金额"")::float8 B30,
-                   SUM(""30 至 60日库存金额""+""60 至 90日库存金额"")::float8 B3090,
-                   SUM(""90 至 180日库存金额"")::float8 B90180,
-                   SUM(""180 至 360日库存金额"")::float8 B180360,
-                   SUM(""360日以上库存金额"")::float8 B360
-            FROM fact_inventory_aging WHERE {agingWhere} GROUP BY 1", new { agingPeriod })).ToList();
-        double Tot(InvRow r) => r.B30 + r.B3090 + r.B90180 + r.B180360 + r.B360;
-        double total = rows.Sum(Tot);
-        double stale = rows.Sum(r => r.B180360 + r.B360);
+        var agingBusinessMonth = agingPeriod ?? anchor;
+        var agingBusinessDate = new DateTime(
+            ParseYm(agingBusinessMonth).Year,
+            ParseYm(agingBusinessMonth).Month,
+            PeriodDays(agingBusinessMonth));
+        var agingCostRows = (await db.QueryAsync<InventoryAgingCostRow>($@"
+            WITH base AS (
+                SELECT
+                    COALESCE(btrim(""品号""),'') Code,
+                    COALESCE(btrim(""品名""),'') Name,
+                    COALESCE(btrim(""仓库名称""),'') Wh,
+                    CASE WHEN ""仓库名称"" LIKE '%原材料%' THEN '原材料'
+                         WHEN ""仓库名称"" LIKE '%半成品%' THEN '半成品'
+                         WHEN ""仓库名称"" LIKE '%成品%' THEN '成品' ELSE '其他' END Type,
+                    COALESCE(""30日以内库存数量"",0)::numeric Q30,
+                    (COALESCE(""30 至 60日库存数量"",0)+COALESCE(""60 至 90日库存数量"",0))::numeric Q3090,
+                    COALESCE(""90 至 180日库存数量"",0)::numeric Q90180,
+                    COALESCE(""180 至 360日库存数量"",0)::numeric Q180360,
+                    COALESCE(""360日以上库存数量"",0)::numeric Q360,
+                    COALESCE(""30日以内库存金额"",0)::numeric B30,
+                    (COALESCE(""30 至 60日库存金额"",0)+COALESCE(""60 至 90日库存金额"",0))::numeric B3090,
+                    COALESCE(""90 至 180日库存金额"",0)::numeric B90180,
+                    COALESCE(""180 至 360日库存金额"",0)::numeric B180360,
+                    COALESCE(""360日以上库存金额"",0)::numeric B360
+                FROM fact_inventory_aging
+                WHERE {agingWhere}
+            ),
+            effective_mapping AS (
+                SELECT DISTINCT ON (x.""库存类别"",x.""库存品号"")
+                       x.""库存类别"" category,
+                       x.""库存品号"" inventory_no,
+                       x.""标准成本编码"" cost_code
+                FROM dim_inventory_cost_mapping x
+                WHERE x.""库存类别"" IN ('成品','半成品')
+                  AND x.""状态""='启用'
+                  AND x.""生效日期""<=@agingBusinessDate
+                  AND (x.""失效日期"" IS NULL OR @agingBusinessDate<x.""失效日期"")
+                ORDER BY x.""库存类别"",x.""库存品号"",x.""生效日期"" DESC
+            ),
+            effective_finished_cost AS (
+                SELECT DISTINCT ON (c.""SKU2"")
+                       c.""SKU2"" cost_code,
+                       c.""单位成本""::numeric unit_cost
+                FROM fact_standard_cost c
+                WHERE c.""状态""='启用'
+                  AND c.""生效日期""<=@agingBusinessDate
+                  AND (c.""失效日期"" IS NULL OR @agingBusinessDate<c.""失效日期"")
+                ORDER BY c.""SKU2"",c.""生效日期"" DESC
+            ),
+            effective_semi_cost AS (
+                SELECT
+                    btrim(c.""元件品号"") cost_code,
+                    CASE WHEN COUNT(DISTINCT round(c.""合计""::numeric,6)) FILTER (WHERE c.""合计"" IS NOT NULL)<=1
+                         THEN MAX(c.""合计"")::numeric ELSE NULL END unit_cost,
+                    COUNT(DISTINCT round(c.""合计""::numeric,6)) FILTER (WHERE c.""合计"" IS NOT NULL)>1 ambiguous
+                FROM fact_semi_finished_cost c
+                WHERE COALESCE(btrim(c.""元件品号""),'')<>''
+                GROUP BY btrim(c.""元件品号"")
+            ),
+            priced AS (
+                SELECT b.*, m.cost_code,
+                       CASE WHEN b.Type='成品' THEN fc.unit_cost
+                            WHEN b.Type='半成品' THEN sc.unit_cost
+                            ELSE NULL END unit_cost,
+                       CASE WHEN b.Type='半成品' THEN COALESCE(sc.ambiguous,false)
+                            ELSE false END ambiguous
+                FROM base b
+                LEFT JOIN effective_mapping m
+                  ON m.category=b.Type AND m.inventory_no=b.Code
+                LEFT JOIN effective_finished_cost fc
+                  ON b.Type='成品' AND fc.cost_code=m.cost_code
+                LEFT JOIN effective_semi_cost sc
+                  ON b.Type='半成品' AND sc.cost_code=m.cost_code
+            ),
+            classified AS (
+                SELECT p.*,
+                       CASE WHEN Type='原材料' THEN '原材料沿用来源成本'
+                            WHEN Type='其他' THEN '库存类别待确认'
+                            WHEN cost_code IS NULL THEN '缺少映射'
+                            WHEN ambiguous THEN '成本歧义'
+                            WHEN unit_cost IS NULL THEN '缺少成本'
+                            ELSE '已匹配' END cost_status
+                FROM priced p
+            )
+            SELECT
+                Code, Name, Wh, Type,
+                Q30::float8 Q30, Q3090::float8 Q3090, Q90180::float8 Q90180,
+                Q180360::float8 Q180360, Q360::float8 Q360,
+                B30::float8 B30, B3090::float8 B3090, B90180::float8 B90180,
+                B180360::float8 B180360, B360::float8 B360,
+                (Q30+Q3090+Q90180+Q180360+Q360)::float8 Qty,
+                (B30+B3090+B90180+B180360+B360)::float8 Amt,
+                CASE WHEN Type='原材料' THEN B30
+                     WHEN cost_status='已匹配' THEN Q30*unit_cost END::float8 StandardB30,
+                CASE WHEN Type='原材料' THEN B3090
+                     WHEN cost_status='已匹配' THEN Q3090*unit_cost END::float8 StandardB3090,
+                CASE WHEN Type='原材料' THEN B90180
+                     WHEN cost_status='已匹配' THEN Q90180*unit_cost END::float8 StandardB90180,
+                CASE WHEN Type='原材料' THEN B180360
+                     WHEN cost_status='已匹配' THEN Q180360*unit_cost END::float8 StandardB180360,
+                CASE WHEN Type='原材料' THEN B360
+                     WHEN cost_status='已匹配' THEN Q360*unit_cost END::float8 StandardB360,
+                CASE WHEN Type='原材料' THEN B30+B3090+B90180+B180360+B360
+                     WHEN cost_status='已匹配' THEN (Q30+Q3090+Q90180+Q180360+Q360)*unit_cost END::float8 StandardAmt,
+                cost_code StandardCostCode,
+                unit_cost::float8 StandardUnitCost,
+                cost_status CostStatus
+            FROM classified
+            ORDER BY Amt DESC",
+            new { agingPeriod, agingBusinessDate })).ToList();
+
+        var total = agingCostRows.Sum(r => r.Amt);
+        var stale = agingCostRows.Sum(r => r.B180360 + r.B360);
         var byType = new[]
         {
             new { type = "原材料", amount = (double)currentSnapshot.raw },
             new { type = "半成品", amount = (double)currentSnapshot.semi },
             new { type = "成品", amount = (double)currentSnapshot.finished }
         };
-        var aging = rows.Select(r => new
+        var agingTypes = new[] { "原材料", "半成品", "成品" }
+            .Concat(agingCostRows.Select(r => r.Type))
+            .Distinct()
+            .ToList();
+        var aging = agingTypes.Select(type =>
         {
+            var typed = agingCostRows.Where(r => r.Type == type).ToList();
+            return new
+            {
+                type,
+                buckets = new[] {
+                    new{name="30日内",value=typed.Sum(r => r.B30)}, new{name="30-90日",value=typed.Sum(r => r.B3090)},
+                    new{name="90-180日",value=typed.Sum(r => r.B90180)}, new{name="180-360日",value=typed.Sum(r => r.B180360)},
+                    new{name="360日以上",value=typed.Sum(r => r.B360)}
+                }
+            };
+        }).ToList();
+        var agingStandard = agingTypes.Select(type =>
+        {
+            var typed = agingCostRows.Where(r => r.Type == type).ToList();
+            return new
+            {
+                type,
+                buckets = new[] {
+                    new{name="30日内",value=typed.Sum(r => r.StandardB30 ?? 0d)}, new{name="30-90日",value=typed.Sum(r => r.StandardB3090 ?? 0d)},
+                    new{name="90-180日",value=typed.Sum(r => r.StandardB90180 ?? 0d)}, new{name="180-360日",value=typed.Sum(r => r.StandardB180360 ?? 0d)},
+                    new{name="360日以上",value=typed.Sum(r => r.StandardB360 ?? 0d)}
+                }
+            };
+        }).ToList();
+        var agingCategoryComparison = agingTypes.Select(type =>
+        {
+            var typed = agingCostRows.Where(r => r.Type == type).ToList();
+            var priced = typed.Where(r => r.StandardAmt.HasValue).ToList();
+            var sourceAmount = typed.Sum(r => r.Amt);
+            var comparableSourceAmount = priced.Sum(r => r.Amt);
+            var standardAmountValue = priced.Sum(r => r.StandardAmt ?? 0d);
+            var hasComparableRows = priced.Count > 0 || typed.Count == 0;
+            return new
+            {
+                type,
+                sourceAmount,
+                comparableSourceAmount,
+                standardAmount = hasComparableRows ? standardAmountValue : (double?)null,
+                difference = hasComparableRows ? standardAmountValue - comparableSourceAmount : (double?)null,
+                unpricedSourceAmount = Math.Max(0d, sourceAmount - comparableSourceAmount),
+                totalRows = typed.Count,
+                matchedRows = priced.Count,
+                coverage = typed.Count == 0 ? 1d : (double)priced.Count / typed.Count,
+                fullCoverage = typed.Count == priced.Count
+            };
+        }).ToList();
+        var agingComparableRows = agingCostRows.Where(r => r.StandardAmt.HasValue).ToList();
+        var agingComparableSourceAmount = agingComparableRows.Sum(r => r.Amt);
+        var agingStandardCoveredAmount = agingComparableRows.Sum(r => r.StandardAmt ?? 0d);
+        var agingFullCoverage = agingCostRows.All(r => r.StandardAmt.HasValue);
+        var producedAgingRows = agingCostRows.Count(r => r.Type is "成品" or "半成品");
+        var matchedProducedAgingRows = agingCostRows.Count(r => (r.Type is "成品" or "半成品") && r.CostStatus == "已匹配");
+        var standardStaleCovered = agingComparableRows.Sum(r => (r.StandardB180360 ?? 0d) + (r.StandardB360 ?? 0d));
+        var agingDetails = agingCostRows.Select(r => new
+        {
+            code = r.Code,
+            name = r.Name,
+            wh = r.Wh,
             type = r.Type,
-            buckets = new[] {
-                new{name="30日内",value=r.B30}, new{name="30-90日",value=r.B3090},
-                new{name="90-180日",value=r.B90180}, new{name="180-360日",value=r.B180360}, new{name="360日以上",value=r.B360}
-            }
-        });
-        var staleTop = (await db.QueryAsync<StaleRow>($@"
-            SELECT ""品号"" Code, ""品名"" Name, ""仓库名称"" Wh,
-                   CASE WHEN ""仓库名称"" LIKE '%原材料%' THEN '原材料'
-                        WHEN ""仓库名称"" LIKE '%半成品%' THEN '半成品'
-                        WHEN ""仓库名称"" LIKE '%成品%' THEN '成品' ELSE '其他' END AS Type,
-                   ""30日以内库存数量""::float8 Q30,
-                   (""30 至 60日库存数量""+""60 至 90日库存数量"")::float8 Q3090,
-                   ""90 至 180日库存数量""::float8 Q90180,
-                   ""180 至 360日库存数量""::float8 Q180360,
-                   ""360日以上库存数量""::float8 Q360,
-                   ""30日以内库存金额""::float8 B30,
-                   (""30 至 60日库存金额""+""60 至 90日库存金额"")::float8 B3090,
-                   ""90 至 180日库存金额""::float8 B90180,
-                   ""180 至 360日库存金额""::float8 B180360,
-                   ""360日以上库存金额""::float8 B360,
-                   (""30日以内库存数量""+""30 至 60日库存数量""+""60 至 90日库存数量""+""90 至 180日库存数量""+""180 至 360日库存数量""+""360日以上库存数量"")::float8 Qty,
-                   (""30日以内库存金额""+""30 至 60日库存金额""+""60 至 90日库存金额""+""90 至 180日库存金额""+""180 至 360日库存金额""+""360日以上库存金额"")::float8 Amt
-            FROM fact_inventory_aging
-            WHERE {agingWhere}
-            ORDER BY Amt DESC", new { agingPeriod })).Select(r => new { code = r.Code, name = r.Name, wh = r.Wh, type = r.Type, q30 = r.Q30, q3090 = r.Q3090, q90180 = r.Q90180, q180360 = r.Q180360, q360 = r.Q360, qty = r.Qty, b30 = r.B30, b3090 = r.B3090, b90180 = r.B90180, b180360 = r.B180360, b360 = r.B360, amt = r.Amt }).ToList();
+            q30 = r.Q30,
+            q3090 = r.Q3090,
+            q90180 = r.Q90180,
+            q180360 = r.Q180360,
+            q360 = r.Q360,
+            qty = r.Qty,
+            b30 = r.B30,
+            b3090 = r.B3090,
+            b90180 = r.B90180,
+            b180360 = r.B180360,
+            b360 = r.B360,
+            amt = r.Amt,
+            standardB30 = r.StandardB30,
+            standardB3090 = r.StandardB3090,
+            standardB90180 = r.StandardB90180,
+            standardB180360 = r.StandardB180360,
+            standardB360 = r.StandardB360,
+            standardAmt = r.StandardAmt,
+            difference = r.StandardAmt.HasValue ? r.StandardAmt.Value - r.Amt : (double?)null,
+            standardCostCode = r.StandardCostCode,
+            standardUnitCost = r.StandardUnitCost,
+            costStatus = r.CostStatus
+        }).ToList();
         return Results.Ok(new
         {
             period = anchor,
@@ -3080,11 +3813,200 @@ app.MapGet("/api/inventory2", async (string? period, string? wh) =>
             staleRatio = total == 0 ? 0 : stale / total,
             byType,
             aging,
-            agingDetails = staleTop,
-            staleTop = staleTop.Take(20)
+            agingStandard,
+            agingCostComparison = new
+            {
+                sourceTotal = total,
+                comparableSourceAmount = agingComparableSourceAmount,
+                standardCoveredAmount = agingStandardCoveredAmount,
+                standardTotal = agingFullCoverage ? agingStandardCoveredAmount : (double?)null,
+                difference = agingStandardCoveredAmount - agingComparableSourceAmount,
+                unpricedSourceAmount = Math.Max(0d, total - agingComparableSourceAmount),
+                staleSourceAmount = stale,
+                staleStandardCoveredAmount = standardStaleCovered,
+                staleStandardRatio = agingStandardCoveredAmount == 0 ? 0d : standardStaleCovered / agingStandardCoveredAmount,
+                producedCoverage = producedAgingRows == 0 ? 1d : (double)matchedProducedAgingRows / producedAgingRows,
+                fullCoverage = agingFullCoverage,
+                totalRows = agingCostRows.Count,
+                matchedRows = agingComparableRows.Count,
+                missingMappingRows = agingCostRows.Count(r => r.CostStatus == "缺少映射"),
+                missingCostRows = agingCostRows.Count(r => r.CostStatus == "缺少成本"),
+                ambiguousCostRows = agingCostRows.Count(r => r.CostStatus == "成本歧义"),
+                unknownTypeRows = agingCostRows.Count(r => r.CostStatus == "库存类别待确认"),
+                categories = agingCategoryComparison,
+                basis = "原材料沿用来源金额；成品/半成品按各库龄数量×有效标准单位成本，未匹配记录不按零成本计入"
+            },
+            agingDetails,
+            staleTop = agingDetails.Take(20)
         });
     }
     catch (Exception ex) { return Results.Problem(ex.ToString()); }
+});
+
+app.MapGet("/api/inventory/uncovered-export", async (HttpContext ctx, string? period, string? wh) =>
+{
+    var requestedPeriod = NormPeriod(period);
+    if (requestedPeriod == "none")
+    {
+        ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+        await ctx.Response.WriteAsJsonAsync(new { message = "当前未选择库存期间，无法导出未覆盖明细" }, ctx.RequestAborted);
+        return;
+    }
+
+    await using var db = Db();
+    await db.OpenAsync(ctx.RequestAborted);
+    var availablePeriods = (await db.QueryAsync<string>(new CommandDefinition(@"
+        SELECT DISTINCT ym FROM (
+            SELECT substring(""日期"",1,7) ym FROM fact_raw_material_inventory WHERE ""日期"" IS NOT NULL
+            UNION
+            SELECT substring(""日期"",1,7) ym FROM fact_semi_finished_inventory WHERE ""日期"" IS NOT NULL
+            UNION
+            SELECT substring(""日期"",1,7) ym FROM fact_finished_goods_inventory WHERE ""日期"" IS NOT NULL
+        ) t
+        WHERE ym ~ '^\d{4}-\d{2}$'
+        ORDER BY ym", cancellationToken: ctx.RequestAborted))).ToList();
+    var anchor = ResolveAvailablePeriod(availablePeriods, requestedPeriod);
+    if (string.IsNullOrWhiteSpace(anchor))
+    {
+        ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+        await ctx.Response.WriteAsJsonAsync(new { message = "没有可导出的库存快照" }, ctx.RequestAborted);
+        return;
+    }
+
+    var warehouse = NormCompany(wh);
+    var warehousePredicate = warehouse == "all"
+        ? "TRUE"
+        : $@"""仓库名称""='{warehouse.Replace("'", "''")}'";
+    var monthStart = DateTime.ParseExact(anchor + "-01", "yyyy-MM-dd", CultureInfo.InvariantCulture);
+    var businessDate = new DateTime(monthStart.Year, monthStart.Month,
+        DateTime.DaysInMonth(monthStart.Year, monthStart.Month)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    var fileName = $"inventory_uncovered_{anchor}_{DateTime.Now:yyyyMMdd_HHmmss}.csv";
+    ctx.Response.ContentType = "text/csv; charset=utf-8";
+    ctx.Response.Headers.ContentDisposition = $"attachment; filename=\"{fileName}\"";
+    ctx.Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+    await ctx.Response.Body.WriteAsync(Encoding.UTF8.GetPreamble(), ctx.RequestAborted);
+
+    using var reader = await db.BeginTextExportAsync($@"
+        COPY (
+            WITH inventory_rows AS (
+                SELECT
+                    '半成品'::text category,
+                    COALESCE(btrim(""品号""),'') inventory_no,
+                    COALESCE(btrim(""品名""),'') inventory_name,
+                    COALESCE(btrim(""仓库名称""),'') warehouse_name,
+                    COALESCE(""期末库存量"",0)::numeric closing_qty,
+                    COALESCE(""期末库存额"",0)::numeric source_amount
+                FROM fact_semi_finished_inventory
+                WHERE substring(""日期"",1,7)='{anchor}' AND {warehousePredicate}
+                UNION ALL
+                SELECT
+                    '成品'::text,
+                    COALESCE(btrim(""品号""),''),
+                    COALESCE(btrim(""品名""),''),
+                    COALESCE(btrim(""仓库名称""),''),
+                    COALESCE(""期末库存量"",0)::numeric,
+                    COALESCE(""期末库存额"",0)::numeric
+                FROM fact_finished_goods_inventory
+                WHERE substring(""日期"",1,7)='{anchor}' AND {warehousePredicate}
+            ),
+            effective_mapping AS (
+                SELECT DISTINCT ON (x.""库存类别"",x.""库存品号"")
+                       x.""库存类别"" category,
+                       x.""库存品号"" inventory_no,
+                       x.""标准成本编码"" cost_code,
+                       x.""生效日期"" effective_from,
+                       x.""失效日期"" effective_to,
+                       x.""状态"" mapping_status,
+                       x.""备注"" mapping_note
+                FROM dim_inventory_cost_mapping x
+                WHERE x.""库存类别"" IN ('成品','半成品')
+                  AND x.""状态""='启用'
+                  AND x.""生效日期""<=DATE '{businessDate}'
+                  AND (x.""失效日期"" IS NULL OR DATE '{businessDate}'<x.""失效日期"")
+                ORDER BY x.""库存类别"",x.""库存品号"",x.""生效日期"" DESC
+            ),
+            effective_finished_cost AS (
+                SELECT DISTINCT ON (c.""SKU2"")
+                       c.""SKU2"" cost_code,
+                       c.""单位成本""::numeric unit_cost
+                FROM fact_standard_cost c
+                WHERE c.""状态""='启用'
+                  AND c.""生效日期""<=DATE '{businessDate}'
+                  AND (c.""失效日期"" IS NULL OR DATE '{businessDate}'<c.""失效日期"")
+                ORDER BY c.""SKU2"",c.""生效日期"" DESC
+            ),
+            effective_semi_cost AS (
+                SELECT
+                    btrim(c.""元件品号"") cost_code,
+                    CASE WHEN COUNT(DISTINCT round(c.""合计""::numeric,6)) FILTER (WHERE c.""合计"" IS NOT NULL)<=1
+                         THEN MAX(c.""合计"")::numeric ELSE NULL END unit_cost,
+                    COUNT(DISTINCT round(c.""合计""::numeric,6)) FILTER (WHERE c.""合计"" IS NOT NULL)>1 ambiguous,
+                    array_to_string(
+                        array_agg(DISTINCT round(c.""合计""::numeric,6) ORDER BY round(c.""合计""::numeric,6))
+                            FILTER (WHERE c.""合计"" IS NOT NULL),
+                        ' / ') candidate_costs
+                FROM fact_semi_finished_cost c
+                WHERE COALESCE(btrim(c.""元件品号""),'')<>''
+                GROUP BY btrim(c.""元件品号"")
+            ),
+            classified AS (
+                SELECT
+                    i.*,
+                    m.cost_code,
+                    m.effective_from,
+                    m.effective_to,
+                    m.mapping_status,
+                    m.mapping_note,
+                    CASE WHEN i.category='成品' THEN fc.unit_cost ELSE sc.unit_cost END unit_cost,
+                    CASE WHEN i.category='半成品' THEN COALESCE(sc.ambiguous,false) ELSE false END ambiguous,
+                    CASE WHEN i.category='半成品' THEN sc.candidate_costs ELSE NULL END candidate_costs,
+                    CASE WHEN m.cost_code IS NULL THEN '缺少映射'
+                         WHEN i.category='半成品' AND COALESCE(sc.ambiguous,false) THEN '成本歧义'
+                         WHEN CASE WHEN i.category='成品' THEN fc.unit_cost ELSE sc.unit_cost END IS NULL THEN '缺少成本'
+                         ELSE '已匹配' END uncovered_reason
+                FROM inventory_rows i
+                LEFT JOIN effective_mapping m
+                  ON m.category=i.category AND m.inventory_no=i.inventory_no
+                LEFT JOIN effective_finished_cost fc
+                  ON i.category='成品' AND fc.cost_code=m.cost_code
+                LEFT JOIN effective_semi_cost sc
+                  ON i.category='半成品' AND sc.cost_code=m.cost_code
+            )
+            SELECT
+                '{anchor}' AS ""快照期间"",
+                warehouse_name AS ""仓库名称"",
+                closing_qty AS ""期末库存数量"",
+                source_amount AS ""当前来源金额"",
+                uncovered_reason AS ""未覆盖原因"",
+                CASE WHEN uncovered_reason='缺少映射' THEN 'dim_inventory_cost_mapping'
+                     WHEN category='成品' THEN 'fact_standard_cost'
+                     ELSE 'fact_semi_finished_cost' END AS ""待维护数据表"",
+                CASE WHEN uncovered_reason='缺少映射'
+                         THEN '填写标准成本编码后导入库存标准成本映射；成品对应 fact_standard_cost.SKU2，半成品对应 fact_semi_finished_cost.元件品号'
+                     WHEN uncovered_reason='成本歧义'
+                         THEN '同一半成品元件品号存在多个不同合计成本，请核对并统一 fact_semi_finished_cost'
+                     WHEN category='成品'
+                         THEN '请在 fact_standard_cost 补充该 SKU2 在快照日期有效的启用标准成本'
+                     ELSE '请在 fact_semi_finished_cost 补充该元件品号的合计成本' END AS ""建议处理"",
+                category AS ""库存类别"",
+                inventory_no AS ""库存品号"",
+                inventory_name AS ""库存品名"",
+                cost_code AS ""标准成本编码"",
+                candidate_costs AS ""候选标准单位成本"",
+                COALESCE(effective_from,DATE '{anchor}-01') AS ""生效日期"",
+                effective_to AS ""失效日期"",
+                COALESCE(mapping_status,'启用') AS ""状态"",
+                COALESCE(mapping_note,'未覆盖明细导出建议，请核实标准成本编码后维护') AS ""备注""
+            FROM classified
+            WHERE uncovered_reason<>'已匹配'
+            ORDER BY uncovered_reason,category,inventory_no,warehouse_name
+        ) TO STDOUT WITH (FORMAT csv, HEADER true)", ctx.RequestAborted);
+    await using var writer = new StreamWriter(ctx.Response.Body, new UTF8Encoding(false), 81920, leaveOpen: true);
+    var buffer = new char[81920];
+    int read;
+    while ((read = await reader.ReadAsync(buffer.AsMemory(), ctx.RequestAborted)) > 0)
+        await writer.WriteAsync(buffer.AsMemory(0, read), ctx.RequestAborted);
+    await writer.FlushAsync(ctx.RequestAborted);
 });
 
 async Task<CvpResult> ComputeCvp(NpgsqlConnection db, string? requestedPeriod, string? requestedCompany)
@@ -3109,9 +4031,10 @@ async Task<CvpResult> ComputeCvp(NpgsqlConnection db, string? requestedPeriod, s
         WHERE {expenseWhere}");
     double fixedCost = costSplit.FixedCost, variableExpense = costSplit.VariableExpense, varc = salesVar + variableExpense;
     double contrib = rev - varc, cmR = rev == 0 ? 0 : contrib / rev;
-    double beRev = cmR == 0 ? 0 : fixedCost / cmR;
+    double? beRev = cmR > 0 && fixedCost >= 0 ? fixedCost / cmR : null;
     double price = qty == 0 ? 0 : rev / qty, uVar = qty == 0 ? 0 : varc / qty, uCm = price - uVar;
-    double beQty = uCm == 0 ? 0 : fixedCost / uCm;
+    double? beQty = uCm > 0 && fixedCost >= 0 ? fixedCost / uCm : null;
+    double? safetyMargin = rev > 0 && beRev.HasValue ? (rev - beRev.Value) / rev : null;
     double op = contrib - fixedCost;
     var skus = (await db.QueryAsync<SkuRow>($@"SELECT ""SKU2"" Sku2, SUM(""数量"")::bigint Qty,
         COALESCE(SUM(""有效销售收入""),0)::float8 Rev, COALESCE(SUM(""利润直接成本""),0)::float8 Var
@@ -3125,9 +4048,9 @@ async Task<CvpResult> ComputeCvp(NpgsqlConnection db, string? requestedPeriod, s
         }).ToList();
     return new CvpResult(
         period, company, rev, varc, salesVar, variableExpense, fixedCost, qty, contrib, cmR,
-        beRev, beQty, rev == 0 ? 0 : (rev - beRev) / rev, price, uVar, uCm,
+        beRev, beQty, safetyMargin, price, uVar, uCm,
         op == 0 ? 0 : contrib / op, op, skus,
-        "边际贡献率=(销售收入-销售四项成本-变动费用池)/销售收入；变动费用池来自 fact_expense 关联 dim_expense_structure 后的变动成本/变动费用",
+        "边际贡献率=(销售收入-销售四项成本-变动费用池)/销售收入；固定/变动属性全部来自 dim_expense_structure 费用结构表；边际贡献率或单位边际贡献不大于0时不存在可达到的保本点",
         ["vw_sales_profit_base", "fact_expense", "dim_expense_structure"], SalesMetricQualityPayload(salesQuality));
 }
 
@@ -4450,14 +5373,25 @@ app.MapPost("/api/llm/{id}/role", async (HttpContext ctx, int id, RoleDto d) =>
     await db.ExecuteAsync($"UPDATE llm_config SET {col}=(id=@id), enabled=CASE WHEN id=@id THEN true ELSE enabled END", new { id });
     return Results.Ok(new { ok = true });
 });
-app.MapPost("/api/llm/{id}/enabled", async (HttpContext ctx, int id, EnabledDto d) => { if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "无权操作" }, statusCode: 403); using var db = Db(); await db.ExecuteAsync("UPDATE llm_config SET enabled=@v WHERE id=@id", new { id, v = d.Value }); return Results.Ok(new { ok = true }); });
+app.MapPost("/api/llm/{id}/enabled", async (HttpContext ctx, int id, EnabledDto d) =>
+{
+    if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "无权操作" }, statusCode: 403);
+    using var db = Db();
+    var changed = await db.ExecuteAsync("UPDATE llm_config SET enabled=@v WHERE id=@id", new { id, v = d.Value });
+    if (changed == 0) return Results.NotFound(new { ok = false, code = "LLM_NOT_FOUND", message = "模型不存在" });
+    return Results.Ok(new { ok = true, enabled = d.Value });
+});
 app.MapDelete("/api/llm/{id}", async (HttpContext ctx, int id) => { if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "无权操作" }, statusCode: 403); using var db = Db(); await db.ExecuteAsync("DELETE FROM llm_config WHERE id=@id", new { id }); return Results.Ok(new { ok = true }); });
 app.MapPost("/api/llm/{id}/test", async (HttpContext ctx, int id) =>
 {
     if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "无权操作" }, statusCode: 403);
     using var db = Db();
-    var c = await db.QueryFirstOrDefaultAsync("SELECT base_url, api_key, model FROM llm_config WHERE id=@id", new { id });
+    var c = await db.QueryFirstOrDefaultAsync("SELECT base_url, api_key, model, enabled FROM llm_config WHERE id=@id", new { id });
     if (c == null) return Results.NotFound(new { ok = false, message = "模型不存在" });
+    if (!(bool)c.enabled)
+        return Results.Json(
+            new { ok = false, code = "LLM_DISABLED", status = "已停用", message = "模型已停用，不会向供应商发起测试请求" },
+            statusCode: StatusCodes.Status409Conflict);
     if (string.IsNullOrWhiteSpace((string)c.api_key))
     { await db.ExecuteAsync("UPDATE llm_config SET status='未配置Key' WHERE id=@id", new { id }); return Results.Ok(new { ok = false, status = "未配置Key", message = "请先填写 API Key" }); }
     try
@@ -4638,63 +5572,12 @@ async Task StoreTurn(NpgsqlConnection db, int convId, string question, string an
     await db.ExecuteAsync("UPDATE ai_conversation SET updated_at=now() WHERE id=@convId", new { convId });
 }
 
-// ===== 原生工具层：让大模型只读、自由探索数据库 =====
-var TableCn = new Dictionary<string, string>
-{
-    ["fact_sales"] = "销售明细", ["fact_standard_cost"] = "标准成本", ["fact_finished_goods_receipt"] = "成品入库(实际)",
-    ["dim_product_price"] = "成品销售价格历史",
-    ["fact_semi_finished_receipt"] = "半成品入库", ["fact_semi_finished_cost"] = "半成品成本BOM", ["fact_outsourcing_receipt"] = "委外进货",
-    ["fact_payroll"] = "薪资明细", ["fact_labor_allocation"] = "人工工时分摊", ["fact_expense"] = "期间费用", ["fact_cash_flow"] = "资金流水", ["fact_inventory_aging"] = "存货库龄",
-    ["fact_raw_material_inventory"] = "原材料进销存", ["fact_semi_finished_inventory"] = "半成品进销存", ["fact_finished_goods_inventory"] = "成品进销存",
-    ["dim_date"] = "日期维度", ["dim_company"] = "事业部", ["dim_warehouse"] = "仓库", ["dim_inventory_category"] = "存货类别",
-    ["dim_product"] = "成品SKU", ["dim_standard_hours"] = "半成品单位工时", ["dim_outsourcing_price"] = "委外工艺单价", ["dim_outsourcing_weight"] = "委外子件重量", ["dim_expense_structure"] = "费用结构", ["dim_labor_activity"] = "工时去向字典",
-    ["app_budget"] = "预算", ["app_user"] = "账号", ["llm_config"] = "大模型配置", ["ai_report"] = "AI报告",
-};
-async Task<string> ToolListTables()
-{
-    using var db = Db();
-    var tbls = (await db.QueryAsync<string>("SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY table_name")).ToList();
-    return JsonSerializer.Serialize(tbls.Select(t => new { table = t, 中文 = TableCn.GetValueOrDefault(t, "") }));
-}
-async Task<string> ToolGetSchema(string tables)
-{
-    var arr = (tables ?? "").Split(new[] { ',', '，', ' ', '、' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-    if (arr.Length == 0) return "ERROR: 请提供表名(逗号分隔)";
-    using var db = Db();
-    var cols = await db.QueryAsync(@"
-        SELECT table_name AS 表, column_name AS 列, data_type AS 类型,
-               col_description(format('public.%I', table_name)::regclass, ordinal_position) AS 口径
-        FROM information_schema.columns
-        WHERE table_schema='public' AND table_name = ANY(@arr)
-        ORDER BY table_name, ordinal_position", new { arr });
-    return JsonSerializer.Serialize(cols);
-}
-async Task<string> ToolRunSql(string sql)
-{
-    if (string.IsNullOrWhiteSpace(sql)) return "ERROR: 空 SQL";
-    var s = sql.Trim().TrimEnd(';');
-    var low = s.ToLowerInvariant();
-    if (!(low.StartsWith("select") || low.StartsWith("with"))) return "ERROR: 只允许 SELECT/WITH 只读查询";
-    if (Regex.IsMatch(low, @"\b(insert|update|delete|drop|alter|create|truncate|grant|revoke|copy|merge|do|call|vacuum|reindex|comment|lock|set)\b"))
-        return "ERROR: 检测到写/DDL 关键字，已拒绝（本层仅允许只读查询）";
-    try
-    {
-        using var db = Db();
-        await db.OpenAsync();
-        using var tx = await db.BeginTransactionAsync();
-        await db.ExecuteAsync("SET TRANSACTION READ ONLY", transaction: tx);
-        await db.ExecuteAsync("SET LOCAL statement_timeout=8000", transaction: tx);
-        var rows = (await db.QueryAsync($"SELECT * FROM (\n{s}\n) AS _wrap LIMIT 300", transaction: tx)).ToList();
-        var data = JsonSerializer.Serialize(rows);
-        if (data.Length > 9000) data = data.Substring(0, 9000) + "…(结果过长已截断，请用聚合或 LIMIT 收窄)";
-        return $"{{\"rows\":{rows.Count},\"data\":{data}}}";
-    }
-    catch (Exception ex) { return "ERROR: " + ex.Message; }
-}
+// ===== 原生工具层：数据库表和查询结果始终按当前登录账号的数据范围隔离 =====
 async Task<string> ResolveAiCompany(NpgsqlConnection db, HttpContext httpCtx, string? question, string? selectedCompany)
 {
     var policy = DataScopeGuard.Current(httpCtx);
     if (policy.Kind == DataScopeKind.Company && !string.IsNullOrWhiteSpace(policy.Value)) return policy.Value;
+    if (policy.Kind == DataScopeKind.Site) return policy.Label;
 
     var selected = NormCompany(selectedCompany);
     var companies = (await db.QueryAsync<string>(@"
@@ -4708,16 +5591,22 @@ async Task<string> ResolveAiCompany(NpgsqlConnection db, HttpContext httpCtx, st
     return mentioned.Count == 1 ? mentioned[0] : selected;
 }
 
-var aiTools = new List<AITool>
-{
+List<AITool> AiTools(DataScopePolicy scope) =>
+[
     AIFunctionFactory.Create(ReadSkillBody, "read_skill", "重新读取当前 SKILL.md 正文。宿主已在每轮自动加载；需要确认磁盘上的最新内容时可再次调用。"),
     AIFunctionFactory.Create(ListSkillRefs, "list_skill_references", "列出技能可用的字段级数据字典文件(reference/*.md)。"),
     AIFunctionFactory.Create((string file) => ReadSkillRef(file), "read_skill_reference", "读取某个字段字典文件(如 dimensions.md / facts.md)，含各表字段含义/类型/取值/关联键。参数 file 为文件名。"),
-    AIFunctionFactory.Create(ToolListTables, "list_tables", "列出数据库所有表及中文名。探索第一步。"),
-    AIFunctionFactory.Create(ToolGetSchema, "get_table_schema", "查看一张或多张表的列名/类型/口径注释；参数 tables 为逗号分隔的表名。"),
-    AIFunctionFactory.Create(ToolRunSql, "run_sql", "执行只读 SQL(仅 SELECT/WITH) 并返回结果(最多300行)。中文列名必须加双引号；金额单位元。"),
+    AIFunctionFactory.Create(() => aiScopedDataTools.ListTablesAsync(scope), "list_tables", "列出当前账号数据范围内可供 AI 查询的表及中文名。探索第一步。"),
+    AIFunctionFactory.Create((string tables) => aiScopedDataTools.GetSchemaAsync(tables, scope), "get_table_schema", "查看当前账号数据范围内一张或多张表的列名/类型/口径注释；参数 tables 为逗号分隔的表名。"),
+    AIFunctionFactory.Create((string sql) => aiScopedDataTools.RunSqlAsync(sql, scope), "run_sql", "在当前账号数据范围内执行只读 SQL(仅 SELECT/WITH)并返回结果(最多300行)。中文列名必须加双引号；金额单位元。"),
+];
+ChatOptions AgentOpts(string model, DataScopePolicy scope) => new()
+{
+    ModelId = model,
+    Temperature = 0.3f,
+    MaxOutputTokens = 2048,
+    Tools = AiTools(scope)
 };
-ChatOptions AgentOpts(string model) => new() { ModelId = model, Temperature = 0.3f, MaxOutputTokens = 2048, Tools = aiTools };
 IChatClient BuildAgentClient(string baseUrl, string apiKey, string model)
     => BuildChatClient(baseUrl, apiKey, model).AsBuilder().UseFunctionInvocation().Build();
 
@@ -4773,17 +5662,17 @@ List<Dictionary<string, object?>> RawMsgs(string summaryNote, List<ChatMessage> 
 }
 
 // 工具定义（主代理与子代理共用）：技能、权威指标与只读数据库工具
-object[] DbToolDefs() => new object[]
+object[] DbToolDefs(DataScopePolicy scope) => new object[]
 {
     new { type = "function", function = new { name = "read_skill", description = "重新读取磁盘上的当前 SKILL.md 正文；宿主已在每轮自动加载", parameters = new { type = "object", properties = new { }, required = Array.Empty<string>() } } },
     new { type = "function", function = new { name = "list_skill_references", description = "列出技能可用的字段级数据字典文件(reference/*.md)", parameters = new { type = "object", properties = new { }, required = Array.Empty<string>() } } },
     new { type = "function", function = new { name = "read_skill_reference", description = "读取某字段字典文件(如 dimensions.md/facts.md)，含各表字段含义/类型/取值/关联键", parameters = new { type = "object", properties = new { file = new { type = "string", description = "文件名，如 facts.md" } }, required = new[] { "file" } } } },
-    new { type = "function", function = new { name = "list_tables", description = "列出数据库所有表及中文名", parameters = new { type = "object", properties = new { }, required = Array.Empty<string>() } } },
-    new { type = "function", function = new { name = "get_table_schema", description = "查看表的列名/类型/口径，参数 tables 逗号分隔", parameters = new { type = "object", properties = new { tables = new { type = "string", description = "逗号分隔的表名" } }, required = new[] { "tables" } } } },
-    new { type = "function", function = new { name = "run_sql", description = "执行只读 SQL(仅 SELECT/WITH) 取数", parameters = new { type = "object", properties = new { sql = new { type = "string", description = "SQL语句，中文列名加双引号" } }, required = new[] { "sql" } } } },
+    new { type = "function", function = new { name = "list_tables", description = $"列出账号数据范围“{scope.Label}”内可供 AI 查询的表及中文名", parameters = new { type = "object", properties = new { }, required = Array.Empty<string>() } } },
+    new { type = "function", function = new { name = "get_table_schema", description = "查看当前账号数据范围内表的列名/类型/口径，参数 tables 逗号分隔", parameters = new { type = "object", properties = new { tables = new { type = "string", description = "逗号分隔的表名" } }, required = new[] { "tables" } } } },
+    new { type = "function", function = new { name = "run_sql", description = "在当前账号数据范围内执行只读 SQL(仅 SELECT/WITH)取数", parameters = new { type = "object", properties = new { sql = new { type = "string", description = "SQL语句，中文列名加双引号" } }, required = new[] { "sql" } } } },
 };
 // 统一执行数据库工具
-async Task<string> ExecDbTool(string name, string argStr)
+async Task<string> ExecDbTool(string name, string argStr, DataScopePolicy scope, CancellationToken cancellationToken = default)
 {
     try
     {
@@ -4793,9 +5682,9 @@ async Task<string> ExecDbTool(string name, string argStr)
             "read_skill" => ReadSkillBody(),
             "list_skill_references" => ListSkillRefs(),
             "read_skill_reference" => ReadSkillRef(ad.RootElement.TryGetProperty("file", out var rf) ? rf.GetString() ?? "" : ""),
-            "list_tables" => await ToolListTables(),
-            "get_table_schema" => await ToolGetSchema(ad.RootElement.TryGetProperty("tables", out var t) ? t.GetString() ?? "" : ""),
-            "run_sql" => await ToolRunSql(ad.RootElement.TryGetProperty("sql", out var sq) ? sq.GetString() ?? "" : ""),
+            "list_tables" => await aiScopedDataTools.ListTablesAsync(scope, cancellationToken),
+            "get_table_schema" => await aiScopedDataTools.GetSchemaAsync(ad.RootElement.TryGetProperty("tables", out var t) ? t.GetString() ?? "" : "", scope, cancellationToken),
+            "run_sql" => await aiScopedDataTools.RunSqlAsync(ad.RootElement.TryGetProperty("sql", out var sq) ? sq.GetString() ?? "" : "", scope, cancellationToken),
             _ => "ERROR: 未知工具 " + name
         };
     }
@@ -4811,13 +5700,13 @@ string SubSys(SkillSnapshot skill)
 }
 
 // 子代理：非流式，拥有完整数据库工具(无 dispatch，不能再派子代理)，自主多轮取数后返回结论文本
-async Task<string> RunSubagent(string baseUrl, string apiKey, string model, string task, string sharedCtx, Dictionary<string, object?> extra, CancellationToken ct)
+async Task<string> RunSubagent(string baseUrl, string apiKey, string model, string task, string sharedCtx, DataScopePolicy scope, Dictionary<string, object?> extra, CancellationToken ct)
 {
     const int SUB_MAX = 20;
     var skill = LoadSkill();
     if (string.IsNullOrWhiteSpace(skill.Body))
         throw new InvalidOperationException("SKILL.md 加载失败，子代理已拒绝在无技能口径下运行: " + skill.Error);
-    var subTools = DbToolDefs();
+    var subTools = DbToolDefs(scope);
     var msgs = new List<Dictionary<string, object?>>
     {
         new() { ["role"] = "system", ["content"] = SubSys(skill) },
@@ -4857,7 +5746,7 @@ async Task<string> RunSubagent(string baseUrl, string apiKey, string model, stri
             ["tool_calls"] = calls.Select(v => new { id = v.id, type = "function", function = new { name = v.name, arguments = v.args } }).ToArray()
         });
         foreach (var v in calls)
-            msgs.Add(new Dictionary<string, object?> { ["role"] = "tool", ["tool_call_id"] = v.id, ["content"] = await ExecDbTool(v.name, v.args) });
+            msgs.Add(new Dictionary<string, object?> { ["role"] = "tool", ["tool_call_id"] = v.id, ["content"] = await ExecDbTool(v.name, v.args, scope, ct) });
     }
     msgs.Add(new Dictionary<string, object?> { ["role"] = "user", ["content"] = "请基于已查数据立即给出结论，不要再调用工具。" });
     var (fc, _) = await Call(false);
@@ -4865,10 +5754,10 @@ async Task<string> RunSubagent(string baseUrl, string apiKey, string model, stri
 }
 
 // 原生流式 Agent(OpenAI 兼容)：仅向客户端发送最终答案与安全的工具状态，不透出模型推理过程
-async Task<string> StreamOpenAiAgent(string baseUrl, string apiKey, string model, List<Dictionary<string, object?>> msgs, string sharedCtx, Dictionary<string, object?> extra, Func<object, Task> send, CancellationToken ct)
+async Task<string> StreamOpenAiAgent(string baseUrl, string apiKey, string model, List<Dictionary<string, object?>> msgs, string sharedCtx, DataScopePolicy scope, Dictionary<string, object?> extra, Func<object, Task> send, CancellationToken ct)
 {
     const int MAX_ROUNDS = 24;
-    object tools = DbToolDefs().Append(
+    object tools = DbToolDefs(scope).Append(
         new { type = "function", function = new { name = "dispatch_subagents", description = "复杂且可拆分为多个独立子分析的大任务时，一次派出最多8个子代理并行执行；每个子代理拥有完整数据库工具、独立取数并返回结论，最后由你汇总。简单问题请自己查、不要滥用。", parameters = new { type = "object", properties = new { tasks = new { type = "array", items = new { type = "string" }, description = "子任务描述列表(1-8条，每条独立、自包含)" } }, required = new[] { "tasks" } } } }
     ).ToArray();
 
@@ -4941,7 +5830,7 @@ async Task<string> StreamOpenAiAgent(string baseUrl, string apiKey, string model
             else
             {
                 await send(new { tool = v.name });
-                result = await ExecDbTool(v.name, v.args.ToString());
+                result = await ExecDbTool(v.name, v.args.ToString(), scope, ct);
             }
             msgs.Add(new Dictionary<string, object?> { ["role"] = "tool", ["tool_call_id"] = v.id, ["content"] = result });
         }
@@ -4979,7 +5868,7 @@ async Task<string> StreamOpenAiAgent(string baseUrl, string apiKey, string model
 
         async Task<(int, string)> Wrap(int idx, string task)
         {
-            try { return (idx, await RunSubagent(baseUrl, apiKey, model, task, sharedCtx, extra, ct)); }
+            try { return (idx, await RunSubagent(baseUrl, apiKey, model, task, sharedCtx, scope, extra, ct)); }
             catch (Exception ex) { return (idx, "子代理执行失败：" + ex.Message); }
         }
     }
@@ -4995,12 +5884,21 @@ async Task<string> ResolveAiPeriod(NpgsqlConnection db, string? askPeriod)
     return string.IsNullOrEmpty(askPeriod) ? (periods.FirstOrDefault() ?? "all") : NormPeriod(askPeriod);
 }
 
-// 按角色挑选模型：analyst(分析A)/designer(设计B) 优先各自指派的模型，未指派则回退到默认模型
+Task<AiInsightReport> BuildAiInsightReport(
+    DataScopePolicy scope,
+    string period,
+    string company,
+    CancellationToken cancellationToken)
+    => aiInsightService.GenerateAsync(period, company, scope, cancellationToken);
+
+// 按角色挑选模型：只允许 enabled=true 的模型参与选择；角色模型不可用时回退到已启用的默认模型。
 async Task<dynamic?> PickModel(NpgsqlConnection db, string role)
 {
     string col = role == "designer" ? "is_designer" : "is_analyst";
-    var row = await db.QueryFirstOrDefaultAsync($"SELECT * FROM llm_config WHERE {col}=true AND api_key<>'' LIMIT 1")
-        ?? await db.QueryFirstOrDefaultAsync("SELECT * FROM llm_config WHERE is_default=true AND api_key<>'' LIMIT 1");
+    var row = await db.QueryFirstOrDefaultAsync(
+        $"SELECT * FROM llm_config WHERE {col}=true AND enabled=true AND btrim(api_key)<>'' ORDER BY id LIMIT 1")
+        ?? await db.QueryFirstOrDefaultAsync(
+            "SELECT * FROM llm_config WHERE is_default=true AND enabled=true AND btrim(api_key)<>'' ORDER BY id LIMIT 1");
     if (row == null) return null;
     return new
     {
@@ -5039,10 +5937,12 @@ app.MapPost("/api/ai/analyze", async (HttpContext httpCtx, AskDto ask) =>
             return Results.Json(new { message = "SKILL.md 加载失败，已拒绝在无业务口径下调用 AI。", detail = skill.Error }, statusCode: StatusCodes.Status503ServiceUnavailable);
         var ownerUserId = SecurityGuard.GetUserId(httpCtx.User);
         using var db = Db();
+        var scopePolicy = DataScopeGuard.Current(httpCtx);
         var effectiveCompany = await ResolveAiCompany(db, httpCtx, ask.Question, ask.Company);
         var period = await ResolveAiPeriod(db, ask.Period);
-        var insightReport = await aiInsightService.GenerateAsync(period, effectiveCompany);
-        var analysisContext = $"筛选期间：{period}\n筛选公司/事业部：{effectiveCompany}\n请按本轮 SKILL 正文选择数据表、计算口径和只读查询工具。";
+        var insightReport = await BuildAiInsightReport(scopePolicy, period, effectiveCompany, httpCtx.RequestAborted);
+        var sourceContext = string.IsNullOrWhiteSpace(ask.SourcePage) ? "" : $"\n提问入口/当前页面：{Regex.Replace(ask.SourcePage.Trim(), @"\s+", " ")}";
+        var analysisContext = $"筛选期间：{period}\n筛选公司/事业部：{effectiveCompany}\n账号数据范围：{scopePolicy.Label}{sourceContext}\n数据库工具由宿主强制限定在该账号数据范围内。请按本轮 SKILL 正文选择数据表、计算口径和只读查询工具。";
         var convId = await EnsureConversation(db, ask.ConvId ?? 0, ask.Question, ownerUserId,
             SecurityGuard.GetDataScope(httpCtx.User), httpCtx.User.IsInRole("admin"));
         if (convId == null) return Results.NotFound(new { message = "会话不存在" });
@@ -5055,12 +5955,12 @@ app.MapPost("/api/ai/analyze", async (HttpContext httpCtx, AskDto ask) =>
             try
             {
                 using var client = BuildAgentClient((string)def.base_url, (string)def.api_key, (string)def.model);
-                var r = await client.GetResponseAsync(BuildMsgsH(summaryNote, turns, ask.Question, analysisContext, skill), AgentOpts((string)def.model));
+                var r = await client.GetResponseAsync(BuildMsgsH(summaryNote, turns, ask.Question, analysisContext, skill), AgentOpts((string)def.model, scopePolicy));
                 answer = string.IsNullOrWhiteSpace(r.Text) ? "(空)" : r.Text;
             }
             catch (Exception ex) { answer = "调用大模型失败，未生成业务结论。请检查模型配置后重试。\n\n(错误: " + ex.Message + ")"; }
         }
-        else { model = "未配置分析模型"; answer = "未配置可用的大模型，未生成业务结论。请先在大模型配置中指定分析模型。"; }
+        else { model = "无已启用分析模型"; answer = "没有已启用且已配置 Key 的分析模型，未向任何模型供应商发送数据。请在大模型配置中启用可用模型。"; }
         await StoreTurn(db, convId.Value, ask.Question, answer);
         return Results.Ok(new
         {
@@ -5087,10 +5987,12 @@ app.MapPost("/api/ai/stream", async (HttpContext httpCtx, AskDto ask) =>
         return;
     }
     using var db = Db();
+    var scopePolicy = DataScopeGuard.Current(httpCtx);
     var effectiveCompany = await ResolveAiCompany(db, httpCtx, ask.Question, ask.Company);
     var period = await ResolveAiPeriod(db, ask.Period);
-    var insightReport = await aiInsightService.GenerateAsync(period, effectiveCompany, httpCtx.RequestAborted);
-    var analysisContext = $"筛选期间：{period}\n筛选公司/事业部：{effectiveCompany}\n请按本轮 SKILL 正文选择数据表、计算口径和只读查询工具。";
+    var insightReport = await BuildAiInsightReport(scopePolicy, period, effectiveCompany, httpCtx.RequestAborted);
+    var sourceContext = string.IsNullOrWhiteSpace(ask.SourcePage) ? "" : $"\n提问入口/当前页面：{Regex.Replace(ask.SourcePage.Trim(), @"\s+", " ")}";
+    var analysisContext = $"筛选期间：{period}\n筛选公司/事业部：{effectiveCompany}\n账号数据范围：{scopePolicy.Label}{sourceContext}\n数据库工具由宿主强制限定在该账号数据范围内。请按本轮 SKILL 正文选择数据表、计算口径和只读查询工具。";
     var ownerUserId = SecurityGuard.GetUserId(httpCtx.User);
     var convId = await EnsureConversation(db, ask.ConvId ?? 0, ask.Question, ownerUserId,
         SecurityGuard.GetDataScope(httpCtx.User), httpCtx.User.IsInRole("admin"));
@@ -5103,14 +6005,14 @@ app.MapPost("/api/ai/stream", async (HttpContext httpCtx, AskDto ask) =>
     async Task Send(object o) { await resp0.WriteAsync("data: " + JsonSerializer.Serialize(o) + "\n\n"); await resp0.Body.FlushAsync(); }
 
     var def = await PickModel(db, "analyst");
-    string model = def == null ? "未配置分析模型" : (string)def.provider + "/" + (string)def.model;
+    string model = def == null ? "无已启用分析模型" : (string)def.provider + "/" + (string)def.model;
     await Send(new { meta = new { period, company = effectiveCompany, model, conversationId = convId.Value, skill = new { name = skill.Name, version = skill.Version, loaded = true, lastModifiedUtc = skill.LastWriteUtc } } });
     await Send(new { tool = "read_skill", source = "host", version = skill.Version });
     await Send(new { insights = insightReport });
 
     if (def == null)
     {
-        var ans = "未配置可用的大模型，未生成业务结论。请先在大模型配置中指定分析模型。";
+        var ans = "没有已启用且已配置 Key 的分析模型，未向任何模型供应商发送数据。请在大模型配置中启用可用模型。";
         await Send(new { delta = ans });
         await StoreTurn(db, convId.Value, ask.Question, ans);
         await Send(new { done = true }); return;
@@ -5122,7 +6024,7 @@ app.MapPost("/api/ai/stream", async (HttpContext httpCtx, AskDto ask) =>
         if (anthropic)
         {
             using var client = BuildAgentClient((string)def.base_url, (string)def.api_key, (string)def.model);
-            await foreach (var upd in client.GetStreamingResponseAsync(BuildMsgsH(summaryNote, turns, ask.Question, analysisContext, skill), AgentOpts((string)def.model), httpCtx.RequestAborted))
+            await foreach (var upd in client.GetStreamingResponseAsync(BuildMsgsH(summaryNote, turns, ask.Question, analysisContext, skill), AgentOpts((string)def.model, scopePolicy), httpCtx.RequestAborted))
             {
                 foreach (var content in upd.Contents)
                     if (content is Microsoft.Extensions.AI.FunctionCallContent fc) await Send(new { tool = fc.Name });
@@ -5132,7 +6034,7 @@ app.MapPost("/api/ai/stream", async (HttpContext httpCtx, AskDto ask) =>
         else   // OpenAI 兼容(DeepSeek/通义/GLM/Ollama)：原生流式，只向浏览器发送最终答案
         {
             var ans = await StreamOpenAiAgent((string)def.base_url, (string)def.api_key, (string)def.model,
-                RawMsgs(summaryNote, turns, ask.Question, analysisContext, skill), analysisContext, OaiExtra(def), Send, httpCtx.RequestAborted);
+                RawMsgs(summaryNote, turns, ask.Question, analysisContext, skill), analysisContext, scopePolicy, OaiExtra(def), Send, httpCtx.RequestAborted);
             full.Append(ans);
         }
         await StoreTurn(db, convId.Value, ask.Question, full.Length > 0 ? full.ToString() : "(空)");
@@ -5150,96 +6052,688 @@ app.MapPost("/api/ai/stream", async (HttpContext httpCtx, AskDto ask) =>
 // SSE 流：data: {meta|delta|done}；系统提示词=slide-skill(仅此处注入)，模型=设计角色；不带数据库工具(铁律:数字照搬A)
 app.MapPost("/api/ai/design", async (HttpContext httpCtx, DesignDto d) =>
 {
+    bool refine = d.Refine == true && !string.IsNullOrWhiteSpace(d.CurrentHtml);
+    var requestedMode = (d.Mode ?? "").Trim().ToLowerInvariant();
+    var designMode = refine
+        ? "creative"
+        : requestedMode switch
+        {
+            "ultra" => "ultra",
+            "economy" => "economy",
+            "creative" => "creative",
+            _ => d.Economy != false ? "economy" : "creative"
+        };
+    bool ultraMode = designMode == "ultra";
+    bool economyMode = designMode == "economy";
     var skill = LoadDesignSkill();
-    if (string.IsNullOrWhiteSpace(skill.Body))
+    if (!ultraMode && string.IsNullOrWhiteSpace(skill.Body))
     {
         httpCtx.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
         await httpCtx.Response.WriteAsJsonAsync(new { message = "设计 SKILL.md 加载失败，已拒绝在无技能约束下调用 AI。", detail = skill.Error });
         return;
     }
     using var db = Db();
+    var ownerUserId = SecurityGuard.GetUserId(httpCtx.User);
+    var dataScope = SecurityGuard.GetDataScope(httpCtx.User);
     var resp0 = httpCtx.Response;
     resp0.ContentType = "text/event-stream; charset=utf-8";
     resp0.Headers["Cache-Control"] = "no-cache";
     resp0.Headers["X-Accel-Buffering"] = "no";
     async Task Send(object o) { await resp0.WriteAsync("data: " + JsonSerializer.Serialize(o) + "\n\n"); await resp0.Body.FlushAsync(); }
 
+    if (ultraMode)
+    {
+        try
+        {
+            var rendered = UltraEconomyDeckRenderer.Render(d.Question, d.Analysis);
+            var validation = DesignDeckCompleteness.ValidateBatch(
+                rendered.Html,
+                rendered.Units,
+                "stop",
+                rendered.Units);
+            await Send(new
+            {
+                meta = new
+                {
+                    model = "程序固定模板 / 0 Token",
+                    designMode,
+                    economyMode = false,
+                    zeroDesignTokens = true,
+                    systemPromptCharacters = 0,
+                    renderer = new
+                    {
+                        name = "SAP 16:9 固定模板渲染器",
+                        version = UltraEconomyDeckRenderer.Version
+                    }
+                }
+            });
+            await Send(new
+            {
+                tool = "program_renderer",
+                source = "backend",
+                version = UltraEconomyDeckRenderer.Version
+            });
+            await Send(new
+            {
+                plan = new
+                {
+                    mode = designMode,
+                    batches = 0,
+                    sourceUnits = rendered.Units.Count,
+                    sourceCharacters = (d.Analysis ?? "").Length,
+                    pages = rendered.PageCount,
+                    validation = "source-ids+source-numbers+html",
+                    zeroDesignTokens = true,
+                    resumedBatches = 0,
+                    cachedPages = 0
+                }
+            });
+            if (!validation.IsValid)
+                throw new InvalidOperationException("固定模板完整性校验未通过：" + validation.Message);
+            await Send(new { delta = rendered.Html });
+            await Send(new
+            {
+                done = true,
+                complete = true,
+                pages = rendered.PageCount,
+                sourceUnits = rendered.Units.Count,
+                batches = 0,
+                mode = designMode,
+                economyMode = false,
+                zeroDesignTokens = true,
+                cached = false
+            });
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            try
+            {
+                await Send(new { error = "固定模板生成未完成：" + ex.Message });
+                await Send(new
+                {
+                    done = true,
+                    complete = false,
+                    mode = designMode,
+                    zeroDesignTokens = true,
+                    resumable = false
+                });
+            }
+            catch { }
+        }
+        return;
+    }
+
     var dz = await PickModel(db, "designer");
-    if (dz == null) { await Send(new { error = "未配置设计角色模型，请到「大模型配置」为设计角色指派一个已填 Key 的模型。" }); await Send(new { done = true }); return; }
+    if (dz == null) { await Send(new { error = "没有已启用且已配置 Key 的设计模型，未向任何模型供应商发送数据。请到「大模型配置」启用可用模型。" }); await Send(new { done = true }); return; }
+    var designSystemPrompt = DesignDeckCompleteness.SelectSystemPrompt(skill.Body, economyMode);
     string model = (string)dz.provider + "/" + (string)dz.model;
-    await Send(new { meta = new { model, skill = new { name = skill.Name, version = skill.Version, loaded = true, lastModifiedUtc = skill.LastWriteUtc } } });
+    await Send(new
+    {
+        meta = new
+        {
+            model,
+            designMode,
+            economyMode,
+            systemPromptCharacters = designSystemPrompt.Length,
+            skill = new { name = skill.Name, version = skill.Version, loaded = true, lastModifiedUtc = skill.LastWriteUtc }
+        }
+    });
     await Send(new { tool = "read_skill", source = "host", version = skill.Version });
 
-    var sb = new StringBuilder();
-    bool refine = d.Refine == true && !string.IsNullOrWhiteSpace(d.CurrentHtml);
-    if (refine)
-    {
-        sb.AppendLine("【任务模式】微调");
-        sb.AppendLine("\n【修改要求】\n" + (d.Instruction ?? "").Trim());
-        sb.AppendLine("\n【当前幻灯片 HTML】\n" + d.CurrentHtml);
-        sb.AppendLine("\n【原始分析问题】\n" + (d.Question ?? "").Trim());
-        sb.AppendLine("\n【A 的分析结论原文】\n" + (d.Analysis ?? "").Trim());
-    }
-    else
-    {
-        sb.AppendLine("【任务模式】首次设计");
-        sb.AppendLine("\n【分析问题】\n" + (d.Question ?? "").Trim());
-        sb.AppendLine("\n【A 的分析结论原文】\n" + (d.Analysis ?? "").Trim());
-    }
-
-    string userText = sb.ToString();
     var ct = httpCtx.RequestAborted;
     bool anthropic = ((string)dz.base_url ?? "").Contains("anthropic", StringComparison.OrdinalIgnoreCase);
-    try
+    int designMaxTokens = dz.max_tokens != null ? Math.Max(1024, (int)dz.max_tokens) : 16384;
+    double economyTemperature = dz.temperature != null ? (double)dz.temperature : 0.2;
+
+    async Task<(string Text, string FinishReason)> CallDesignModel(string userText)
     {
-        if (anthropic)   // Anthropic：走官方 SDK；温度/Top-P/最大tokens 用户设了才下发（思考开关此分支暂不注入）
+        var generated = new StringBuilder();
+        var finishReason = "unknown";
+
+        if (anthropic)
         {
-            var opts = new ChatOptions { ModelId = (string)dz.model, MaxOutputTokens = dz.max_tokens != null ? (int)dz.max_tokens : 8192 };
-            if (dz.temperature != null) opts.Temperature = (float)(double)dz.temperature;
+            var opts = new ChatOptions { ModelId = (string)dz.model, MaxOutputTokens = designMaxTokens };
+            if (economyMode) opts.Temperature = (float)economyTemperature;
+            else if (dz.temperature != null) opts.Temperature = (float)(double)dz.temperature;
             if (dz.top_p != null) opts.TopP = (float)(double)dz.top_p;
             using var client = BuildChatClient((string)dz.base_url, (string)dz.api_key, (string)dz.model);
-            var cms = new List<ChatMessage> { new(ChatRole.System, skill.Body), new(ChatRole.User, userText) };
-            await foreach (var upd in client.GetStreamingResponseAsync(cms, opts, ct))
-                if (!string.IsNullOrEmpty(upd.Text)) await Send(new { delta = upd.Text });
-        }
-        else             // OpenAI 兼容：原生流式，可注入 thinking/enable_thinking/think 等真实字段
-        {
-            var extra = DesignOaiExtra(dz);
-            if (!extra.ContainsKey("max_tokens")) extra["max_tokens"] = 8192;   // 研报输出较长，给足额度
-            var rawMsgs = new List<Dictionary<string, object?>> {
-                new() { ["role"] = "system", ["content"] = skill.Body },
-                new() { ["role"] = "user", ["content"] = userText }
-            };
-            var payload = new Dictionary<string, object?> { ["model"] = (string)dz.model, ["stream"] = true, ["messages"] = rawMsgs };
-            foreach (var kv in extra) payload[kv.Key] = kv.Value;
-            var req = new HttpRequestMessage(HttpMethod.Post, ((string)dz.base_url).TrimEnd('/') + "/chat/completions");
-            req.Headers.Add("Authorization", "Bearer " + (string)dz.api_key);
-            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-            using var resp = await httpRaw.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-            if (!resp.IsSuccessStatusCode) throw new Exception("HTTP " + (int)resp.StatusCode + " " + Trunc(await resp.Content.ReadAsStringAsync(ct), 300));
-            using var stream = await resp.Content.ReadAsStreamAsync(ct);
-            using var reader = new StreamReader(stream);
-            string? line;
-            while ((line = await reader.ReadLineAsync()) != null)
+            var messages = new List<ChatMessage>
             {
-                if (!line.StartsWith("data:")) continue;
-                var data = line.Substring(5).Trim();
-                if (data.Length == 0 || data == "[DONE]") { if (data == "[DONE]") break; continue; }
-                try
+                new(ChatRole.System, designSystemPrompt),
+                new(ChatRole.User, userText)
+            };
+            await foreach (var update in client.GetStreamingResponseAsync(messages, opts, ct))
+                if (!string.IsNullOrEmpty(update.Text)) generated.Append(update.Text);
+            return (generated.ToString(), finishReason);
+        }
+
+        var extra = DesignOaiExtra(dz);
+        extra["max_tokens"] = designMaxTokens;
+        if (economyMode) extra["temperature"] = economyTemperature;
+        var rawMessages = new List<Dictionary<string, object?>>
+        {
+            new() { ["role"] = "system", ["content"] = designSystemPrompt },
+            new() { ["role"] = "user", ["content"] = userText }
+        };
+        var payload = new Dictionary<string, object?>
+        {
+            ["model"] = (string)dz.model,
+            ["stream"] = true,
+            ["messages"] = rawMessages
+        };
+        foreach (var kv in extra) payload[kv.Key] = kv.Value;
+
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            ((string)dz.base_url).TrimEnd('/') + "/chat/completions");
+        request.Headers.Add("Authorization", "Bearer " + (string)dz.api_key);
+        request.Content = new StringContent(
+            JsonSerializer.Serialize(payload),
+            Encoding.UTF8,
+            "application/json");
+        using var response = await httpRaw.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!response.IsSuccessStatusCode)
+        {
+            var upstreamError = Trunc(await response.Content.ReadAsStringAsync(ct), 300);
+            if ((int)response.StatusCode == StatusCodes.Status429TooManyRequests)
+                throw new InvalidOperationException(
+                    "设计模型 Token 配额或余额不足（HTTP 429），请充值或切换有额度的设计模型。");
+            throw new Exception("HTTP " + (int)response.StatusCode + " " + upstreamError);
+        }
+
+        using var stream = await response.Content.ReadAsStreamAsync(ct);
+        using var reader = new StreamReader(stream);
+        string? line;
+        while ((line = await reader.ReadLineAsync()) != null)
+        {
+            if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+            var data = line[5..].Trim();
+            if (data.Length == 0) continue;
+            if (data == "[DONE]") break;
+            try
+            {
+                using var doc = JsonDocument.Parse(data);
+                if (!doc.RootElement.TryGetProperty("choices", out var choices)
+                    || choices.GetArrayLength() == 0) continue;
+                var choice = choices[0];
+                if (choice.TryGetProperty("finish_reason", out var finish)
+                    && finish.ValueKind == JsonValueKind.String)
+                    finishReason = finish.GetString() ?? finishReason;
+                if (!choice.TryGetProperty("delta", out var delta)) continue;
+                if (delta.TryGetProperty("content", out var content)
+                    && content.ValueKind == JsonValueKind.String)
                 {
-                    using var doc = JsonDocument.Parse(data);
-                    var chs = doc.RootElement.GetProperty("choices");
-                    if (chs.GetArrayLength() == 0 || !chs[0].TryGetProperty("delta", out var del)) continue;
-                    if (del.TryGetProperty("content", out var cc) && cc.ValueKind == JsonValueKind.String)
-                    { var s = cc.GetString(); if (!string.IsNullOrEmpty(s)) await Send(new { delta = s }); }
+                    var text = content.GetString();
+                    if (!string.IsNullOrEmpty(text)) generated.Append(text);
                 }
-                catch { continue; }
+            }
+            catch (JsonException)
+            {
+                continue;
             }
         }
-        await Send(new { done = true });
+        return (generated.ToString(), finishReason);
+    }
+
+    async Task<(string Html, DesignValidation Validation, bool FallbackUsed)> GenerateValidatedBatch(
+        IReadOnlyList<DesignSourceUnit> allUnits,
+        DesignBatch batch,
+        int batchCount,
+        bool forceProgramFallback = false)
+    {
+        async Task<(string Html, DesignValidation Validation, bool FallbackUsed)> RenderFallback(
+            string reason)
+        {
+            var fallback = UltraEconomyDeckRenderer.RenderBatchFallback(
+                d.Question,
+                batch.Units,
+                includeCover: batch.Index == 1,
+                includeClosing: batch.Index == batchCount);
+            var fallbackValidation = DesignDeckCompleteness.ValidateBatch(
+                fallback.Html,
+                batch.Units,
+                "stop",
+                allUnits);
+            if (fallbackValidation.IsValid)
+            {
+                await Send(new
+                {
+                    tool = "program_fallback",
+                    batch = batch.Index,
+                    source = "backend",
+                    version = UltraEconomyDeckRenderer.Version,
+                    reason
+                });
+                return (fallback.Html, fallbackValidation, true);
+            }
+
+            throw new InvalidOperationException(
+                $"第 {batch.Index}/{batchCount} 批的固定模板兜底未通过完整性校验：{fallbackValidation.Message}");
+        }
+
+        if (forceProgramFallback)
+        {
+            await Send(new
+            {
+                progress = new
+                {
+                    batch = batch.Index,
+                    total = batchCount,
+                    fallback = true,
+                    message = "正在用新版固定模板优化旧补齐页，不重复调用设计模型"
+                }
+            });
+            return await RenderFallback("旧固定模板补齐页需要版式升级");
+        }
+
+        DesignValidation? lastValidation = null;
+        string? retryFeedback = null;
+        string? modelError = null;
+        var attemptLimit = economyMode ? 1 : 2;
+        for (var attempt = 1; attempt <= attemptLimit; attempt++)
+        {
+            var prompt = DesignDeckCompleteness.BuildBatchPrompt(
+                d.Question,
+                allUnits,
+                batch,
+                batchCount,
+                retryFeedback,
+                economyMode);
+            (string Text, string FinishReason) result;
+            try
+            {
+                result = await CallDesignModel(prompt);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                modelError = ex.Message;
+                await Send(new
+                {
+                    progress = new
+                    {
+                        batch = batch.Index,
+                        total = batchCount,
+                        attempt,
+                        retrying = false,
+                        fallback = true,
+                        message = "设计模型调用失败，正在用固定模板补齐当前批次",
+                        detail = ex.Message
+                    }
+                });
+                break;
+            }
+            var html = DesignDeckCompleteness.ExtractCompleteSlides(result.Text);
+            var validation = DesignDeckCompleteness.ValidateBatch(
+                html,
+                batch.Units,
+                result.FinishReason,
+                allUnits);
+            if (validation.IsValid) return (html, validation, false);
+            lastValidation = validation;
+            retryFeedback = validation.Message;
+            var willRetryModel = attempt < attemptLimit;
+            await Send(new
+            {
+                progress = new
+                {
+                    batch = batch.Index,
+                    total = batchCount,
+                    attempt,
+                    retrying = willRetryModel,
+                    fallback = !willRetryModel,
+                    message = willRetryModel
+                        ? "本批完整性校验未通过，正在自动重试"
+                        : "本批完整性校验未通过，正在用固定模板补齐原始数据",
+                    detail = validation.Message
+                }
+            });
+        }
+
+        return await RenderFallback(
+            modelError ?? lastValidation?.Message ?? "模型输出未通过完整性校验");
+    }
+
+    async Task SaveDesignCheckpoint(
+        string sourceHash,
+        string html,
+        int completedBatches,
+        int totalBatches,
+        int sourceUnits,
+        int pageCount,
+        string status)
+    {
+        await db.ExecuteAsync(@"
+            INSERT INTO ai_design_draft(
+                owner_user_id,source_hash,data_scope,question,content,
+                completed_batches,total_batches,source_units,page_count,status,
+                model,skill_version,updated_at)
+            VALUES(
+                @ownerUserId,@sourceHash,@dataScope,@question,@html,
+                @completedBatches,@totalBatches,@sourceUnits,@pageCount,@status,
+                @model,@skillVersion,now())
+            ON CONFLICT(owner_user_id,source_hash) DO UPDATE SET
+                data_scope=EXCLUDED.data_scope,
+                question=EXCLUDED.question,
+                content=EXCLUDED.content,
+                completed_batches=EXCLUDED.completed_batches,
+                total_batches=EXCLUDED.total_batches,
+                source_units=EXCLUDED.source_units,
+                page_count=EXCLUDED.page_count,
+                status=EXCLUDED.status,
+                model=EXCLUDED.model,
+                skill_version=EXCLUDED.skill_version,
+                updated_at=now()
+            WHERE EXCLUDED.completed_batches>=ai_design_draft.completed_batches",
+            new
+            {
+                ownerUserId,
+                sourceHash,
+                dataScope,
+                question = (d.Question ?? "").Trim(),
+                html,
+                completedBatches,
+                totalBatches,
+                sourceUnits,
+                pageCount,
+                status,
+                model,
+                skillVersion = skill.Version
+            });
+    }
+
+    var checkpointBatches = 0;
+    var plannedBatches = 0;
+    try
+    {
+        if (refine)
+        {
+            var prompt = new StringBuilder();
+            prompt.AppendLine("【任务模式】微调");
+            prompt.AppendLine("\n【修改要求】\n" + (d.Instruction ?? "").Trim());
+            prompt.AppendLine("\n【当前幻灯片 HTML】\n" + d.CurrentHtml);
+            prompt.AppendLine("\n【原始分析问题】\n" + (d.Question ?? "").Trim());
+            prompt.AppendLine("\n【A 的分析结论原文】\n" + (d.Analysis ?? "").Trim());
+            var result = await CallDesignModel(prompt.ToString());
+            var html = DesignDeckCompleteness.ExtractCompleteSlides(result.Text);
+            var validation = DesignDeckCompleteness.ValidateRefinement(html, result.FinishReason);
+            if (!validation.IsValid)
+                throw new InvalidOperationException("微调结果未通过完整性校验：" + validation.Message);
+            await Send(new { delta = html });
+            await Send(new
+            {
+                done = true,
+                complete = true,
+                pages = validation.SectionCount,
+                mode = "refine"
+            });
+            return;
+        }
+
+        var units = DesignDeckCompleteness.BuildUnits(d.Analysis);
+        var batches = DesignDeckCompleteness.BuildBatches(units);
+        plannedBatches = batches.Count;
+        var sourceHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+                string.Join(
+                    "\n",
+                    "design-checkpoint-v1",
+                    dataScope,
+                    skill.Version,
+                    (d.Question ?? "").Trim(),
+                    (d.Analysis ?? "").Trim()))))
+            .ToLowerInvariant();
+        var checkpointHtml = "";
+        var programFallbackBatches = new HashSet<int>();
+
+        if (d.ForceRestart == true)
+        {
+            await db.ExecuteAsync(
+                "DELETE FROM ai_design_draft WHERE owner_user_id=@ownerUserId AND source_hash=@sourceHash",
+                new { ownerUserId, sourceHash });
+        }
+        if (economyMode)
+        {
+            await db.ExecuteAsync(
+                "DELETE FROM ai_design_draft WHERE owner_user_id=@ownerUserId AND updated_at<now()-interval '30 days'",
+                new { ownerUserId });
+            if (d.ForceRestart != true)
+            {
+                var draft = await db.QueryFirstOrDefaultAsync<DesignDraftRow>(@"
+                    SELECT content AS Content,
+                           completed_batches AS CompletedBatches,
+                           total_batches AS TotalBatches,
+                           source_units AS SourceUnits,
+                           page_count AS PageCount,
+                           status AS Status
+                    FROM ai_design_draft
+                    WHERE owner_user_id=@ownerUserId
+                      AND source_hash=@sourceHash
+                      AND data_scope=@dataScope",
+                    new { ownerUserId, sourceHash, dataScope });
+                if (draft != null
+                    && draft.TotalBatches == batches.Count
+                    && draft.SourceUnits == units.Count)
+                {
+                    checkpointHtml = DesignDeckCompleteness.ExtractCompleteSlides(draft.Content);
+                    checkpointBatches = DesignDeckCompleteness.FindCompletedBatchCount(
+                        checkpointHtml,
+                        batches,
+                        units);
+                }
+
+                if (checkpointBatches == 0 && !string.IsNullOrWhiteSpace(d.CurrentHtml))
+                {
+                    var clientHtml = DesignDeckCompleteness.ExtractCompleteSlides(d.CurrentHtml);
+                    var clientCompleted = DesignDeckCompleteness.FindCompletedBatchCount(
+                        clientHtml,
+                        batches,
+                        units);
+                    if (clientCompleted > 0)
+                    {
+                        checkpointHtml = clientHtml;
+                        checkpointBatches = clientCompleted;
+                        await SaveDesignCheckpoint(
+                            sourceHash,
+                            checkpointHtml,
+                            checkpointBatches,
+                            batches.Count,
+                            units.Count,
+                            DesignDeckCompleteness.CountCompleteSlides(checkpointHtml),
+                            checkpointBatches == batches.Count ? "complete" : "draft");
+                    }
+                }
+
+                if (checkpointBatches == 0 && draft != null)
+                {
+                    checkpointHtml = "";
+                    await db.ExecuteAsync(
+                        "DELETE FROM ai_design_draft WHERE owner_user_id=@ownerUserId AND source_hash=@sourceHash",
+                        new { ownerUserId, sourceHash });
+                }
+            }
+        }
+
+        if (economyMode
+            && checkpointBatches > 0
+            && !string.IsNullOrWhiteSpace(checkpointHtml))
+        {
+            var outdatedFallbackBatches =
+                DesignDeckCompleteness.FindOutdatedFixedFallbackBatchIndexes(
+                    checkpointHtml,
+                    batches,
+                    UltraEconomyDeckRenderer.Version);
+            if (outdatedFallbackBatches.Count > 0)
+            {
+                foreach (var batchIndex in outdatedFallbackBatches)
+                    programFallbackBatches.Add(batchIndex);
+
+                var firstFallbackBatch = outdatedFallbackBatches.Min();
+                checkpointHtml = DesignDeckCompleteness.KeepBatchesBefore(
+                    checkpointHtml,
+                    batches,
+                    firstFallbackBatch);
+                checkpointBatches = DesignDeckCompleteness.FindCompletedBatchCount(
+                    checkpointHtml,
+                    batches,
+                    units);
+                if (checkpointBatches != firstFallbackBatch - 1)
+                    throw new InvalidOperationException(
+                        "旧补齐页之前的缓存批次未通过完整性校验，请使用“从头设计”重新生成。");
+
+                var retainedPages =
+                    DesignDeckCompleteness.CountCompleteSlides(checkpointHtml);
+                await db.ExecuteAsync(@"
+                    UPDATE ai_design_draft
+                    SET content=@html,
+                        completed_batches=@completedBatches,
+                        total_batches=@totalBatches,
+                        source_units=@sourceUnits,
+                        page_count=@pageCount,
+                        status='draft',
+                        updated_at=now()
+                    WHERE owner_user_id=@ownerUserId
+                      AND source_hash=@sourceHash
+                      AND data_scope=@dataScope",
+                    new
+                    {
+                        html = checkpointHtml,
+                        completedBatches = checkpointBatches,
+                        totalBatches = batches.Count,
+                        sourceUnits = units.Count,
+                        pageCount = retainedPages,
+                        ownerUserId,
+                        sourceHash,
+                        dataScope
+                    });
+            }
+        }
+
+        var cachedPages = DesignDeckCompleteness.CountCompleteSlides(checkpointHtml);
+        var resumedBatches = checkpointBatches;
+        await Send(new
+        {
+            plan = new
+            {
+                batches = batches.Count,
+                sourceUnits = units.Count,
+                sourceCharacters = (d.Analysis ?? "").Length,
+                validation = "source-ids+source-numbers+html",
+                mode = designMode,
+                economyMode,
+                resumedBatches,
+                cachedPages,
+                repairFallbackBatches = programFallbackBatches.Count
+            }
+        });
+
+        if (resumedBatches > 0)
+        {
+            await Send(new
+            {
+                resume = new
+                {
+                    completedBatches = resumedBatches,
+                    total = batches.Count,
+                    cachedPages,
+                    nextBatch = resumedBatches < batches.Count ? resumedBatches + 1 : (int?)null,
+                    message = resumedBatches == batches.Count
+                        ? "已读取完整研报缓存，无需再次调用模型"
+                        : $"已恢复前 {resumedBatches} 批，从第 {resumedBatches + 1} 批继续"
+                }
+            });
+            await Send(new { delta = checkpointHtml });
+        }
+
+        var totalPages = cachedPages;
+        var fallbackBatches = 0;
+        var persistedHtml = new StringBuilder(checkpointHtml);
+        foreach (var batch in batches.Skip(resumedBatches))
+        {
+            await Send(new
+            {
+                progress = new
+                {
+                    batch = batch.Index,
+                    total = batches.Count,
+                    sourceUnits = batch.Units.Select(unit => unit.Id).ToArray(),
+                    message = $"正在设计第 {batch.Index}/{batches.Count} 批"
+                }
+            });
+            var generated = await GenerateValidatedBatch(
+                units,
+                batch,
+                batches.Count,
+                forceProgramFallback: programFallbackBatches.Contains(batch.Index));
+            if (generated.FallbackUsed) fallbackBatches++;
+            totalPages += generated.Validation.SectionCount;
+            if (persistedHtml.Length > 0) persistedHtml.AppendLine();
+            persistedHtml.Append(generated.Html);
+            checkpointBatches = batch.Index;
+            if (economyMode)
+            {
+                await SaveDesignCheckpoint(
+                    sourceHash,
+                    persistedHtml.ToString(),
+                    checkpointBatches,
+                    batches.Count,
+                    units.Count,
+                    totalPages,
+                    checkpointBatches == batches.Count ? "complete" : "draft");
+            }
+            await Send(new { delta = generated.Html });
+            await Send(new
+            {
+                batchDone = new
+                {
+                    batch = batch.Index,
+                    total = batches.Count,
+                    pages = generated.Validation.SectionCount,
+                    totalPages,
+                    reviewNumbers = generated.Validation.UnexpectedNumbers.Take(10).ToArray(),
+                    checkpointSaved = economyMode,
+                    fallbackUsed = generated.FallbackUsed
+                }
+            });
+        }
+
+        await Send(new
+        {
+            done = true,
+            complete = true,
+            pages = totalPages,
+            sourceUnits = units.Count,
+            batches = batches.Count,
+            mode = designMode,
+            economyMode,
+            resumedBatches,
+            fallbackBatches,
+            cached = resumedBatches == batches.Count
+        });
     }
     catch (OperationCanceledException) { }
-    catch (Exception ex) { try { await Send(new { error = "设计调用失败：" + ex.Message }); await Send(new { done = true }); } catch { } }
+    catch (Exception ex)
+    {
+        try
+        {
+            var checkpointHint = economyMode
+                ? checkpointBatches > 0
+                    ? $" 已保存前 {checkpointBatches}/{plannedBatches} 批，下次点击“继续生成”将从第 {checkpointBatches + 1} 批开始。"
+                    : " 当前还没有完成可保存的批次，下次将从第 1 批开始。"
+                : "";
+            await Send(new { error = "设计未完成：" + ex.Message + checkpointHint });
+            await Send(new
+            {
+                done = true,
+                complete = false,
+                mode = designMode,
+                resumable = economyMode && checkpointBatches > 0,
+                completedBatches = checkpointBatches,
+                batches = plannedBatches
+            });
+        }
+        catch { }
+    }
 });
 
 // ============ AI 历史对话 ============
@@ -5475,6 +6969,18 @@ app.MapGet("/api/security/readiness", async (HttpContext ctx) =>
 });
 
 // ============ 账号设置 ============
+static string NormalizeUserModules(string? value)
+{
+    if (string.Equals(value?.Trim(), "ALL", StringComparison.OrdinalIgnoreCase)) return "ALL";
+    var modules = (value ?? "")
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Where(module => Regex.IsMatch(module, "^[a-z][a-z0-9-]{0,31}$"))
+        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    // 数据导入和成本重算属于写权限；具备写权限的账号必须同时具备只读明细入口。
+    if (modules.Contains("dataio")) modules.Add("detailview");
+    return string.Join(',', modules.OrderBy(module => module, StringComparer.OrdinalIgnoreCase));
+}
+
 app.MapGet("/api/users", async (HttpContext ctx) =>
 {
     if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "仅财务总监可管理账号" }, statusCode: 403);
@@ -5485,11 +6991,14 @@ app.MapPost("/api/users", async (HttpContext ctx, UserDto d) =>
 {
     if (!ctx.User.IsInRole("admin")) return Results.Json(new { message = "仅财务总监可管理账号" }, statusCode: 403);
     using var db = Db();
+    var normalizedModules = NormalizeUserModules(d.Modules);
     if (d.Id > 0)
     {
         if (!string.IsNullOrEmpty(d.Password) && (d.Password.Length < minimumPasswordLength || knownDefaultPasswords.Contains(d.Password)))
             return Results.BadRequest(new { message = $"新密码至少需要 {minimumPasswordLength} 个字符，且不能使用已知默认密码" });
-        await db.ExecuteAsync("UPDATE app_user SET display_name=@DisplayName,role=@Role,modules=@Modules,data_scope=@DataScope,status=@Status WHERE id=@Id", d);
+        await db.ExecuteAsync(
+            "UPDATE app_user SET display_name=@DisplayName,role=@Role,modules=@Modules,data_scope=@DataScope,status=@Status WHERE id=@Id",
+            new { d.Id, d.DisplayName, d.Role, Modules = normalizedModules, d.DataScope, d.Status });
         if (!string.IsNullOrEmpty(d.Password))
         {
             await db.ExecuteAsync("UPDATE app_user SET password=@password WHERE id=@id",
@@ -5506,7 +7015,7 @@ app.MapPost("/api/users", async (HttpContext ctx, UserDto d) =>
         await db.ExecuteAsync(@"
             INSERT INTO app_user(username,display_name,role,modules,data_scope,status,password)
             VALUES(@Username,@DisplayName,@Role,@Modules,@DataScope,COALESCE(NULLIF(@Status,''),'启用'),@password)",
-            new { d.Username, d.DisplayName, d.Role, d.Modules, d.DataScope, d.Status, password = SecurityGuard.HashPassword(d.Password) });
+            new { d.Username, d.DisplayName, d.Role, Modules = normalizedModules, d.DataScope, d.Status, password = SecurityGuard.HashPassword(d.Password) });
     }
     return Results.Ok(new { ok = true });
 });
@@ -5524,6 +7033,15 @@ record ExpRow(string Cat, double Amt);
 record ImportBackupInfo(string FileName, string RelativePath, long Rows, string Sha256, DateTime CreatedAt);
 record SkillSnapshot(string Name, string Description, string Body, string Version, DateTime LastWriteUtc, string? Error);
 record ImportDuplicateRow(string FileName, string ImportedAt, string ImportedBy);
+record CsvImportSimulation(long ImportedRows, InventoryCostMappingQualitySummary? InventoryCostMappingQuality);
+record InventoryCostMappingQualitySummary(
+    long FinishedMappings,
+    long SemiMappings,
+    long FinishedCostMissing,
+    long SemiCostMissing,
+    long FinishedInventoryUnmapped,
+    long SemiInventoryUnmapped,
+    long FinishedProductSku2Missing);
 record ProductPriceRow(string Sku, string Sku2, string Company, decimal UnitPrice, DateTime EffectiveFrom, DateTime? EffectiveTo, string PriceVersion, string MatchLevel);
 record ProductPriceOverlapRow(string Sku, string Company, DateTime FirstEffectiveFrom, DateTime? FirstEffectiveTo, DateTime SecondEffectiveFrom, DateTime? SecondEffectiveTo);
 record StandardCostRow(string Sku2, decimal Material, decimal Outsourcing, decimal Machining, decimal Packaging, DateTime EffectiveFrom, DateTime? EffectiveTo, string CostVersion);
@@ -5547,6 +7065,51 @@ record MetricTarget(string Code, string Name, double Target, string Direction, d
 record NameVal(string Name, double Value);
 record InvRow(string Type, double B30, double B3090, double B90180, double B180360, double B360);
 record StaleRow(string Code, string Name, string Wh, string Type, double Q30, double Q3090, double Q90180, double Q180360, double Q360, double B30, double B3090, double B90180, double B180360, double B360, double Qty, double Amt);
+sealed class InventoryCostAggregate
+{
+    public double SourceOpening { get; set; }
+    public double SourceClosing { get; set; }
+    public double SourceOutbound { get; set; }
+    public double MatchedSourceOpening { get; set; }
+    public double MatchedSourceClosing { get; set; }
+    public double MatchedSourceOutbound { get; set; }
+    public double StandardOpening { get; set; }
+    public double StandardClosing { get; set; }
+    public double StandardOutbound { get; set; }
+    public long TotalRows { get; set; }
+    public long MatchedRows { get; set; }
+    public long MissingMappingRows { get; set; }
+    public long MissingCostRows { get; set; }
+    public long AmbiguousCostRows { get; set; }
+}
+sealed class InventoryAgingCostRow
+{
+    public string Code { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Wh { get; set; } = "";
+    public string Type { get; set; } = "";
+    public double Q30 { get; set; }
+    public double Q3090 { get; set; }
+    public double Q90180 { get; set; }
+    public double Q180360 { get; set; }
+    public double Q360 { get; set; }
+    public double B30 { get; set; }
+    public double B3090 { get; set; }
+    public double B90180 { get; set; }
+    public double B180360 { get; set; }
+    public double B360 { get; set; }
+    public double Qty { get; set; }
+    public double Amt { get; set; }
+    public double? StandardB30 { get; set; }
+    public double? StandardB3090 { get; set; }
+    public double? StandardB90180 { get; set; }
+    public double? StandardB180360 { get; set; }
+    public double? StandardB360 { get; set; }
+    public double? StandardAmt { get; set; }
+    public string? StandardCostCode { get; set; }
+    public double? StandardUnitCost { get; set; }
+    public string CostStatus { get; set; } = "";
+}
 record SkuRow(string Sku2, long Qty, double Rev, double Var);
 record SkuProfitBase(string Sku, string Name, string Category, double Qty, double Revenue, double OriginalRevenue, double Material, double Outsourcing, double Machining, double Packaging, double MinPrice, double MaxPrice, double? StandardUnitCost, long RowCount, int ActiveMonths);
 record SkuProductMatchSummary(long RowCount, int SkuCount);
@@ -5573,17 +7136,32 @@ record CvpCostSplit(double FixedCost, double VariableExpense);
 record CvpSkuMetric(string Sku2, long Qty, double Rev, double VarCost, double Cm, double CmRatio);
 record CvpResult(
     string Period, string Company, double Revenue, double VarCost, double SalesVariableCost, double VariableExpense,
-    double FixedCost, long Qty, double Contribution, double CmRatio, double BreakevenRev, double BreakevenQty,
-    double SafetyMargin, double UnitPrice, double UnitVar, double UnitCm, double OperatingLeverage,
+    double FixedCost, long Qty, double Contribution, double CmRatio, double? BreakevenRev, double? BreakevenQty,
+    double? SafetyMargin, double UnitPrice, double UnitVar, double UnitCm, double OperatingLeverage,
     double OperatingProfit, IReadOnlyList<CvpSkuMetric> Skus, string Calculation, IReadOnlyList<string> DataSources,
     object SalesQuality);
 record LlmDto(int Id, string Provider, string Model, string BaseUrl, string ApiKey, double? Temperature, int? MaxTokens, double? TopP, string? Thinking);
 record EnabledDto(bool Value);
 record RoleDto(string Role);
-record DesignDto(string Question, string Analysis, bool? Refine, string? Instruction, string? CurrentHtml);
+record DesignDto(
+    string Question,
+    string Analysis,
+    bool? Refine,
+    string? Instruction,
+    string? CurrentHtml,
+    bool? Economy,
+    bool? ForceRestart,
+    string? Mode);
+record DesignDraftRow(
+    string Content,
+    int CompletedBatches,
+    int TotalBatches,
+    int SourceUnits,
+    int PageCount,
+    string Status);
 record LoginDto(string Username, string Password);
 record ChangePasswordDto(string CurrentPassword, string NewPassword);
-record AskDto(string Question, string? Period, string? Company, int? ConvId);
+record AskDto(string Question, string? Period, string? Company, int? ConvId, string? SourcePage);
 record ReportDto(string Title, string Question, string Content, string Kind);
 record BudgetDto(int Id, string Company, string AccountL1, string AccountL2, string Period, double Amount, string Submitter);
 record StatusDto(string Status);

@@ -318,6 +318,129 @@ public static class DataQualityEndpoints
             "委外品名无法匹配单位重量，按重量计算的加工费会变为零。", "在委外子件重量维度补充品名和重量。",
             @"SELECT COUNT(*)::bigint FROM fact_outsourcing_receipt o WHERE NOT EXISTS(SELECT 1 FROM dim_outsourcing_weight w WHERE w.""品名""=o.""品名"")",
             @"SELECT o.""验收/退货日"",o.""品号"",o.""品名"",o.""委外供应商"",o.""工艺"" FROM fact_outsourcing_receipt o WHERE NOT EXISTS(SELECT 1 FROM dim_outsourcing_weight w WHERE w.""品名""=o.""品名"") LIMIT 10"));
+        rules.Add(new QualityRule("inventory_mapping_finished_cost_missing", "dim_inventory_cost_mapping", "库存标准成本映射", "reference", "warning",
+            "成品映射编码暂缺有效标准成本",
+            "允许先导入映射；这些成品标准成本编码在映射生效日尚无可用标准成本，不会阻止映射维护。",
+            "后续在成品标准成本表补充对应 SKU2、单位成本和生效期间；补齐前相关库存金额标记为待维护。",
+            @"SELECT COUNT(DISTINCT m.""标准成本编码"")::bigint
+              FROM dim_inventory_cost_mapping m
+              WHERE COALESCE(btrim(m.""状态""),'启用')='启用' AND m.""库存类别""='成品'
+                AND NOT EXISTS (
+                    SELECT 1 FROM fact_standard_cost c
+                    WHERE btrim(c.""SKU2"")=btrim(m.""标准成本编码"")
+                      AND COALESCE(c.""状态"",'启用')='启用'
+                      AND c.""生效日期""<=m.""生效日期""
+                      AND (c.""失效日期"" IS NULL OR c.""失效日期"">m.""生效日期""))",
+            @"SELECT m.""库存品号"",m.""库存品名"",m.""标准成本编码"",m.""生效日期""
+              FROM dim_inventory_cost_mapping m
+              WHERE COALESCE(btrim(m.""状态""),'启用')='启用' AND m.""库存类别""='成品'
+                AND NOT EXISTS (
+                    SELECT 1 FROM fact_standard_cost c
+                    WHERE btrim(c.""SKU2"")=btrim(m.""标准成本编码"")
+                      AND COALESCE(c.""状态"",'启用')='启用'
+                      AND c.""生效日期""<=m.""生效日期""
+                      AND (c.""失效日期"" IS NULL OR c.""失效日期"">m.""生效日期""))
+              ORDER BY m.""标准成本编码"",m.""库存品号"" LIMIT 10"));
+        rules.Add(new QualityRule("inventory_mapping_semi_cost_missing", "dim_inventory_cost_mapping", "库存标准成本映射", "reference", "warning",
+            "半成品映射编码暂缺单位成本",
+            "允许先导入映射；这些半成品标准成本编码尚未在半成品成本表得到非空合计成本。",
+            "后续在半成品成本表补充对应元件品号和合计成本；补齐前相关库存金额标记为待维护。",
+            @"SELECT COUNT(DISTINCT m.""标准成本编码"")::bigint
+              FROM dim_inventory_cost_mapping m
+              WHERE COALESCE(btrim(m.""状态""),'启用')='启用' AND m.""库存类别""='半成品'
+                AND NOT EXISTS (
+                    SELECT 1 FROM fact_semi_finished_cost c
+                    WHERE btrim(c.""元件品号"")=btrim(m.""标准成本编码"")
+                      AND c.""合计"" IS NOT NULL)",
+            @"SELECT m.""库存品号"",m.""库存品名"",m.""标准成本编码"",m.""生效日期""
+              FROM dim_inventory_cost_mapping m
+              WHERE COALESCE(btrim(m.""状态""),'启用')='启用' AND m.""库存类别""='半成品'
+                AND NOT EXISTS (
+                    SELECT 1 FROM fact_semi_finished_cost c
+                    WHERE btrim(c.""元件品号"")=btrim(m.""标准成本编码"")
+                      AND c.""合计"" IS NOT NULL)
+              ORDER BY m.""标准成本编码"",m.""库存品号"" LIMIT 10"));
+        rules.Add(new QualityRule("inventory_mapping_product_sku2_missing", "dim_inventory_cost_mapping", "库存标准成本映射", "reference", "warning",
+            "成品映射编码未进入成品 SKU2 维度",
+            "映射表可以先维护且成品 SKU 表可以包含更多 SKU2；这里只提示映射目标尚未出现在成品 SKU 主数据中。",
+            "确认编码无误后，在成品 SKU 主数据补充对应 SKU2；不要用库存品名替代标准成本编码。",
+            @"SELECT COUNT(DISTINCT m.""标准成本编码"")::bigint
+              FROM dim_inventory_cost_mapping m
+              WHERE COALESCE(btrim(m.""状态""),'启用')='启用' AND m.""库存类别""='成品'
+                AND NOT EXISTS (
+                    SELECT 1 FROM dim_product p WHERE btrim(p.""SKU2"")=btrim(m.""标准成本编码""))",
+            @"SELECT m.""库存品号"",m.""库存品名"",m.""标准成本编码"",m.""生效日期""
+              FROM dim_inventory_cost_mapping m
+              WHERE COALESCE(btrim(m.""状态""),'启用')='启用' AND m.""库存类别""='成品'
+                AND NOT EXISTS (
+                    SELECT 1 FROM dim_product p WHERE btrim(p.""SKU2"")=btrim(m.""标准成本编码""))
+              ORDER BY m.""标准成本编码"",m.""库存品号"" LIMIT 10"));
+        rules.Add(new QualityRule("finished_inventory_mapping_missing", "fact_finished_goods_inventory", "成品进销存", "reference", "warning",
+            "成品事实 SKU 缺少库存成本映射",
+            "成品进销存或成品库龄中存在库存品号，但映射表没有对应的启用库存品号。",
+            "仅为实际进入库存事实表的品号补充映射；不要求成品 SKU 主数据与映射表数量一致。",
+            @"WITH required AS (
+                  SELECT DISTINCT btrim(""品号"") AS inventory_no
+                  FROM fact_finished_goods_inventory WHERE COALESCE(btrim(""品号""),'')<>''
+                  UNION
+                  SELECT DISTINCT btrim(""品号"") AS inventory_no
+                  FROM fact_inventory_aging
+                  WHERE COALESCE(btrim(""品号""),'')<>'' AND COALESCE(""仓库名称"",'') LIKE '%成品%'
+              )
+              SELECT COUNT(*)::bigint FROM required r
+              WHERE NOT EXISTS (
+                  SELECT 1 FROM dim_inventory_cost_mapping m
+                  WHERE COALESCE(btrim(m.""状态""),'启用')='启用'
+                    AND m.""库存类别""='成品' AND btrim(m.""库存品号"")=r.inventory_no)",
+            @"WITH required AS (
+                  SELECT '成品进销存' AS source,btrim(""品号"") AS inventory_no,MAX(""品名"") AS inventory_name
+                  FROM fact_finished_goods_inventory WHERE COALESCE(btrim(""品号""),'')<>'' GROUP BY btrim(""品号"")
+                  UNION ALL
+                  SELECT '库龄表' AS source,btrim(""品号"") AS inventory_no,MAX(""品名"") AS inventory_name
+                  FROM fact_inventory_aging
+                  WHERE COALESCE(btrim(""品号""),'')<>'' AND COALESCE(""仓库名称"",'') LIKE '%成品%'
+                  GROUP BY btrim(""品号"")
+              )
+              SELECT r.source AS ""来源"",r.inventory_no AS ""库存品号"",r.inventory_name AS ""库存品名""
+              FROM required r
+              WHERE NOT EXISTS (
+                  SELECT 1 FROM dim_inventory_cost_mapping m
+                  WHERE COALESCE(btrim(m.""状态""),'启用')='启用'
+                    AND m.""库存类别""='成品' AND btrim(m.""库存品号"")=r.inventory_no)
+              ORDER BY r.inventory_no LIMIT 10"));
+        rules.Add(new QualityRule("semi_inventory_mapping_missing", "fact_semi_finished_inventory", "半成品进销存", "reference", "warning",
+            "半成品事实 SKU 缺少库存成本映射",
+            "半成品进销存或半成品库龄中存在库存品号，但映射表没有对应的启用库存品号。",
+            "仅为实际进入库存事实表的品号补充映射；标准成本可以随后维护。",
+            @"WITH required AS (
+                  SELECT DISTINCT btrim(""品号"") AS inventory_no
+                  FROM fact_semi_finished_inventory WHERE COALESCE(btrim(""品号""),'')<>''
+                  UNION
+                  SELECT DISTINCT btrim(""品号"") AS inventory_no
+                  FROM fact_inventory_aging
+                  WHERE COALESCE(btrim(""品号""),'')<>'' AND COALESCE(""仓库名称"",'') LIKE '%半成品%'
+              )
+              SELECT COUNT(*)::bigint FROM required r
+              WHERE NOT EXISTS (
+                  SELECT 1 FROM dim_inventory_cost_mapping m
+                  WHERE COALESCE(btrim(m.""状态""),'启用')='启用'
+                    AND m.""库存类别""='半成品' AND btrim(m.""库存品号"")=r.inventory_no)",
+            @"WITH required AS (
+                  SELECT '半成品进销存' AS source,btrim(""品号"") AS inventory_no,MAX(""品名"") AS inventory_name
+                  FROM fact_semi_finished_inventory WHERE COALESCE(btrim(""品号""),'')<>'' GROUP BY btrim(""品号"")
+                  UNION ALL
+                  SELECT '库龄表' AS source,btrim(""品号"") AS inventory_no,MAX(""品名"") AS inventory_name
+                  FROM fact_inventory_aging
+                  WHERE COALESCE(btrim(""品号""),'')<>'' AND COALESCE(""仓库名称"",'') LIKE '%半成品%'
+                  GROUP BY btrim(""品号"")
+              )
+              SELECT r.source AS ""来源"",r.inventory_no AS ""库存品号"",r.inventory_name AS ""库存品名""
+              FROM required r
+              WHERE NOT EXISTS (
+                  SELECT 1 FROM dim_inventory_cost_mapping m
+                  WHERE COALESCE(btrim(m.""状态""),'启用')='启用'
+                    AND m.""库存类别""='半成品' AND btrim(m.""库存品号"")=r.inventory_no)
+              ORDER BY r.inventory_no LIMIT 10"));
 
         return rules;
     }

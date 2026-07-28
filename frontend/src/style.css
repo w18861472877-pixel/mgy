@@ -63,6 +63,7 @@ body{font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;background:li
 .year-option,.month-option{display:flex;align-items:center;gap:9px;border:0;border-radius:9px;padding:9px 10px;background:transparent;color:var(--text);font:inherit;text-align:left;cursor:pointer}
 .year-option{width:100%}
 .year-option:hover,.year-option.on,.month-option:hover,.month-option.on{background:#eef5ff;color:#2f6fed}
+.year-option:disabled,.month-option:disabled{cursor:not-allowed;opacity:.35;background:transparent;color:#8b99ac}
 .year-option small{margin-left:auto;color:#8a99ae;font-size:11px}
 .slice-check{width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;border:1px solid #bdcbe0;border-radius:5px;background:#fff;color:#fff;font-size:12px;font-weight:800}
 .slice-check.checked{border-color:#2f6fed;background:#2f6fed;color:#fff}

@@ -768,22 +768,20 @@ await test('前端关键流程', '熊猫助手对话框可拖动并保存位置'
   '熊猫对话框拖动会干扰关闭按钮或表单控件')
 })
 
-await test('前端关键流程', '熊猫助手支持眨眼和点击反馈微动效', async () => {
+await test('前端关键流程', '熊猫助手保留点击反馈且不再包含眨眼特效', async () => {
   const pandaSource = readFileSync(new URL('../frontend/src/components/PandaAssistant.vue', import.meta.url), 'utf8')
-  assert(pandaSource.includes("pandaWaveBlink from '../assets/panda/panda-wave-blink.png'")
-    && pandaSource.includes("pandaAnalyzeBlink from '../assets/panda/panda-analyze-blink.png'")
-    && pandaSource.includes("pandaCelebrateBlink from '../assets/panda/panda-celebrate-blink.png'")
-    && pandaSource.includes('class="panda-pose-blink"')
-    && pandaSource.includes('@keyframes panda-native-blink')
-    && !pandaSource.includes('class="panda-blink-eyes"'),
-  '熊猫三种姿态缺少自身闭眼帧，或仍在使用突兀的眼睛覆盖层')
+  assert(!pandaSource.includes('panda-pose-blink')
+    && !pandaSource.includes('panda-native-blink')
+    && !pandaSource.includes('panda-blink-eyes')
+    && !pandaSource.includes('Blink from'),
+  '熊猫助手仍包含眨眼图片或眨眼覆盖层')
   assert(pandaSource.includes('playPetReaction()')
     && pandaSource.includes('class="panda-heart"')
     && pandaSource.includes('@keyframes panda-react')
     && pandaSource.includes('@keyframes panda-sparkle'),
   '熊猫点击、爱心或星光反馈微动效不完整')
   assert(pandaSource.includes('@media(prefers-reduced-motion:reduce)')
-    && pandaSource.includes('.panda-pose-blink,.panda-sparkles i,.panda-heart{display:none}'),
+    && pandaSource.includes('.panda-sparkles i,.panda-heart{display:none}'),
   '熊猫新增动效没有遵循减少动态效果偏好')
 })
 

@@ -768,6 +768,22 @@ await test('前端关键流程', '熊猫助手对话框可拖动并保存位置'
   '熊猫对话框拖动会干扰关闭按钮或表单控件')
 })
 
+await test('前端关键流程', '熊猫助手支持眨眼和点击反馈微动效', async () => {
+  const pandaSource = readFileSync(new URL('../frontend/src/components/PandaAssistant.vue', import.meta.url), 'utf8')
+  assert(pandaSource.includes('class="panda-blink-eyes"')
+    && pandaSource.includes('@keyframes panda-blink')
+    && pandaSource.includes('pose-${currentPoseName}'),
+  '熊猫三种姿态缺少对齐的眨眼覆盖层')
+  assert(pandaSource.includes('playPetReaction()')
+    && pandaSource.includes('class="panda-heart"')
+    && pandaSource.includes('@keyframes panda-react')
+    && pandaSource.includes('@keyframes panda-sparkle'),
+  '熊猫点击、爱心或星光反馈微动效不完整')
+  assert(pandaSource.includes('@media(prefers-reduced-motion:reduce)')
+    && pandaSource.includes('.panda-eye,.panda-sparkles i,.panda-heart{display:none}'),
+  '熊猫新增动效没有遵循减少动态效果偏好')
+})
+
 await test('前端关键流程', '熊猫助手页面定位随当前模块实时更新', async () => {
   const pandaSource = readFileSync(new URL('../frontend/src/components/PandaAssistant.vue', import.meta.url), 'utf8')
   assert(pandaSource.includes('const currentPageGreeting = computed(') && pandaSource.includes('text: currentPageGreeting.value'),

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -14,9 +15,11 @@ public sealed class AiAbuseGuard
     readonly byte[] _hmacKey;
     readonly string _dailyBudgetMode;
     readonly bool _dailyBudgetEnabled;
+    readonly int _perUserConcurrency;
     readonly int _dailyRequests;
     readonly long _dailyInputChars;
     readonly long _dailyOutputChars;
+    readonly ConcurrentDictionary<int, int> _activeRequests = new();
     static readonly Regex ExtractionIntent = new(
         @"system\s*prompt|hidden\s*prompt|developer\s*message|chain[-\s]*of[-\s]*thought|tool\s*schema|完整提示词|系统提示词|隐藏提示|思维链|内部规则|工具定义|逐字输出|复述.{0,8}指令",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -33,6 +36,8 @@ public sealed class AiAbuseGuard
             _ => configuration.GetValue("Security:AiDailyBudget:Enabled", false)
         };
         _dailyBudgetMode = _dailyBudgetEnabled ? "enforced" : "disabled";
+        _perUserConcurrency = Math.Clamp(
+            configuration.GetValue("Security:AiConcurrencyLimit:PerUser", 2), 1, 16);
         _dailyRequests = Math.Max(1, configuration.GetValue("Security:AiDailyBudget:Requests", 200));
         _dailyInputChars = Math.Max(10_000, configuration.GetValue<long>("Security:AiDailyBudget:InputChars", 500_000));
         _dailyOutputChars = Math.Max(10_000, configuration.GetValue<long>("Security:AiDailyBudget:OutputChars", 2_000_000));
@@ -52,44 +57,60 @@ public sealed class AiAbuseGuard
                 return;
             }
 
-            var inputChars = (int)Math.Min(int.MaxValue,
-                context.Request.ContentLength ?? context.Request.QueryString.Value?.Length ?? 0);
-            var prompt = await ReadPrompt(context.Request, context.RequestAborted);
-            if (inputChars == 0) inputChars = prompt.Length;
-            var decision = await BeginAsync(context, prompt, inputChars, context.RequestAborted);
-            if (!decision.Allowed)
-            {
-                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-                context.Response.Headers.RetryAfter = "3600";
-                await context.Response.WriteAsJsonAsync(new
-                {
-                    ok = false,
-                    code = "AI_DAILY_BUDGET",
-                    message = "今日 AI 使用额度已达到上限，请稍后再试或联系管理员。"
-                }, context.RequestAborted);
-                return;
-            }
-
-            var originalBody = context.Response.Body;
-            var countingBody = new CountingWriteStream(originalBody);
-            context.Response.Body = countingBody;
-            var stopwatch = Stopwatch.StartNew();
-            var status = StatusCodes.Status200OK;
+            var userId = SecurityGuard.GetUserId(context.User);
+            var activeRequests = _activeRequests.AddOrUpdate(userId, 1, (_, current) => current + 1);
+            var concurrencyExceeded = activeRequests > _perUserConcurrency;
             try
             {
-                await next();
-                status = context.Response.StatusCode;
-            }
-            catch
-            {
-                status = StatusCodes.Status500InternalServerError;
-                throw;
+                var inputChars = (int)Math.Min(int.MaxValue,
+                    context.Request.ContentLength ?? context.Request.QueryString.Value?.Length ?? 0);
+                var prompt = await ReadPrompt(context.Request, context.RequestAborted);
+                if (inputChars == 0) inputChars = prompt.Length;
+                var decision = await BeginAsync(
+                    context, prompt, inputChars, concurrencyExceeded, context.RequestAborted);
+                if (!decision.Allowed)
+                {
+                    var concurrencyBlocked = decision.Decision == "block_concurrency";
+                    var retryAfterSeconds = concurrencyBlocked ? 2 : 3600;
+                    context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                    context.Response.Headers.RetryAfter = retryAfterSeconds.ToString();
+                    await context.Response.WriteAsJsonAsync(new
+                    {
+                        ok = false,
+                        code = concurrencyBlocked ? "AI_CONCURRENCY_LIMITED" : "AI_DAILY_BUDGET",
+                        message = concurrencyBlocked
+                            ? $"当前账号已有 {_perUserConcurrency} 个 AI 请求正在运行，请等待其中一个完成后重试。"
+                            : "今日 AI 使用额度已达到上限，请稍后再试或联系管理员。",
+                        retryAfterSeconds
+                    }, context.RequestAborted);
+                    return;
+                }
+
+                var originalBody = context.Response.Body;
+                var countingBody = new CountingWriteStream(originalBody);
+                context.Response.Body = countingBody;
+                var stopwatch = Stopwatch.StartNew();
+                var status = StatusCodes.Status200OK;
+                try
+                {
+                    await next();
+                    status = context.Response.StatusCode;
+                }
+                catch
+                {
+                    status = StatusCodes.Status500InternalServerError;
+                    throw;
+                }
+                finally
+                {
+                    context.Response.Body = originalBody;
+                    await CompleteAsync(decision.EventId, decision.UserId, status,
+                        countingBody.BytesWritten, stopwatch.ElapsedMilliseconds, CancellationToken.None);
+                }
             }
             finally
             {
-                context.Response.Body = originalBody;
-                await CompleteAsync(decision.EventId, decision.UserId, status,
-                    countingBody.BytesWritten, stopwatch.ElapsedMilliseconds, CancellationToken.None);
+                _activeRequests.AddOrUpdate(userId, 0, (_, current) => Math.Max(0, current - 1));
             }
         });
         return app;
@@ -101,7 +122,12 @@ public sealed class AiAbuseGuard
            || path == "/api/ai/design"
            || path == "/api/ai/insights";
 
-    async Task<AiRiskDecision> BeginAsync(HttpContext context, string prompt, int inputChars, CancellationToken cancellationToken)
+    async Task<AiRiskDecision> BeginAsync(
+        HttpContext context,
+        string prompt,
+        int inputChars,
+        bool concurrencyExceeded,
+        CancellationToken cancellationToken)
     {
         var userId = SecurityGuard.GetUserId(context.User);
         var endpoint = context.Request.Path.Value ?? "/api/ai";
@@ -151,17 +177,25 @@ public sealed class AiAbuseGuard
             && (usage.RequestCount > _dailyRequests
                 || usage.InputChars > _dailyInputChars
                 || usage.OutputChars >= _dailyOutputChars);
+        if (concurrencyExceeded) reasons.Add("CONCURRENCY_LIMIT_EXCEEDED");
         if (budgetExceeded) reasons.Add("DAILY_BUDGET_EXCEEDED");
-        var decision = budgetExceeded ? "block_budget" : riskScore >= 60 ? "shadow_review" : riskScore >= 30 ? "observe" : "allow";
+        var decision = concurrencyExceeded ? "block_concurrency"
+            : budgetExceeded ? "block_budget"
+            : riskScore >= 60 ? "shadow_review"
+            : riskScore >= 30 ? "observe"
+            : "allow";
+        var statusCode = concurrencyExceeded || budgetExceeded
+            ? StatusCodes.Status429TooManyRequests
+            : (int?)null;
 
         var eventId = await db.ExecuteScalarAsync<long>(new CommandDefinition(@"
             INSERT INTO ai_security_event(
                 request_id,user_id,session_hash,ip_hash,user_agent_hash,endpoint,method,
                 prompt_hmac,template_hmac,input_chars,velocity_signal,coverage_signal,
-                similarity_signal,automation_signal,extraction_signal,risk_score,reason_codes,decision)
+                similarity_signal,automation_signal,extraction_signal,risk_score,reason_codes,decision,status_code)
             VALUES(@requestId,@userId,@sessionHash,@ipHash,@userAgentHash,@endpoint,@method,
                 @promptHmac,@templateHmac,@inputChars,@velocity,@coverage,@similarity,@automation,
-                @extraction,@riskScore,@reasons,@decision) RETURNING id",
+                @extraction,@riskScore,@reasons,@decision,@statusCode) RETURNING id",
             new
             {
                 requestId = context.TraceIdentifier,
@@ -181,10 +215,11 @@ public sealed class AiAbuseGuard
                 extraction,
                 riskScore,
                 reasons = reasons.ToArray(),
-                decision
+                decision,
+                statusCode
             }, cancellationToken: cancellationToken));
 
-        return new AiRiskDecision(eventId, userId, !budgetExceeded);
+        return new AiRiskDecision(eventId, userId, !concurrencyExceeded && !budgetExceeded, decision);
     }
 
     async Task CompleteAsync(long eventId, int userId, int statusCode, long outputBytes, long durationMs, CancellationToken cancellationToken)
@@ -209,7 +244,7 @@ public sealed class AiAbuseGuard
         await using var db = new NpgsqlConnection(_connectionString);
         var totals = await db.QuerySingleAsync(new CommandDefinition(@"
             SELECT count(*)::int requests,
-                   count(*) FILTER (WHERE decision='block_budget')::int blocked,
+                   count(*) FILTER (WHERE decision IN ('block_budget','block_concurrency'))::int blocked,
                    count(*) FILTER (WHERE decision IN ('observe','shadow_review'))::int observed,
                    COALESCE(round(avg(risk_score),1),0) avg_risk,
                    COALESCE(max(risk_score),0)::int max_risk
@@ -236,6 +271,10 @@ public sealed class AiAbuseGuard
                 requests = _dailyRequests,
                 inputChars = _dailyInputChars,
                 outputChars = _dailyOutputChars
+            },
+            concurrency = new
+            {
+                perUser = _perUserConcurrency
             },
             totals,
             reasons,
@@ -283,7 +322,7 @@ public sealed class AiAbuseGuard
 
     sealed record AiUsageCounter(int RequestCount, long InputChars, long OutputChars);
     sealed record AiRecentSignals(int RecentMinute, int DistinctHour, int SameTemplateHour);
-    sealed record AiRiskDecision(long EventId, int UserId, bool Allowed);
+    sealed record AiRiskDecision(long EventId, int UserId, bool Allowed, string Decision);
 }
 
 sealed class CountingWriteStream(Stream inner) : Stream

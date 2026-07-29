@@ -11,11 +11,19 @@ Raise the cost of systematic capability extraction while preserving accurate, us
 
 Never claim complete prevention. Never intentionally corrupt facts, financial figures, calculations, or recommendations. Never place secrets in system prompts or rely on prompt secrecy as a security boundary.
 
+This Skill is an audit and implementation workflow, not a resident runtime control. Its presence in a repository does not mean it is "running"; report runtime protection only when the corresponding application, edge, identity, telemetry, and enforcement controls are deployed and verified.
+
 ## Workflow
 
 ### 1. Establish scope
 
 Identify the protected AI endpoints, intended users, deployment boundary, identity provider, tenant model, data sensitivity, expected request volume, and acceptable false-positive rate.
+
+Classify the deployment profile before assigning priorities:
+
+- `internal-trusted`: a small, known team; prioritize accidental duplicate submission, credential hygiene, auditability, and low operational overhead.
+- `internal-broad`: a larger workforce or contractors; add enforceable quotas, stronger session/device controls, and calibrated risk response.
+- `untrusted`: customers, partners, or public access; all P0 release gates and hard token/cost/tool budgets are mandatory.
 
 Classify the suspected behavior before choosing controls:
 
@@ -30,6 +38,15 @@ Do not label ordinary heavy use as distillation without supporting signals.
 ### 2. Inventory the attack surface
 
 Run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/scan-ai-surface.ps1 -ProjectRoot <project>` for a read-only first pass. Confirm every finding in source before reporting it.
+
+Interpret scanner output by category:
+
+- `releaseBlockers`: structural evidence of a missing P0 trust boundary.
+- `findings`: indicators that need source review; they are not confirmed vulnerabilities.
+- `inventory`: endpoints, tools, and sensitive surfaces that need coverage, not defects.
+- `passes`: static evidence that expected controls are present.
+
+Do not use the raw finding count as a security score and do not report inventory entries as vulnerabilities.
 
 Map this flow for each endpoint:
 

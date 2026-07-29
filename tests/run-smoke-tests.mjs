@@ -704,6 +704,21 @@ await test('权限与安全', '数据库运行账号最小权限且内部 AI 日
   '内部系统 AI 日额度没有被明确关闭，或安全汇总无法显示实际模式')
 })
 
+await test('权限与安全', '每个账号最多同时运行 2 个 AI 请求且超限会被审计', async () => {
+  const abuseGuardSource = readFileSync(new URL('../backend/AiAbuseGuard.cs', import.meta.url), 'utf8')
+  const settings = JSON.parse(readFileSync(new URL('../backend/appsettings.json', import.meta.url), 'utf8'))
+  assert(settings.Security?.AiConcurrencyLimit?.PerUser === 2,
+    '每账号 AI 并发上限不是 2')
+  assert(abuseGuardSource.includes('ConcurrentDictionary<int, int>')
+    && abuseGuardSource.includes('_activeRequests.AddOrUpdate')
+    && abuseGuardSource.includes('CONCURRENCY_LIMIT_EXCEEDED')
+    && abuseGuardSource.includes('"block_concurrency"')
+    && abuseGuardSource.includes('"AI_CONCURRENCY_LIMITED"')
+    && abuseGuardSource.includes('finally')
+    && abuseGuardSource.includes('Math.Max(0, current - 1)'),
+  'AI 并发保护缺少原子计数、429 返回、安全审计或可靠释放')
+})
+
 await test('权限与安全', '测试默认只读且集成副作用必须显式授权和清理', async () => {
   const smokeSource = readFileSync(new URL('./run-smoke-tests.mjs', import.meta.url), 'utf8')
   const runnerSource = readFileSync(new URL('./run-tests.ps1', import.meta.url), 'utf8')

@@ -2,65 +2,77 @@
 
 ## Contents
 
-1. Scope
+1. Scope and operating profile
 2. Implemented controls
-3. Remaining risks
+3. Remaining risks by expansion trigger
 4. Verification
 
-## 1. Scope
+## 1. Scope and operating profile
 
-This snapshot describes the v0.5.0 security baseline after the fourth hardening pass on 2026-07-14. Re-run the scanner and confirm source evidence after code changes.
+This snapshot describes the v0.8.0 baseline on 2026-07-29. Re-run the scanner and confirm source evidence after security or AI-surface changes.
 
-The backend is an ASP.NET Core Minimal API on .NET 10. AI functionality includes non-stream analysis, SSE analysis, slide design, conversations, model configuration, database tools, and subagent dispatch.
+The current deployment profile is `internal-trusted`: two or three known internal users, one Linux/Nginx/.NET/PostgreSQL cloud instance, plus local Windows development. It is not approved as an untrusted or public service without completing the expansion gates below.
+
+The backend is an ASP.NET Core Minimal API on .NET 10. AI functionality includes non-stream analysis, SSE analysis, slide design, insights, conversations, model configuration, scoped database tools, and subagent dispatch.
+
+The anti-distillation Skill is a review and implementation workflow. Runtime protection comes from the deployed controls listed below; the Skill itself is not a daemon and has no independent running state.
 
 ## 2. Implemented controls
 
 | Control | Current implementation |
 | --- | --- |
-| Browser session security | Login sets a random session in an `HttpOnly`, `SameSite=Strict` cookie and a separate readable CSRF cookie. Unsafe cookie-authenticated requests require a matching `X-CSRF-Token`. The login response never exposes the session token to JavaScript. |
-| Server-verifiable identity | `backend/SecurityGuard.cs` stores only SHA-256 session-token hashes in `app_session`, derives user, role, modules, and data-scope claims from PostgreSQL, and ignores `X-User` or `X-Role`. Bearer authentication remains available for explicitly provisioned non-browser clients. |
-| API authentication | All `/api` routes except `/api/health` and `/api/auth/login` require an active server session. Credentialed CORS is restricted to configured origins. |
-| Backend module authorization | Every business API family is mapped to its server-side module permission. `ALL` and the admin role bypass the module filter; frontend menu visibility is no longer the enforcement boundary. |
-| Backend data-scope authorization | `DataScopeGuard` resolves trusted database claims into all-data, summary-only, company, site, or unknown policies. Company requests are narrowed server-side, summary-only accounts cannot reach raw detail, unknown policies fail closed, and sources without a verifiable organization dimension return stable `DATA_SCOPE_UNSUPPORTED` errors. |
-| Site-filtered outsourcing | The site policy maps `丹阳厂区` to the `丹阳%` warehouse prefix and applies a parameterized predicate to every outsourcing aggregate, exception, and detail query. Production and AI tool paths without a reliable site dimension remain blocked. |
-| Scope denial audit | Every rejected scope request records user ID, configured scope, endpoint, method, and a non-sensitive reason code in `data_scope_security_event`; the admin security summary aggregates these events. |
-| Password storage and rotation | Passwords use PBKDF2-SHA256 with 210,000 iterations. New, reset, and self-service replacement passwords require at least 12 characters and reject configured known defaults. A password change revokes every active session and requires reauthentication. |
-| Model provider key protection | `ModelKeyProtector` encrypts every non-empty `llm_config.api_key` with ASP.NET Core Data Protection. The persistent key ring is stored under the ACL-restricted `C:\ProgramData\FinanceApi\security-keys`, protected by Windows DPAPI, and backed up as a verified archive under `C:\ProgramData\FinanceApi\backups`. Existing plaintext rows migrate at startup, saves write only `enc:v1:` ciphertext, and model calls decrypt only at the provider-call boundary. |
-| Secret-safe model administration | Model list/save endpoints return only key-presence masks. Provider test failures return a generic message and log only configuration ID plus exception type, never the provider response or key. |
-| Security readiness report | Admin-only `/api/security/readiness` reports plaintext model-key count, known-default password count, cookie/origin transport posture, persistent audit-HMAC status, and DPAPI key-ring status without returning secrets. Local HTTP development correctly remains not ready for untrusted users. |
-| Conversation isolation | New conversations store both `owner_user_id` and a data-scope snapshot. List, read, append, and delete paths filter by owner and current scope; admins may inspect their own legacy-scope records. |
-| Report isolation | New reports store both `owner_user_id` and a data-scope snapshot. List and delete paths filter by owner and current scope; admins may inspect their own legacy-scope records. |
-| AI rate limiting | A per-user token bucket protects `/api/ai` endpoints. Defaults are 30 burst requests and 30 replenished requests per minute, returning `429` and `Retry-After`. |
-| AI daily budgets | Inference endpoints increment per-user daily request, input, and output counters. Defaults are 200 requests, 500,000 input characters, and 2,000,000 output bytes; exhausted budgets return stable code `AI_DAILY_BUDGET`. |
-| Privacy-conscious risk audit | `AiAbuseGuard` stores HMAC digests rather than raw prompts, plus endpoint, pseudonymous network/client signals, duration, output size, risk score, decision, and reason codes. `Security:AuditHmacKey` is supplied through a persistent machine-level environment setting, so correlation remains stable across service restarts without committing the secret. |
-| Shadow-mode detectors | Velocity, query breadth, template sweeps, extraction intent, and automation signals produce `allow`, `observe`, or `shadow_review`. Only an exhausted hard budget blocks requests. |
-| Operator visibility | Admin-only `/api/security/ai-summary` reports 24-hour AI requests, blocks, observations, risk values, reason counts, data-scope denials, and current daily usage. |
-| Reasoning privacy | Provider reasoning and assembled internal context are not sent to the browser. Only safe status, tool names, insights, and final answer content are streamed. |
-| Session revocation | Logout, password reset, and account disabling revoke server sessions. Session lifetime defaults to 12 hours. |
+| Server-verifiable identity | `backend/SecurityGuard.cs` validates server sessions, derives user/role/module/data-scope claims from PostgreSQL, and does not trust `X-User` or `X-Role`. |
+| Browser session security | Login uses a random `HttpOnly`, `SameSite=Strict` session cookie plus CSRF protection for unsafe cookie-authenticated requests. Logout, password changes, resets, and account disabling revoke sessions. |
+| API authorization | All protected `/api` routes require an active identity. Backend module authorization and `DataScopeGuard` enforce permissions and organization scope outside the frontend. Unknown or unscopable restricted data fails closed with stable error codes. |
+| Ownership isolation | Conversations and reports record owner and captured data-scope values. Read, append, list, and delete paths enforce the current owner/scope. |
+| Model provider key protection | `ModelKeyProtector` encrypts non-empty `llm_config.api_key` values. Model administration returns masks, not submitted keys, and provider failures do not expose secrets. |
+| AI rate limit | `/api/ai` uses a per-user token bucket with a default burst and refill rate of 30 requests per minute. Rejections return `429` and retry guidance. |
+| AI concurrency limit | Inference endpoints allow at most two active requests per authenticated user on the current backend instance. A third request returns `429`, `Retry-After`, and `AI_CONCURRENCY_LIMITED`; `block_concurrency` and `CONCURRENCY_LIMIT_EXCEEDED` are recorded in the security audit. Slots are released in `finally` after success, failure, or cancellation. |
+| Daily usage accounting | Per-user request/input/output counters and stable `AI_DAILY_BUDGET` enforcement exist. For the current small internal deployment, `Security:AiDailyBudget:Mode` is deliberately `disabled`; usage remains visible for review. |
+| Privacy-conscious risk audit | `AiAbuseGuard` stores HMAC digests instead of raw prompts, along with endpoint, pseudonymous network/client signals, duration, output size, risk score, decision, and reason codes. |
+| Shadow-mode detectors | Velocity, query breadth, template sweeps, extraction intent, and automation signals produce `allow`, `observe`, or `shadow_review`. Concurrency is a deterministic boundary; behavioral scores do not silently corrupt answers. |
+| Operator visibility | Admin-only security endpoints report readiness, 24-hour AI activity, blocks, observations, reasons, data-scope denials, configured budget mode, concurrency cap, and current daily usage. |
+| Reasoning privacy | Provider reasoning and assembled internal context are not sent to the browser. Only safe status, safe tool names, insights, and final answer content are streamed. |
+| Tool and database containment | AI SQL uses a restricted reader role, table/function restrictions, parameterized data-scope predicates, row limits, and fail-closed handling for sources without a reliable organization dimension. |
+| Least-privilege operations | The runtime database login, AI reader role, and backup/restore login are separated. Startup readiness checks reject dangerous runtime privileges and report secret/password posture without returning sensitive values. |
 
-## 3. Remaining risks
+## 3. Remaining risks by expansion trigger
 
-### P0 before untrusted multi-user launch
+These are not immediate blockers for two or three trusted internal users. They become requirements when the named trigger occurs.
 
-1. Add explicit company/site dimensions or mapping tables to production, payroll, and other currently unscopable sources before re-enabling those endpoints for restricted users. Current behavior is secure fail-closed but intentionally limits functionality.
-2. Assign or archive legacy `ai_conversation` and `ai_report` rows whose owner or data-scope snapshot is missing.
-3. Rotate the three accounts still using the known demo/default password through the new self-service or administrator reset flow.
-4. Terminate TLS at the application or trusted proxy and set `Security:Cookies:Secure=true` outside local HTTP development.
+### Keep for the current internal deployment
 
-### P1 anti-harvesting and operations
+1. Review security summaries and failed-login/AI block events periodically.
+2. Keep account membership small, named, and promptly revoked when staff changes.
+3. Define and enforce a retention period for AI security and usage events.
+4. Confirm readiness reports show no plaintext model keys, known default passwords, or unsafe production cookie/origin settings.
 
-1. Replace the in-memory token bucket with a distributed limiter before running multiple backend instances.
-2. Add concurrent-request, actual model-token, model-cost, tool-call, and subagent budgets; current output accounting is response-byte based.
-3. Before changing the Windows service account, migrate `Security:AuditHmacKey`, the key-ring ACL, and DPAPI protection to the new identity in one controlled maintenance window.
-4. For multi-host production, replace the local Windows-DPAPI key ring with a managed secret store or certificate-protected shared key ring; the current ProgramData archive is a single-host recovery copy and does not make DPAPI keys portable to another machine or identity.
-5. Add temporary account/session blocks, device/session administration, key rotation, operator review, and false-positive overrides.
-6. Add step-up challenges only after shadow-mode thresholds are calibrated from real traffic.
+### Required before more employees, contractors, or automated clients
 
-### P2 attribution
+1. Enforce daily model-token, provider-cost, tool-call, and subagent budgets. Current request/input/output accounting is not equivalent to provider billing.
+2. Add session/device administration, temporary account blocks, operator review, and false-positive overrides.
+3. Calibrate behavioral thresholds from real legitimate traffic before turning shadow findings into automatic blocks.
+4. Add organization/tenant dimensions to production, payroll, and any other currently unscopable source before granting restricted users access.
 
-1. Add non-sensitive per-account output fingerprints that never modify financial facts.
-2. Maintain a private synthetic evaluation suite for suspected copied behavior.
-3. Add a frontend dashboard for risk reasons, challenges, blocks, overrides, false positives, and model cost.
+### Required before multiple backend instances
+
+1. Replace the in-memory per-user rate and concurrency counters with a shared/distributed limiter.
+2. Version enforcement rules and include the rule version in every security decision.
+3. Aggregate model cost and tool activity across all instances.
+
+### P0 before untrusted or public access
+
+1. Enforce hard daily token/cost/tool budgets and progressive throttling, challenge, temporary block, and appeal/review paths.
+2. Use production HTTPS and secure cookies at the trusted edge, with explicit origins and tested proxy-header handling.
+3. Use a managed secret store or certificate-protected shared key ring appropriate to Linux/multi-host recovery; do not depend on a Windows DPAPI-only operational description.
+4. Resolve or archive every legacy conversation/report row missing owner or scope metadata.
+5. Complete external abuse, cross-account, credential-sharing, incident-response, and false-positive exercises.
+
+### Low-priority attribution
+
+1. Non-sensitive per-account presentation fingerprints that never change financial facts.
+2. A private synthetic evaluation suite for suspected copied behavior.
+3. A richer operator dashboard for risk reasons, challenges, overrides, false positives, and model cost.
 
 ## 4. Verification
 
@@ -76,20 +88,18 @@ Run the project smoke tests after starting the backend and frontend:
 & 'C:\Users\Administrator\.workbuddy\binaries\node\versions\22.22.2\node.exe' '.\tests\run-smoke-tests.mjs'
 ```
 
-Verify after every security change:
+Verify after every relevant security change:
 
-- Forged `X-User` and `X-Role` requests return `401`.
-- The login response contains no session token; the session cookie is `HttpOnly`.
+- Forged `X-User` and `X-Role` requests cannot create or elevate an identity.
+- The login response exposes no session token; the session cookie is `HttpOnly`.
 - Cookie-authenticated writes without a valid CSRF token return `403/CSRF_INVALID`.
-- Server-side module permissions reject hidden or forged frontend navigation.
-- Summary-only accounts cannot read raw detail; company/site accounts cannot request another organization or an unscopable source.
-- An `all` company request from a company-scoped account produces the same totals as an administrator explicitly selecting that company.
-- Site-filtered outsourcing returns a strict subset of administrator-visible rows, while unscopable production and AI paths fail closed.
+- Server-side module and data-scope checks reject hidden navigation, another organization, raw detail for summary-only users, and unscopable restricted sources.
 - Users cannot list, read, append to, or delete another user's conversation or report.
-- `/api/ai/stream` exposes no provider reasoning or internal context.
-- AI rate and daily-budget thresholds return `429` with stable error codes.
+- `/api/ai/stream` exposes no provider reasoning, hidden prompt, raw tool argument, or internal context.
+- Keep two requests active for one user, submit a third, and expect `429`, `Retry-After`, and `AI_CONCURRENCY_LIMITED`.
+- After either active request succeeds, fails, disconnects, or is cancelled, a later request can acquire the released slot.
 - AI audit tables contain no raw prompts, session tokens, model API keys, passwords, or chain-of-thought.
-- Every non-empty `llm_config.api_key` starts with `enc:v1:` and `/api/llm` never returns the submitted key.
-- `/api/security/readiness` reports zero plaintext model keys and identifies known-default password accounts without disclosing usernames or hashes.
-- Password policy rejects known defaults, and successful password changes revoke existing sessions.
-- Disconnected streams cancel tool loops and subagents.
+- Every non-empty `llm_config.api_key` is encrypted and `/api/llm` never returns the submitted key.
+- `/api/security/readiness` reports zero plaintext model keys and zero known-default password accounts before production use.
+- For the current `internal-trusted` profile, the security summary reports daily budget mode `disabled`, rate limit 30/minute, and concurrency 2.
+- If access expands beyond the current profile, switch daily/token/cost budgets to enforced mode and complete the matching expansion gates before launch.

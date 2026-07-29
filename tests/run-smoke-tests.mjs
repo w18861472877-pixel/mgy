@@ -781,8 +781,10 @@ await test('前端关键流程', '熊猫助手保留点击反馈且不再包含�
     && pandaSource.includes('@keyframes panda-sparkle'),
   '熊猫点击、爱心或星光反馈微动效不完整')
   assert(pandaSource.includes('@media(prefers-reduced-motion:reduce)')
-    && pandaSource.includes('.panda-sparkles i,.panda-heart{display:none}'),
-  '熊猫新增动效没有遵循减少动态效果偏好')
+    && pandaSource.includes('.panda-motion,.panda-ground{animation-duration:6.4s!important}')
+    && !pandaSource.includes('.panda-motion,.panda-ground,.panda-thinking i,.panda-sparkles i,.panda-heart{animation:none!important}')
+    && !pandaSource.includes('.panda-sparkles i,.panda-heart{display:none}'),
+  '减少动态效果偏好不应把熊猫的全部动态反馈直接关闭')
 })
 
 await test('前端关键流程', '熊猫助手页面定位随当前模块实时更新', async () => {

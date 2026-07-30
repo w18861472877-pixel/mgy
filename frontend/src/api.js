@@ -72,6 +72,9 @@ export const getInventory = (period, wh, signal) =>
 export const exportInventoryUncoveredDetails = (period, wh) =>
   api.get('/inventory/uncovered-export', { params: { period, wh }, responseType: 'blob', timeout: 180000 })
 export const getCvp = (period, company) => api.get('/cvp', { params: { period, company } }).then(r => r.data)
+export const getSalesAnalysis = (period, company) => api.get('/sales-analysis', { params: { period, company } }).then(r => r.data)
+export const exportSalesPriceVarianceDetails = (period, company) =>
+  api.get('/sales-analysis/variance-export', { params: { period, company }, responseType: 'blob', timeout: 180000 })
 export const getSkuProfitability = (period, company) => api.get('/sku-profitability', { params: { period, company } }).then(r => r.data)
 export const exportSkuPriceImpactDetails = (period, company, type = 'all') =>
   api.get('/sku-profitability/price-impact-export', { params: { period, company, type }, responseType: 'blob', timeout: 180000 })

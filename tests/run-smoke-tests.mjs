@@ -341,6 +341,117 @@ await integrationTest('日期切片', '取消全部月份后返回空数据', as
   assert(inventory.body.period === 'none' && near(inventory.body.total, 0), '取消全部月份后库存仍回退到最近期间')
 })
 
+await test('日期切片', '非法期间与预算比率分母保留回归防护', async () => {
+  const programSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  const budgetSource = readFileSync(new URL('../backend/BudgetEndpoints.cs', import.meta.url), 'utf8')
+  assert(programSource.includes('TryNormalizePeriod(queryPeriod.ToString()')
+    && programSource.includes('code = "INVALID_PERIOD"')
+    && programSource.includes('月份必须为 01-12')
+    && programSource.includes('TryNormalizePeriod(p, out var normalized, out _) ? normalized : "none"'),
+  '非法期间仍可能静默扩大为全部历史')
+  assert(budgetSource.includes('budget = bRev != 0 ? Pct(bGP, bRev)')
+    && budgetSource.includes('budget = bRev != 0 ? Pct(bOP, bRev)')
+    && budgetSource.includes('budget = bRev != 0 ? Pct(bExp, bRev)')
+    && budgetSource.includes('prevActual = aRev != 0 ? Pct(aGP, aRev)')
+    && budgetSource.includes('prevActual = aRev != 0 ? Pct(aOP, aRev)')
+    && budgetSource.includes('prevActual = aRev != 0 ? Pct(aExp, aRev)'),
+  '预算比率仍按成本或费用是否为零判断')
+})
+
+await test('销售分析', '标准售价差额口径、页面和权限接入完整', async () => {
+  const programSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  const securitySource = readFileSync(new URL('../backend/SecurityGuard.cs', import.meta.url), 'utf8')
+  const scopeSource = readFileSync(new URL('../backend/DataScopeGuard.cs', import.meta.url), 'utf8')
+  const appSource = readFileSync(new URL('../frontend/src/App.vue', import.meta.url), 'utf8')
+  const apiSource = readFileSync(new URL('../frontend/src/api.js', import.meta.url), 'utf8')
+  const pageSource = readFileSync(new URL('../frontend/src/views/SalesAnalysis.vue', import.meta.url), 'utf8')
+
+  assert(programSource.includes('app.MapGet("/api/sales-analysis"')
+    && programSource.includes('app.MapGet("/api/sales-analysis/variance-export"'),
+  '销售分析汇总或差额导出接口缺失')
+  assert(programSource.includes("baseline_source='成品销售价格历史'")
+    && programSource.includes('标准售价差额=可比销售金额-标准售价金额'),
+  '销售明细原单价仍可能被误当成匹配标准售价')
+  assert(programSource.includes('revenue-current_price*qty AS ""标准售价差额""')
+    && programSource.includes('ABS(revenue-current_price*qty)>0.000001'),
+  '差额导出缺少逐笔金额或非零差额过滤')
+  assert(securitySource.includes('path.StartsWithSegments("/api/sales-analysis")')
+    && scopeSource.includes('path.StartsWithSegments("/api/sales-analysis")'),
+  '销售分析接口没有接入模块权限与数据范围防护')
+  assert(appSource.includes("key: 'sales-analysis'")
+    && appSource.includes("import('./views/SalesAnalysis.vue')"),
+  '销售分析页面没有接入经营分析导航')
+  assert(apiSource.includes("api.get('/sales-analysis'")
+    && apiSource.includes("api.get('/sales-analysis/variance-export'"),
+  '销售分析前端 API 未完整接入')
+  assert(pageSource.includes('收入与标准售价趋势')
+    && pageSource.includes('销售金额与标准售价差额')
+    && pageSource.includes('exportVarianceDetails'),
+  '销售分析页面缺少趋势图、差额表或导出动作')
+})
+
+await test('前端关键流程', 'SKU 指定可视化已移除且盈利亏损明细仍可导出', async () => {
+  const source = readFileSync(new URL('../frontend/src/views/SkuProfitability.vue', import.meta.url), 'utf8')
+  assert(source.includes('const profitContributionRows = computed')
+    && source.includes('const lossSkuRows = computed')
+    && source.includes('const profitLossExportRows = computed'),
+  'SKU 盈利亏损导出未覆盖盈利与亏损两组数据')
+  assert(!source.includes('月度收入与经营利润')
+    && !source.includes('利润贡献与亏损 SKU')
+    && !source.includes('SKU 收入—利润率矩阵')
+    && !source.includes('trendEl')
+    && !source.includes('rankEl')
+    && !source.includes('scatterEl')
+    && !source.includes('scatterChart')
+    && !source.includes('sku-selected')
+    && !source.includes('selectedSku')
+    && !source.includes('costWidth('),
+  '已删除的月度收入、利润贡献、收入利润率矩阵或单个 SKU 成本结构仍有残留')
+  assert(source.includes('function exportProfitLossDetails()')
+    && source.includes('SKU利润贡献与亏损明细_')
+    && source.includes('导出盈利亏损明细')
+    && source.includes('@click="exportProfitLossDetails"'),
+  'SKU 利润贡献与亏损明细导出功能缺失')
+  for (const header of ['销售收入', '直接材料', '委外加工', '机加人工', '包装人工', '直接贡献', '分摊制造费用', '分摊营业利润前费用', '经营利润', '经营利润率']) {
+    assert(source.includes(header), `SKU 利润贡献与亏损导出缺少字段：${header}`)
+  }
+})
+
+await test('前端关键流程', '模块切换统一保留页面状态且后台任务会暂停', async () => {
+  const appSource = readFileSync(new URL('../frontend/src/App.vue', import.meta.url), 'utf8')
+  assert(appSource.includes('<keep-alive :max="32">')
+    && !appSource.includes('include="Ai,ReportCenter"'),
+  '动态模块仍只保活 AI 与报告中心，其他页面切换后会重新创建')
+  assert(appSource.includes('const moduleViewStates = new Map()')
+    && appSource.includes('function rememberActiveView()')
+    && appSource.includes('function activateItem(item, overrides = {})')
+    && appSource.includes('selectedYears: [...selectedYears.value]')
+    && appSource.includes('scrollTop: window.scrollY')
+    && appSource.includes('top: saved?.scrollTop || 0'),
+  '模块级期间、公司、仓库或滚动位置未完整保存恢复')
+
+  for (const file of ['SkuProfitability.vue', 'SalesAnalysis.vue', 'Inventory.vue', 'Production.vue', 'Cvp.vue', 'OverviewMetrics.vue']) {
+    const source = readFileSync(new URL(`../frontend/src/views/${file}`, import.meta.url), 'utf8')
+    assert(source.includes('onActivated(') && source.includes('onDeactivated('),
+      `${file} 缺少缓存返回后的图表恢复或隐藏时监听清理`)
+  }
+
+  for (const file of ['Monitoring.vue', 'DatabaseBackup.vue']) {
+    const source = readFileSync(new URL(`../frontend/src/views/${file}`, import.meta.url), 'utf8')
+    assert(source.includes('onActivated(')
+      && source.includes('onDeactivated(() => clearInterval(timer))'),
+    `${file} 缓存后仍可能在隐藏页面持续轮询`)
+  }
+})
+
+await integrationTest('日期切片', '非法期间返回 400 而不是全部历史', async () => {
+  for (const invalidPeriod of ['2026-13', '2026-1', '2026-06,all']) {
+    const { response, body } = await request(`/overview?period=${encodeURIComponent(invalidPeriod)}&company=all`)
+    assert(response.status === 400, `${invalidPeriod} 预期 400，实际 ${response.status}`)
+    assert(body?.code === 'INVALID_PERIOD', `${invalidPeriod} 缺少稳定错误码`)
+  }
+})
+
 await integrationTest('后端接口', '现金流收付恒等式', async () => {
   const { response, body } = await request('/cashflow?period=2026-04&company=all')
   assert(response.ok, `HTTP ${response.status}`)
@@ -349,6 +460,32 @@ await integrationTest('后端接口', '现金流收付恒等式', async () => {
   assert(near(body.ytd.summary.net, body.ytd.summary.income - body.ytd.summary.payment), '本年累计净额不等于累计流入减累计流出')
   assert(near(body.summary.net, body.categories.reduce((sum, row) => sum + Number(row.net || 0), 0)), '本期类别发生额汇总不等于本期净现金流')
   assert(near(body.ytd.summary.net, body.ytd.categories.reduce((sum, row) => sum + Number(row.net || 0), 0)), '累计类别发生额汇总不等于本年累计净现金流')
+})
+
+await integrationTest('后端接口', '销售分析差额与趋势可勾稽且明细可导出', async () => {
+  const { response, body } = await request('/sales-analysis?period=2026-04&company=all')
+  assert(response.ok, `HTTP ${response.status}`)
+  assert(Array.isArray(body.rows) && Array.isArray(body.trend) && Array.isArray(body.revenueSources), '销售分析返回结构不完整')
+  assert(near(body.summary.revenue, body.rows.reduce((sum, row) => sum + Number(row.revenue || 0), 0)), '销售收入汇总不等于 SKU 明细')
+  assert(near(body.summary.comparableRevenue, body.rows.reduce((sum, row) => sum + Number(row.comparableRevenue || 0), 0)), '可比销售金额汇总不等于 SKU 明细')
+  assert(near(body.summary.standardAmount, body.rows.reduce((sum, row) => sum + Number(row.standardAmount || 0), 0)), '标准售价金额汇总不等于 SKU 明细')
+  assert(near(body.summary.varianceAmount, body.rows.reduce((sum, row) => sum + Number(row.varianceAmount || 0), 0)), '标准售价差额汇总不等于 SKU 明细')
+  assert(near(body.summary.varianceAmount, Number(body.summary.comparableRevenue) - Number(body.summary.standardAmount)), '差额不等于可比销售金额减标准售价金额')
+  assert(near(body.summary.varianceAmount, Number(body.summary.premiumAmount) - Number(body.summary.discountAmount)), '净差额不等于溢价减折让')
+  assert(near(body.summary.revenue, Number(body.summary.comparableRevenue) + Number(body.summary.unmatchedRevenue)), '销售总收入未拆分为可比与未匹配金额')
+  assert(Number(body.summary.baselineCoverage) >= 0 && Number(body.summary.baselineCoverage) <= 1, '标准价覆盖率超出 0-100%')
+  assert(body.rows.every(row => Number(row.matchedRows || 0) <= Number(row.rowCount || 0)), 'SKU 标准价匹配行数超过销售行数')
+  assert(near(body.summary.revenue, body.trend.reduce((sum, row) => sum + Number(row.revenue || 0), 0)), '月度收入趋势不能回算总额')
+  assert(near(body.summary.varianceAmount, body.trend.reduce((sum, row) => sum + Number(row.varianceAmount || 0), 0)), '月度差额趋势不能回算总额')
+  assert(body.revenueSources.reduce((sum, row) => sum + Number(row.rowCount || 0), 0) === Number(body.summary.rowCount), '收入来源拆分行数不等于销售总行数')
+
+  const exported = await request('/sales-analysis/variance-export?period=2026-04&company=all')
+  assert(exported.response.ok && exported.response.headers.get('content-type')?.includes('text/csv'), '销售标准售价差额明细不可导出')
+  const header = exported.text.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0]
+  assert(header.includes('销售明细金额') && header.includes('匹配标准单价')
+    && header.includes('标准售价金额') && header.includes('标准售价差额')
+    && header.includes('差额率') && header.includes('价格版本'),
+  '销售标准售价差额导出缺少关键计算字段')
 })
 
 await integrationTest('后端接口', 'SKU 盈利汇总等于明细', async () => {
@@ -519,15 +656,40 @@ await test('前端关键流程', '概览筛选刷新与 CVP 无法保本展示�
   assert(overviewSource.includes('requestId !== loadRequestId'), '概览异步加载缺少旧请求防反写')
   assert(cvpSource.includes("'无法保本'"), 'CVP 页面缺少负边际贡献状态')
   assert(cvpSource.includes('breakevenRev == null'), 'CVP 页面仍会把空保本收入格式化为零')
+  assert(cvpSource.includes('<h2>本量利分析</h2>'), '本量利分析页面缺少页面内标题')
+  assert(cvpSource.includes("const skuRankMetric = ref('cm')")
+    && cvpSource.includes('const skuTopN = ref(10)')
+    && cvpSource.includes('const skuRankRows = computed')
+    && cvpSource.includes('<option value="cm">边际贡献</option>')
+    && cvpSource.includes('<option value="cmRatio">边际贡献率</option>')
+    && cvpSource.includes('<option value="rev">收入</option>')
+    && cvpSource.includes('<option value="qty">数量</option>')
+    && cvpSource.includes('<option :value="10">Top10</option>')
+    && cvpSource.includes('<option :value="20">Top20</option>')
+    && cvpSource.includes('<option :value="30">Top30</option>'),
+  'CVP SKU 表缺少排序指标或 Top10/20/30 筛选')
+  assert(!backendSource.includes('GROUP BY ""SKU2"" ORDER BY Rev DESC LIMIT 12'),
+    'CVP 后端仍固定只返回收入前 12 个 SKU，Top20/30 无法完整筛选')
   assert(!backendSource.includes('WHEN e.""一级科目"" = \'营业税金及附加\''), 'CVP 后端仍硬编码税金及附加分类')
   assert(!backendSource.includes('WHEN e.""一级科目"" = \'财务费用\''), 'CVP 后端仍硬编码财务费用分类')
   assert(backendSource.includes('固定/变动属性全部来自 dim_expense_structure'), 'CVP 未披露费用结构表唯一口径')
 })
 
 await test('前端关键流程', '高显示缩放按内容区响应且数据表保持单行', async () => {
+  const appSource = readFileSync(new URL('../frontend/src/App.vue', import.meta.url), 'utf8')
   const styleSource = readFileSync(new URL('../frontend/src/style.css', import.meta.url), 'utf8')
   const overviewSource = readFileSync(new URL('../frontend/src/views/OverviewMetrics.vue', import.meta.url), 'utf8')
   const aiSource = readFileSync(new URL('../frontend/src/views/Ai.vue', import.meta.url), 'utf8')
+  assert(appSource.includes('<strong>经营管理驾驶舱</strong>')
+    && !appSource.includes('真实案例数据')
+    && !appSource.includes('<span class="top-section">{{ cur.name }}</span>')
+    && appSource.indexOf('<header class="top top-light">') < appSource.indexOf('<div class="shell-body">')
+    && styleSource.includes('.app-shell{display:grid;grid-template-rows:auto minmax(0,1fr)')
+    && styleSource.includes('.shell-body{display:flex;min-height:0;overflow:hidden}')
+    && styleSource.includes('font-size:clamp(17px,1.15vw,20px)')
+    && styleSource.includes('.top-brand .brand-copy{transform:translateX(8px)}')
+    && styleSource.includes('font-size:15px;color:#41536c;cursor:pointer;user-select:none;letter-spacing:0;font-weight:900'),
+  '顶部品牌仍与侧栏目录混排，或真实案例数据标签尚未移除')
   assert(styleSource.includes('container-name:shell-content')
     && styleSource.includes('container-name:page-content')
     && styleSource.includes('@container shell-content (max-width: 980px)')
@@ -553,6 +715,7 @@ await test('前端关键流程', '库存月份单选且切片请求防止旧结�
     '库存页面仍允许选择不存在快照的月份')
   assert(inventorySource.includes('loadController?.abort()') && inventorySource.includes('requestId !== loadRequestId'),
     '库存切片请求缺少取消或旧结果防反写')
+  assert(inventorySource.includes('<h2>库存分析</h2>'), '库存分析页面缺少页面内标题')
   assert(apiSource.includes("api.get('/inventory2', { params: { period, wh }, signal })"),
     '库存请求没有传递取消信号')
   assert(backendSource.includes('app.MapGet("/api/inventory/periods"'),
@@ -582,7 +745,12 @@ await test('前端关键流程', '明细只读与数据写入权限按账号独�
 await test('前端关键流程', '生产成本与委外付款权限独立且提示数据范围冲突', async () => {
   const appSource = readFileSync(new URL('../frontend/src/App.vue', import.meta.url), 'utf8')
   const accountsSource = readFileSync(new URL('../frontend/src/views/Accounts.vue', import.meta.url), 'utf8')
+  const productionSource = readFileSync(new URL('../frontend/src/views/Production.vue', import.meta.url), 'utf8')
+  const outsourcingSource = readFileSync(new URL('../frontend/src/views/OutsourcingPayment.vue', import.meta.url), 'utf8')
   const securitySource = readFileSync(new URL('../backend/SecurityGuard.cs', import.meta.url), 'utf8')
+  assert(productionSource.includes('<h2>生产成本分析</h2>')
+    && outsourcingSource.includes('<h2>委外付款分析</h2>'),
+  '生产成本或委外付款页面缺少页面内标题')
   assert(appSource.includes("{ key: 'prod', permission: 'prod'"), '生产成本未使用独立 prod 权限')
   assert(appSource.includes("{ key: 'outsourcing-payment', permission: 'outsourcing'"), '委外付款未使用独立 outsourcing 权限')
   assert(accountsSource.includes("['prod', '生产成本']") && accountsSource.includes("['outsourcing', '委外付款']"),
@@ -1735,6 +1903,9 @@ await integrationTest('Security', 'Server enforces summary, company, and site da
   const chenDetail = await request('/detail/preview?table=fact_sales', { session: chenSession })
   assert(chenDetail.response.status === 403 && chenDetail.body?.code === 'MODULE_FORBIDDEN',
     `Summary-only account reached detail data: ${chenDetail.response.status}`)
+  const chenSalesAnalysis = await request('/sales-analysis?period=2026-04&company=all', { session: chenSession })
+  assert(chenSalesAnalysis.response.status === 403 && chenSalesAnalysis.body?.code === 'DATA_SCOPE_DETAIL_FORBIDDEN',
+    `Summary-only account reached sales variance details: ${chenSalesAnalysis.response.status}`)
   const chenSalesCost = await request('/sales-cost/recalculation-preview?period=2026-04&company=all', { session: chenSession })
   assert(chenSalesCost.response.status === 403 && chenSalesCost.body?.code === 'MODULE_FORBIDDEN',
     `Summary-only account reached sales cost detail: ${chenSalesCost.response.status}`)
@@ -1756,6 +1927,13 @@ await integrationTest('Security', 'Server enforces summary, company, and site da
   const liOther = await request('/overview?period=2026-04&company=工装组', { session: liSession })
   assert(liOther.response.status === 403 && liOther.body?.code === 'DATA_SCOPE_FORBIDDEN',
     `Company-scoped account reached another company: ${liOther.response.status}`)
+  const adminSales = await request('/sales-analysis?period=2026-04&company=机加生产部')
+  const liSales = await request('/sales-analysis?period=2026-04&company=all', { session: liSession })
+  assert(liSales.response.ok && near(liSales.body?.summary?.revenue, adminSales.body?.summary?.revenue),
+    '销售分析 company=all 未安全收窄到账号公司')
+  const liOtherSales = await request(`/sales-analysis?period=2026-04&company=${encodeURIComponent('工装组')}`, { session: liSession })
+  assert(liOtherSales.response.status === 403 && liOtherSales.body?.code === 'DATA_SCOPE_FORBIDDEN',
+    `Company-scoped account reached another company's sales analysis: ${liOtherSales.response.status}`)
   const liSkuExport = await request('/sku-profitability/unmatched-product-export?period=2026-04&company=all', { session: liSession })
   assert(liSkuExport.response.ok, `Company-scoped account could not export assigned SKU match details: ${liSkuExport.response.status}`)
   const liOtherSkuExport = await request(`/sku-profitability/unmatched-product-export?period=2026-04&company=${encodeURIComponent('工装组')}`, { session: liSession })

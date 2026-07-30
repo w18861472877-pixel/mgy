@@ -1,11 +1,20 @@
 <script setup>
-import { ref, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
+import { computed, ref, onActivated, onMounted, onBeforeUnmount, onDeactivated, nextTick, watch } from 'vue'
 import * as echarts from 'echarts'
 import { getCvp, fmtMoney, fmtPct, fmtNum, moneyScale, moneyUnit } from '../api'
 
 const props = defineProps({ period: { type: String, default: 'all' }, company: { type: String, default: 'all' }, warehouse: { type: String, default: 'all' }, unit: { type: String, default: 'wan' } })
 const d = ref(null); const error = ref('')
 const chartEl = ref(null); let chart
+const skuRankMetric = ref('cm')
+const skuTopN = ref(10)
+const skuMetricLabels = { cm: '边际贡献', cmRatio: '边际贡献率', rev: '收入', qty: '数量' }
+const skuRankRows = computed(() => [...(d.value?.skus || [])]
+  .sort((a, b) => Number(b[skuRankMetric.value] || 0) - Number(a[skuRankMetric.value] || 0)
+    || Number(b.rev || 0) - Number(a.rev || 0)
+    || String(a.sku2 || '').localeCompare(String(b.sku2 || ''), 'zh-CN'))
+  .slice(0, Number(skuTopN.value)))
+const skuRankLabel = computed(() => `${skuMetricLabels[skuRankMetric.value]} Top${skuTopN.value}`)
 const money = (v) => fmtMoney(v, props.unit)
 const unitLabel = () => moneyUnit(props.unit)
 const chartValue = (v) => +(Number(v || 0) / moneyScale(props.unit)).toFixed(props.unit === 'yuan' ? 0 : 2)
@@ -40,6 +49,11 @@ async function load() {
   catch (e) { error.value = '加载失败：' + (e?.response?.data?.detail || e.message) }
 }
 onMounted(() => { window.addEventListener('resize', onResize); load() })
+onActivated(() => {
+  window.addEventListener('resize', onResize)
+  nextTick(onResize)
+})
+onDeactivated(() => window.removeEventListener('resize', onResize))
 onBeforeUnmount(() => { window.removeEventListener('resize', onResize); chart && chart.dispose() })
 watch(() => [props.period, props.company], load)
 watch(() => props.unit, render)
@@ -48,6 +62,11 @@ watch(() => props.unit, render)
 <template>
   <div v-if="error" class="err">{{ error }}</div>
   <template v-if="d">
+    <section class="cvp-title">
+      <h2>本量利分析</h2>
+      <p>分析收入、成本与边际贡献，识别盈亏平衡点</p>
+    </section>
+
     <div v-if="Number(d.salesQuality?.revenueInvalidRows || 0) || Number(d.salesQuality?.zeroRevenueRows || 0) || Number(d.salesQuality?.costInvalidRows || 0) || Number(d.salesQuality?.standardCostUnmatchedRows || 0)" class="err" style="margin-bottom:12px">
       销售盈利口径待核对：未定价 {{ fmtNum(d.salesQuality?.revenueInvalidRows || 0) }} 行，非零销量零收入 {{ fmtNum(d.salesQuality?.zeroRevenueRows || 0) }} 行，成本快照缺失 {{ fmtNum(d.salesQuality?.costInvalidRows || 0) }} 行，标准成本版本未匹配 {{ fmtNum(d.salesQuality?.standardCostUnmatchedRows || 0) }} 行。
     </div>
@@ -65,12 +84,36 @@ watch(() => props.unit, render)
     <div class="row c21">
       <div class="card"><h3>CVP 本量利模型</h3><div class="hint">收入线 / 总成本线 / 固定成本线 · 交点为保本点</div><div class="chart lg" ref="chartEl"></div></div>
       <div class="card">
-        <h3>SKU 盈亏平衡表</h3><div class="hint">边际贡献 = 收入 − 变动成本</div>
+        <div class="cvp-sku-head">
+          <div>
+            <h3>SKU 盈亏平衡表</h3>
+            <div class="hint">边际贡献 = 收入 − 变动成本 · 当前：{{ skuRankLabel }}</div>
+          </div>
+          <div class="cvp-sku-filters">
+            <label>
+              <span>排序指标</span>
+              <select v-model="skuRankMetric" class="sel">
+                <option value="cm">边际贡献</option>
+                <option value="cmRatio">边际贡献率</option>
+                <option value="rev">收入</option>
+                <option value="qty">数量</option>
+              </select>
+            </label>
+            <label>
+              <span>展示范围</span>
+              <select v-model.number="skuTopN" class="sel">
+                <option :value="10">Top10</option>
+                <option :value="20">Top20</option>
+                <option :value="30">Top30</option>
+              </select>
+            </label>
+          </div>
+        </div>
         <table>
-          <thead><tr><th>SKU</th><th>销量</th><th>收入({{ unitLabel() }})</th><th>变动成本({{ unitLabel() }})</th><th>边际贡献率</th></tr></thead>
+          <thead><tr><th>排名</th><th>SKU</th><th>销量</th><th>收入({{ unitLabel() }})</th><th>变动成本({{ unitLabel() }})</th><th>边际贡献({{ unitLabel() }})</th><th>边际贡献率</th></tr></thead>
           <tbody>
-            <tr v-for="(r, i) in d.skus" :key="i">
-              <td>{{ r.sku2 }}</td><td>{{ fmtNum(r.qty) }}</td><td>{{ money(r.rev) }}</td><td>{{ money(r.varCost) }}</td>
+            <tr v-for="(r, i) in skuRankRows" :key="`${r.sku2 || '未编码'}-${i}`">
+              <td>{{ i + 1 }}</td><td>{{ r.sku2 || '未编码' }}</td><td>{{ fmtNum(r.qty) }}</td><td>{{ money(r.rev) }}</td><td>{{ money(r.varCost) }}</td><td :class="r.cm >= 0 ? 'pos' : 'neg'">{{ money(r.cm) }}</td>
               <td :class="r.cmRatio >= d.cmRatio ? 'pos' : 'neg'">{{ fmtPct(r.cmRatio) }}</td>
             </tr>
           </tbody>
@@ -80,3 +123,15 @@ watch(() => props.unit, render)
   </template>
   <div v-else class="loading">正在加载…</div>
 </template>
+
+<style scoped>
+.cvp-title{margin-bottom:16px}
+.cvp-title h2{font-size:28px;line-height:1.1;margin-bottom:6px}
+.cvp-title p{font-size:13px;color:var(--mut)}
+.cvp-sku-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:10px}
+.cvp-sku-head h3{margin-bottom:4px}
+.cvp-sku-filters{display:flex;align-items:flex-end;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.cvp-sku-filters label{display:flex;flex-direction:column;gap:4px;color:var(--mut);font-size:10px}
+.cvp-sku-filters .sel{min-width:104px}
+@container page-content (max-width:900px){.cvp-sku-head{flex-direction:column}.cvp-sku-filters{justify-content:flex-start}}
+</style>

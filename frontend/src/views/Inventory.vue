@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
 import { exportInventoryUncoveredDetails, fmtMoney, fmtNum, fmtPct, getInventory, moneyUnit } from '../api'
 
@@ -417,6 +417,11 @@ onMounted(() => {
   window.addEventListener('resize', onResize)
   load()
 })
+onActivated(() => {
+  window.addEventListener('resize', onResize)
+  nextTick(onResize)
+})
+onDeactivated(() => window.removeEventListener('resize', onResize))
 
 onBeforeUnmount(() => {
   loadRequestId++
@@ -431,6 +436,11 @@ onBeforeUnmount(() => {
   <div v-if="loading && data" class="inventory-refreshing">正在切换库存期间…</div>
 
   <template v-if="data">
+    <section class="inventory-title">
+      <h2>库存分析</h2>
+      <p>库存规模、周转效率与库龄风险分析</p>
+    </section>
+
     <div class="kpis">
       <div v-for="card in cards" :key="card.key" class="kpi">
         <div class="lab lab-with-tip">
@@ -693,6 +703,9 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.inventory-title{margin-bottom:16px}
+.inventory-title h2{font-size:28px;line-height:1.1;margin-bottom:6px}
+.inventory-title p{font-size:13px;color:var(--mut)}
 .inventory-refreshing{position:sticky;top:8px;z-index:8;width:max-content;margin:0 auto -31px;padding:7px 13px;border:1px solid #b9d1ff;border-radius:999px;background:rgba(239,246,255,.96);box-shadow:0 5px 16px rgba(47,111,237,.12);color:#2f6fed;font-size:12px;font-weight:800}
 .cost-compare-card{margin-bottom:16px;overflow:hidden}
 .cost-compare-head,.aging-toolbar{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}

@@ -478,11 +478,11 @@ public static partial class BudgetEndpoints
                 if (secR != null) Emit(secR);
                 if (secC != null) Emit(secC);
                 pnl.Add(new { label = "毛利", kind = "subtotal", budget = bGP, prevActual = aGP, yoy = Yoy(bGP, aGP), pol = "up" });
-                pnl.Add(new { label = "毛利率", kind = "ratio", budget = bCost != 0 ? Pct(bGP, bRev) : (double?)null, prevActual = aCost != 0 ? Pct(aGP, aRev) : (double?)null, pol = "up" });
+                pnl.Add(new { label = "毛利率", kind = "ratio", budget = bRev != 0 ? Pct(bGP, bRev) : (double?)null, prevActual = aRev != 0 ? Pct(aGP, aRev) : (double?)null, pol = "up" });
                 if (secE != null) Emit(secE);
                 pnl.Add(new { label = "营业利润", kind = "subtotal", budget = bOP, prevActual = aOP, yoy = Yoy(bOP, aOP), pol = "up" });
-                pnl.Add(new { label = "营业利润率", kind = "ratio", budget = bExp != 0 ? Pct(bOP, bRev) : (double?)null, prevActual = aExp != 0 ? Pct(aOP, aRev) : (double?)null, pol = "up" });
-                pnl.Add(new { label = "费用率", kind = "ratio", budget = bExp != 0 ? Pct(bExp, bRev) : (double?)null, prevActual = aExp != 0 ? Pct(aExp, aRev) : (double?)null, pol = "down" });
+                pnl.Add(new { label = "营业利润率", kind = "ratio", budget = bRev != 0 ? Pct(bOP, bRev) : (double?)null, prevActual = aRev != 0 ? Pct(aOP, aRev) : (double?)null, pol = "up" });
+                pnl.Add(new { label = "费用率", kind = "ratio", budget = bRev != 0 ? Pct(bExp, bRev) : (double?)null, prevActual = aRev != 0 ? Pct(aExp, aRev) : (double?)null, pol = "down" });
 
                 var coverage = new { revenue = rows.Any(x => tpl.GetValueOrDefault(x.t).scope == "revenue"), cost = rows.Any(x => tpl.GetValueOrDefault(x.t).scope == "cost"), expense = rows.Any(x => tpl.GetValueOrDefault(x.t).scope == "expense"), pendingCount = rows.Count(x => x.status == "submitted"), approvedCount = rows.Count(x => x.status == "approved") };
                 return Results.Ok(new { ok = true, year, version = ver, py, pnl, coverage, submissions });

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { changePassword, clearStoredSession, getCompanies, getInventoryPeriods, getPeriods, getStoredUser, getWarehouses, logout, storeSession } from './api'
 import Ai from './views/Ai.vue'
 import Login from './views/Login.vue'
@@ -17,6 +17,7 @@ const LlmConfig = defineAsyncComponent(() => import('./views/LlmConfig.vue'))
 const OutsourcingPayment = defineAsyncComponent(() => import('./views/OutsourcingPayment.vue'))
 const Production = defineAsyncComponent(() => import('./views/Production.vue'))
 const Overview = defineAsyncComponent(() => import('./views/OverviewMetrics.vue'))
+const SalesAnalysis = defineAsyncComponent(() => import('./views/SalesAnalysis.vue'))
 const SkuProfitability = defineAsyncComponent(() => import('./views/SkuProfitability.vue'))
 const DataQuality = defineAsyncComponent(() => import('./views/DataQuality.vue'))
 const Monitoring = defineAsyncComponent(() => import('./views/Monitoring.vue'))
@@ -81,6 +82,7 @@ const groups = [
       { key: 'cashflow', permission: 'overview', icon: '≋', name: '现金流量', comp: CashFlow, period: true },
       { key: 'inv', permission: 'inv', icon: '◫', name: '库存分析', comp: Inventory, period: true, dim: 'warehouse' },
       { key: 'cvp', permission: 'cvp', icon: '△', name: '本量利分析', comp: Cvp, period: true },
+      { key: 'sales-analysis', permission: 'overview', icon: '↗', name: '销售分析', comp: SalesAnalysis, period: true },
       { key: 'sku-profitability', permission: 'overview', icon: '◇', name: 'SKU 盈利', comp: SkuProfitability, period: true },
       { key: 'prod', permission: 'prod', icon: '▣', name: '生产成本', comp: Production, period: true },
       { key: 'outsourcing-payment', permission: 'outsourcing', icon: '￥', name: '委外付款', comp: OutsourcingPayment, period: true },
@@ -124,7 +126,7 @@ function scopeAllows(item) {
   if (scope.includes('全部厂区') && scope.includes('全部事业部')) return true
   if (scope === '仅查看汇总') return item.key === 'overview'
   if (companies.value.includes(scope)) {
-    return ['overview', 'cashflow', 'cvp', 'sku-profitability', 'budget-compose', 'budget-fill', 'budget-approve', 'ai', 'report'].includes(item.key)
+    return ['overview', 'cashflow', 'cvp', 'sales-analysis', 'sku-profitability', 'budget-compose', 'budget-fill', 'budget-approve', 'ai', 'report'].includes(item.key)
   }
   if (scope.endsWith('厂区')) return ['outsourcing-payment', 'ai', 'report'].includes(item.key)
   return false
@@ -136,6 +138,7 @@ const visibleGroups = computed(() => groups
   .filter((group) => group.items.length))
 const allItems = computed(() => visibleGroups.value.flatMap((group) => group.items))
 const active = ref(new URLSearchParams(location.search).get('m') || 'overview')
+const moduleViewStates = new Map()
 const open = ref(Object.fromEntries(groups.map((group) => [group.title, true])))
 
 const cur = computed(() => allItems.value.find((item) => item.key === active.value) || allItems.value[0] || groups[0].items[0])
@@ -256,11 +259,13 @@ async function onLogin(session) {
   storeSession(session.user)
   user.value = session.user
   menuOpen.value = false
+  moduleViewStates.clear()
   await loadLookups()
 }
 
 function clearSession() {
   menuOpen.value = false
+  moduleViewStates.clear()
   user.value = null
   clearStoredSession()
 }
@@ -298,25 +303,67 @@ function toggleGroup(title) {
 }
 
 function openAccountSettings() {
-  active.value = 'acct'
+  const item = allItems.value.find((candidate) => candidate.key === 'acct')
+  if (item) activateItem(item)
   menuOpen.value = false
 }
 
+function rememberActiveView() {
+  moduleViewStates.set(active.value, {
+    selectedYears: [...selectedYears.value],
+    selectedMonths: [...selectedMonths.value],
+    company: company.value,
+    warehouse: warehouse.value,
+    scrollTop: window.scrollY
+  })
+}
+
+function activateItem(item, overrides = {}) {
+  const targetKey = item?.key
+  if (!targetKey) return
+  const changed = targetKey !== active.value
+  if (changed) rememberActiveView()
+  const saved = moduleViewStates.get(targetKey)
+  active.value = targetKey
+
+  if (saved) {
+    selectedYears.value = [...saved.selectedYears]
+    selectedMonths.value = [...saved.selectedMonths]
+    company.value = saved.company
+    warehouse.value = saved.warehouse
+  } else if (item.key === 'inv') {
+    selectInventoryPeriod()
+  } else if (item.key === 'cashflow' || item.key === 'sales-analysis' || item.key === 'sku-profitability') {
+    period.value = 'all'
+  }
+
+  if (overrides.period && validPeriodSelection(overrides.period)) period.value = overrides.period
+  if (overrides.company) company.value = overrides.company
+  if (overrides.warehouse) warehouse.value = overrides.warehouse
+
+  if (changed) {
+    nextTick(() => window.scrollTo({
+      top: saved?.scrollTop || 0,
+      left: 0,
+      behavior: 'auto'
+    }))
+  }
+}
+
 function selectItem(item) {
-  active.value = item.key
   drill.value = null
-  if (item.key === 'inv') selectInventoryPeriod()
-  if (item.key === 'cashflow' || item.key === 'sku-profitability') period.value = 'all'
+  activateItem(item)
 }
 
 function navigateFromInsight(target) {
   const item = allItems.value.find((candidate) => candidate.key === target?.module)
   if (!item) return
-  if (target.period && validPeriodSelection(target.period)) period.value = target.period
-  if (target.company) company.value = target.company
-  if (target.params?.warehouse) warehouse.value = target.params.warehouse
   drill.value = { module: item.key, ...(target.params || {}), nonce: Date.now() }
-  active.value = item.key
+  activateItem(item, {
+    period: target.period,
+    company: target.company,
+    warehouse: target.params?.warehouse
+  })
   history.replaceState(null, '', `${location.pathname}?m=${encodeURIComponent(item.key)}`)
 }
 
@@ -329,7 +376,7 @@ async function loadLookups() {
   try {
     periods.value = await getPeriods()
     if (periods.value.length) period.value = periods.value[0]
-    if (active.value === 'cashflow') period.value = 'all'
+    if (active.value === 'cashflow' || active.value === 'sales-analysis') period.value = 'all'
   } catch {
     periods.value = []
   }
@@ -375,43 +422,13 @@ onBeforeUnmount(() => {
   <Login v-if="!user" @login="onLogin" />
 
   <div v-else class="app app-shell">
-    <aside class="side side-light">
-      <div class="brand brand-light">
+    <header class="top top-light">
+      <div class="brand brand-light top-brand">
         <div class="brand-copy">
-          <strong><span>经营管理</span><span>驾驶仓</span></strong>
+          <strong>经营管理驾驶舱</strong>
           <small>经营分析平台</small>
         </div>
       </div>
-
-      <nav class="nav nav-light">
-        <div v-for="group in visibleGroups" :key="group.title" class="navgroup">
-          <div class="grouphead grouphead-light" @click="toggleGroup(group.title)">
-            <span>{{ group.title }}</span>
-            <span class="caret" :class="{ closed: !open[group.title] }">⌃</span>
-          </div>
-          <div v-show="open[group.title]" class="groupitems icon-grid">
-            <a
-              v-for="item in group.items"
-              :key="item.key"
-              :class="{ on: active === item.key }"
-              @click="selectItem(item)"
-            >
-              <span class="ic">{{ item.icon }}</span>
-              <span class="navtxt">{{ item.name }}</span>
-            </a>
-          </div>
-        </div>
-      </nav>
-
-      <div class="foot foot-light">v0.8.0 · 已接 PG 5433</div>
-    </aside>
-
-    <div class="main main-light">
-      <header class="top top-light">
-        <div class="top-left">
-          <span class="top-pill">真实案例数据</span>
-          <span class="top-section">{{ cur.name }}</span>
-        </div>
 
         <div class="sp"></div>
 
@@ -512,10 +529,36 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
-      </header>
+    </header>
 
+    <div class="shell-body">
+      <aside class="side side-light">
+        <nav class="nav nav-light">
+          <div v-for="group in visibleGroups" :key="group.title" class="navgroup">
+            <div class="grouphead grouphead-light" @click="toggleGroup(group.title)">
+              <span>{{ group.title }}</span>
+              <span class="caret" :class="{ closed: !open[group.title] }">⌃</span>
+            </div>
+            <div v-show="open[group.title]" class="groupitems icon-grid">
+              <a
+                v-for="item in group.items"
+                :key="item.key"
+                :class="{ on: active === item.key }"
+                @click="selectItem(item)"
+              >
+                <span class="ic">{{ item.icon }}</span>
+                <span class="navtxt">{{ item.name }}</span>
+              </a>
+            </div>
+          </div>
+        </nav>
+
+        <div class="foot foot-light">v0.8.0 · 已接 PG 5433</div>
+      </aside>
+
+      <div class="main main-light">
       <div class="wrap wrap-light">
-        <keep-alive include="Ai,ReportCenter">
+        <keep-alive :max="32">
           <component
             :is="cur.comp"
             :key="cur.key"
@@ -532,6 +575,7 @@ onBeforeUnmount(() => {
         </keep-alive>
         <div v-if="!ready" class="loading">正在初始化...</div>
       </div>
+    </div>
     </div>
 
     <template v-if="menuOpen">

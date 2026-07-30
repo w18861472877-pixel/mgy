@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
 import { createDatabaseBackup, getDatabaseBackups, runRestoreDrill } from '../api'
 
 defineProps({
@@ -81,10 +81,17 @@ async function restoreDrill(backup) {
   }
 }
 
+function setupTimer() {
+  clearInterval(timer)
+  timer = setInterval(() => { if (data.value?.busy && document.visibilityState === 'visible') load(true) }, 5000)
+}
+
 onMounted(() => {
   load()
-  timer = setInterval(() => { if (data.value?.busy && document.visibilityState === 'visible') load(true) }, 5000)
+  setupTimer()
 })
+onActivated(setupTimer)
+onDeactivated(() => clearInterval(timer))
 onBeforeUnmount(() => clearInterval(timer))
 </script>
 

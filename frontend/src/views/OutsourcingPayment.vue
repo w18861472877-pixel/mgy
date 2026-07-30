@@ -265,6 +265,11 @@ watch(unmatchedTotalPages, (v) => {
 <template>
   <div v-if="error" class="err">{{ error }}</div>
   <template v-if="d">
+    <section class="outsourcing-title">
+      <h2>委外付款分析</h2>
+      <p>供应商应付、扣款、净应付与计价匹配分析</p>
+    </section>
+
     <div class="kpis">
       <div class="kpi">
         <div class="lab">应付委外加工费</div>
@@ -453,6 +458,9 @@ watch(unmatchedTotalPages, (v) => {
 </template>
 
 <style scoped>
+.outsourcing-title{margin-bottom:16px}
+.outsourcing-title h2{font-size:28px;line-height:1.1;margin-bottom:6px}
+.outsourcing-title p{font-size:13px;color:var(--mut)}
 .unmatched-head,.export-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:12px}
 .unmatched-head .hint,.export-head .hint{margin-bottom:0}
 .head-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}

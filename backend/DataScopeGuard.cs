@@ -71,6 +71,7 @@ public sealed class DataScopeGuard
             {
                 if (path.StartsWithSegments("/api/detail")
                     || path.StartsWithSegments("/api/cashflow")
+                    || path.StartsWithSegments("/api/sales-analysis")
                     || path.StartsWithSegments("/api/sku-profitability")
                     || path.StartsWithSegments("/api/sales-cost")
                     || path.StartsWithSegments("/api/ai"))
@@ -174,6 +175,7 @@ public sealed class DataScopeGuard
         => path == "/api/overview"
            || path == "/api/cashflow"
            || path == "/api/cvp"
+           || path.StartsWithSegments("/api/sales-analysis")
            || path.StartsWithSegments("/api/sku-profitability")
            || path.StartsWithSegments("/api/sales-cost");
 

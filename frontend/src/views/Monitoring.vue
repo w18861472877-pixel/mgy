@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
 import { fmtNum, fmtPct, getMonitoring } from '../api'
 
 defineProps({
@@ -69,6 +69,8 @@ onMounted(() => {
   load()
   setupTimer()
 })
+onActivated(setupTimer)
+onDeactivated(() => clearInterval(timer))
 onBeforeUnmount(() => clearInterval(timer))
 </script>
 

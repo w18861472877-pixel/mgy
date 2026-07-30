@@ -1,6 +1,6 @@
 <script setup>
 // 研报幻灯片查看器：把设计(B)角色产出的 HTML（若干 <section class="slide">）放进锁定 16:9 的画板逐页渲染。
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onActivated, onMounted, onBeforeUnmount, onDeactivated } from 'vue'
 import SlideCanvas from '../components/SlideCanvas.vue'
 import { splitSlideHtml } from '../slideHtml'
 
@@ -52,6 +52,8 @@ async function copyHtml() {
   try { await navigator.clipboard.writeText(slides.value.join('\n')); copied.value = true; setTimeout(() => copied.value = false, 1500) } catch { /* ignore */ }
 }
 onMounted(() => window.addEventListener('keydown', onKey))
+onActivated(() => window.addEventListener('keydown', onKey))
+onDeactivated(() => window.removeEventListener('keydown', onKey))
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 </script>
 

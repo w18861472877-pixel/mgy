@@ -210,6 +210,7 @@ public static class SecurityGuard
             || path.StartsWithSegments("/api/data-quality") || path.StartsWithSegments("/api/monitoring")
             || path.StartsWithSegments("/api/database-backups") || path.StartsWithSegments("/api/security")) return "acct";
         if (path.StartsWithSegments("/api/overview") || path.StartsWithSegments("/api/cashflow")
+            || path.StartsWithSegments("/api/sales-analysis")
             || path.StartsWithSegments("/api/sku-profitability")) return "overview";
         return null;
     }

@@ -89,6 +89,21 @@ dataScopeGuard.UseMiddleware(app);
 aiAbuseGuard.UseMiddleware(app);
 app.UseRateLimiter();
 app.UseRequestMonitoring(systemMonitor);
+app.Use(async (context, next) =>
+{
+    if (context.Request.Query.TryGetValue("period", out var queryPeriod)
+        && !TryNormalizePeriod(queryPeriod.ToString(), out _, out var error))
+    {
+        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+        await context.Response.WriteAsJsonAsync(new
+        {
+            code = "INVALID_PERIOD",
+            message = error
+        }, context.RequestAborted);
+        return;
+    }
+    await next();
+});
 NpgsqlConnection Db() => new(connStr);
 var httpRaw = new HttpClient { Timeout = Timeout.InfiniteTimeSpan }; // 原生流式：超时由请求取消令牌控制
 
@@ -683,17 +698,54 @@ else
 var state = AppState.Build(app, connStr);
 await BudgetEndpoints.SeedManufacturingTemplates(state);
 
-static string NormPeriod(string? p)
+static bool TryNormalizePeriod(string? p, out string normalized, out string error)
 {
-    if (string.IsNullOrWhiteSpace(p)) return "all";
-    if (p.Trim().Equals("none", StringComparison.OrdinalIgnoreCase)) return "none";
-    var values = p.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+    normalized = "all";
+    error = "";
+    if (string.IsNullOrWhiteSpace(p)) return true;
+
+    var raw = p.Trim();
+    if (raw.Equals("all", StringComparison.OrdinalIgnoreCase))
+    {
+        normalized = "all";
+        return true;
+    }
+    if (raw.Equals("none", StringComparison.OrdinalIgnoreCase))
+    {
+        normalized = "none";
+        return true;
+    }
+
+    var values = raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
         .Distinct(StringComparer.Ordinal)
         .ToList();
-    if (values.Count == 0 || values.Contains("all", StringComparer.OrdinalIgnoreCase)) return "all";
-    if (values.Count > 120 || values.Any(value => !Regex.IsMatch(value, @"^\d{4}(-\d{2})?$"))) return "all";
-    return string.Join(',', values);
+    if (values.Count == 0)
+    {
+        error = "期间参数不能为空；请使用 all、none、YYYY 或 YYYY-MM。";
+        return false;
+    }
+    if (values.Count > 120)
+    {
+        error = "一次最多选择 120 个期间。";
+        return false;
+    }
+    if (values.Any(value => value.Equals("all", StringComparison.OrdinalIgnoreCase)
+                            || value.Equals("none", StringComparison.OrdinalIgnoreCase)))
+    {
+        error = "all 或 none 不能与其他期间混合使用。";
+        return false;
+    }
+    if (values.Any(value => !Regex.IsMatch(value, @"^\d{4}(-(0[1-9]|1[0-2]))?$")))
+    {
+        error = "期间格式无效；请使用 YYYY 或 YYYY-MM，月份必须为 01-12。";
+        return false;
+    }
+
+    normalized = string.Join(',', values);
+    return true;
 }
+static string NormPeriod(string? p)
+    => TryNormalizePeriod(p, out var normalized, out _) ? normalized : "none";
 static List<string> PeriodParts(string? period)
     => string.IsNullOrWhiteSpace(period) || period == "all" || period == "none"
         ? []
@@ -4038,7 +4090,7 @@ async Task<CvpResult> ComputeCvp(NpgsqlConnection db, string? requestedPeriod, s
     double op = contrib - fixedCost;
     var skus = (await db.QueryAsync<SkuRow>($@"SELECT ""SKU2"" Sku2, SUM(""数量"")::bigint Qty,
         COALESCE(SUM(""有效销售收入""),0)::float8 Rev, COALESCE(SUM(""利润直接成本""),0)::float8 Var
-        FROM vw_sales_profit_base WHERE {sw}{sc} GROUP BY ""SKU2"" ORDER BY Rev DESC LIMIT 12"))
+        FROM vw_sales_profit_base WHERE {sw}{sc} GROUP BY ""SKU2"" ORDER BY Rev DESC"))
         .Select(r =>
         {
             var allocatedVarExpense = rev == 0 ? 0 : variableExpense * r.Rev / rev;
@@ -4062,6 +4114,235 @@ app.MapGet("/api/cvp", async (string? period, string? company) =>
         return Results.Ok(await ComputeCvp(db, period, company));
     }
     catch (Exception ex) { return Results.Problem(ex.ToString()); }
+});
+
+// ============ 销售分析 ============
+// 标准售价只认销售日期有效的 dim_product_price 匹配结果；销售明细原单价兜底不参与标准售价差额。
+app.MapGet("/api/sales-analysis", async (string? period, string? company) =>
+{
+    try
+    {
+        period = NormPeriod(period);
+        var company2 = NormCompany(company);
+        var salesFilter = Where(period, "订单时间").Replace("\"订单时间\"", "s.\"订单时间\"")
+            + CompanyAnd(company2).Replace("\"公司\"", "s.\"公司\"");
+        var priceCte = SkuPriceImpactCte(salesFilter);
+
+        using var db = Db();
+        var sql = $@"
+            {priceCte}
+            SELECT
+                COALESCE(SUM(revenue),0)::float8 AS ""Revenue"",
+                COALESCE(SUM(qty),0)::float8 AS ""Qty"",
+                COUNT(*)::bigint AS ""RowCount"",
+                COUNT(DISTINCT sku)::int AS ""SkuCount"",
+                COUNT(*) FILTER (WHERE baseline_source='成品销售价格历史')::bigint AS ""MatchedRows"",
+                COUNT(*) FILTER (
+                    WHERE baseline_source='成品销售价格历史'
+                      AND ABS(revenue-current_price*qty)>0.000001)::bigint AS ""VarianceRows"",
+                COALESCE(SUM(CASE WHEN baseline_source='成品销售价格历史' THEN revenue ELSE 0 END),0)::float8 AS ""ComparableRevenue"",
+                COALESCE(SUM(CASE WHEN baseline_source='成品销售价格历史' THEN current_price*qty ELSE 0 END),0)::float8 AS ""StandardAmount"",
+                COALESCE(SUM(CASE WHEN baseline_source='成品销售价格历史' THEN revenue-current_price*qty ELSE 0 END),0)::float8 AS ""VarianceAmount"",
+                COALESCE(SUM(CASE WHEN baseline_source='成品销售价格历史' AND revenue-current_price*qty>0
+                                  THEN revenue-current_price*qty ELSE 0 END),0)::float8 AS ""PremiumAmount"",
+                COALESCE(-SUM(CASE WHEN baseline_source='成品销售价格历史' AND revenue-current_price*qty<0
+                                   THEN revenue-current_price*qty ELSE 0 END),0)::float8 AS ""DiscountAmount"",
+                COALESCE(SUM(CASE WHEN baseline_source<>'成品销售价格历史' THEN revenue ELSE 0 END),0)::float8 AS ""UnmatchedRevenue"",
+                COALESCE(SUM(CASE WHEN baseline_source='成品销售价格历史' THEN ABS(revenue) ELSE 0 END),0)::float8 AS ""MatchedAbsoluteRevenue"",
+                COALESCE(SUM(ABS(revenue)),0)::float8 AS ""AbsoluteRevenue""
+            FROM sales_priced;
+
+            {priceCte}
+            SELECT
+                ym AS ""Ym"",
+                COALESCE(SUM(revenue),0)::float8 AS ""Revenue"",
+                COALESCE(SUM(CASE WHEN baseline_source='成品销售价格历史' THEN revenue ELSE 0 END),0)::float8 AS ""ComparableRevenue"",
+                COALESCE(SUM(CASE WHEN baseline_source='成品销售价格历史' THEN current_price*qty ELSE 0 END),0)::float8 AS ""StandardAmount"",
+                COALESCE(SUM(CASE WHEN baseline_source='成品销售价格历史' THEN revenue-current_price*qty ELSE 0 END),0)::float8 AS ""VarianceAmount"",
+                COALESCE(SUM(CASE WHEN baseline_source='成品销售价格历史' THEN ABS(revenue) ELSE 0 END),0)::float8 AS ""MatchedAbsoluteRevenue"",
+                COALESCE(SUM(ABS(revenue)),0)::float8 AS ""AbsoluteRevenue""
+            FROM sales_priced
+            WHERE ym ~ '^\d{{4}}-\d{{2}}$'
+            GROUP BY ym
+            ORDER BY ym;
+
+            {priceCte},
+            product AS (
+                SELECT
+                    ""SKU2"",
+                    MAX(NULLIF(NULLIF(btrim(""中文名""),''),'#REF!')) AS product_name,
+                    MAX(NULLIF(NULLIF(btrim(""产品类别""),''),'#REF!')) AS product_category
+                FROM dim_product
+                GROUP BY ""SKU2""
+            ), sku_sales AS (
+                SELECT
+                    sku,
+                    COALESCE(SUM(qty),0)::float8 AS qty,
+                    COALESCE(SUM(revenue),0)::float8 AS revenue,
+                    COALESCE(SUM(CASE WHEN baseline_source='成品销售价格历史' THEN qty ELSE 0 END),0)::float8 AS matched_qty,
+                    COALESCE(SUM(CASE WHEN baseline_source='成品销售价格历史' THEN revenue ELSE 0 END),0)::float8 AS comparable_revenue,
+                    COALESCE(SUM(CASE WHEN baseline_source='成品销售价格历史' THEN current_price*qty ELSE 0 END),0)::float8 AS standard_amount,
+                    COALESCE(SUM(CASE WHEN baseline_source='成品销售价格历史' THEN revenue-current_price*qty ELSE 0 END),0)::float8 AS variance_amount,
+                    COALESCE(SUM(CASE WHEN baseline_source='成品销售价格历史' THEN ABS(revenue) ELSE 0 END),0)::float8 AS matched_absolute_revenue,
+                    COALESCE(SUM(ABS(revenue)),0)::float8 AS absolute_revenue,
+                    COUNT(*) FILTER (WHERE baseline_source='成品销售价格历史')::bigint AS matched_rows,
+                    COUNT(*)::bigint AS row_count
+                FROM sales_priced
+                GROUP BY sku
+            )
+            SELECT
+                a.sku AS ""Sku"",
+                COALESCE(p.product_name,a.sku) AS ""Name"",
+                COALESCE(p.product_category,'未分类') AS ""Category"",
+                a.qty AS ""Qty"",
+                a.revenue AS ""Revenue"",
+                a.matched_qty AS ""MatchedQty"",
+                a.comparable_revenue AS ""ComparableRevenue"",
+                a.standard_amount AS ""StandardAmount"",
+                a.variance_amount AS ""VarianceAmount"",
+                CASE WHEN ABS(a.matched_qty)>0.000001 THEN a.comparable_revenue/a.matched_qty END::float8 AS ""ActualUnitPrice"",
+                CASE WHEN ABS(a.matched_qty)>0.000001 THEN a.standard_amount/a.matched_qty END::float8 AS ""StandardUnitPrice"",
+                CASE WHEN ABS(a.standard_amount)>0.000001 THEN a.variance_amount/ABS(a.standard_amount) END::float8 AS ""VarianceRate"",
+                a.matched_absolute_revenue AS ""MatchedAbsoluteRevenue"",
+                a.absolute_revenue AS ""AbsoluteRevenue"",
+                a.matched_rows AS ""MatchedRows"",
+                a.row_count AS ""RowCount""
+            FROM sku_sales a
+            LEFT JOIN product p ON p.""SKU2""=a.sku
+            ORDER BY ABS(a.variance_amount) DESC, ABS(a.revenue) DESC;
+
+            {priceCte}
+            SELECT
+                revenue_source AS ""Source"",
+                COUNT(*)::bigint AS ""RowCount"",
+                COALESCE(SUM(revenue),0)::float8 AS ""Revenue"",
+                COALESCE(SUM(ABS(revenue)),0)::float8 AS ""AbsoluteRevenue""
+            FROM sales_priced
+            GROUP BY revenue_source
+            ORDER BY ABS(COALESCE(SUM(revenue),0)) DESC";
+
+        using var grid = await db.QueryMultipleAsync(sql);
+        var summary = await grid.ReadSingleAsync<SalesAnalysisSummary>();
+        var trend = (await grid.ReadAsync<SalesAnalysisTrend>()).ToList();
+        var rows = (await grid.ReadAsync<SalesAnalysisRow>()).ToList();
+        var revenueSources = (await grid.ReadAsync<SalesAnalysisRevenueSource>()).ToList();
+
+        return Results.Ok(new
+        {
+            period,
+            company = company2,
+            calculation = "销售收入取 vw_sales_profit_base.有效销售收入；标准售价只取销售日期落在有效期内、且按公司及 SKU/SKU2 匹配到 dim_product_price 的未税单价。可比销售金额仅包含已匹配标准价的销售行；标准售价金额=匹配标准单价×销量；标准售价差额=可比销售金额-标准售价金额，正数为溢价，负数为折让。退货按销售明细的带符号数量和金额参与计算。",
+            dataSources = new[]
+            {
+                "vw_sales_profit_base.有效销售收入/有效收入来源/订单时间/公司/SKU/SKU2/数量",
+                "dim_product_price.SKU/SKU2/公司/未税单价/生效日期/失效日期/价格版本",
+                "dim_product.SKU2/中文名/产品类别"
+            },
+            summary = new
+            {
+                revenue = summary.Revenue,
+                qty = summary.Qty,
+                rowCount = summary.RowCount,
+                skuCount = summary.SkuCount,
+                matchedRows = summary.MatchedRows,
+                unmatchedRows = summary.RowCount - summary.MatchedRows,
+                varianceRows = summary.VarianceRows,
+                comparableRevenue = summary.ComparableRevenue,
+                standardAmount = summary.StandardAmount,
+                varianceAmount = summary.VarianceAmount,
+                premiumAmount = summary.PremiumAmount,
+                discountAmount = summary.DiscountAmount,
+                unmatchedRevenue = summary.UnmatchedRevenue,
+                baselineCoverage = summary.AbsoluteRevenue == 0 ? 0 : summary.MatchedAbsoluteRevenue / summary.AbsoluteRevenue
+            },
+            trend = trend.Select(x => new
+            {
+                ym = x.Ym,
+                revenue = x.Revenue,
+                comparableRevenue = x.ComparableRevenue,
+                standardAmount = x.StandardAmount,
+                varianceAmount = x.VarianceAmount,
+                baselineCoverage = x.AbsoluteRevenue == 0 ? 0 : x.MatchedAbsoluteRevenue / x.AbsoluteRevenue
+            }).ToList(),
+            rows = rows.Select(x => new
+            {
+                sku = x.Sku,
+                name = x.Name,
+                category = x.Category,
+                qty = x.Qty,
+                revenue = x.Revenue,
+                matchedQty = x.MatchedQty,
+                comparableRevenue = x.ComparableRevenue,
+                standardAmount = x.StandardAmount,
+                varianceAmount = x.VarianceAmount,
+                actualUnitPrice = x.ActualUnitPrice,
+                standardUnitPrice = x.StandardUnitPrice,
+                varianceRate = x.VarianceRate,
+                matchedRows = x.MatchedRows,
+                rowCount = x.RowCount,
+                baselineCoverage = x.AbsoluteRevenue == 0 ? 0 : x.MatchedAbsoluteRevenue / x.AbsoluteRevenue
+            }).ToList(),
+            revenueSources = revenueSources.Select(x => new
+            {
+                source = x.Source,
+                rowCount = x.RowCount,
+                revenue = x.Revenue,
+                absoluteRevenue = x.AbsoluteRevenue
+            }).ToList()
+        });
+    }
+    catch (Exception ex) { return Results.Problem(ex.ToString()); }
+});
+
+app.MapGet("/api/sales-analysis/variance-export", async (HttpContext ctx, string? period, string? company) =>
+{
+    period = NormPeriod(period);
+    var company2 = NormCompany(company);
+    var salesFilter = Where(period, "订单时间").Replace("\"订单时间\"", "s.\"订单时间\"")
+        + CompanyAnd(company2).Replace("\"公司\"", "s.\"公司\"");
+
+    await using var db = Db();
+    await db.OpenAsync(ctx.RequestAborted);
+    var fileName = $"sales_standard_price_variance_{DateTime.Now:yyyyMMdd_HHmmss}.csv";
+    ctx.Response.ContentType = "text/csv; charset=utf-8";
+    ctx.Response.Headers.ContentDisposition = $"attachment; filename=\"{fileName}\"";
+    ctx.Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+    await ctx.Response.Body.WriteAsync(Encoding.UTF8.GetPreamble(), ctx.RequestAborted);
+
+    using var reader = await db.BeginTextExportAsync($@"
+        COPY (
+            {SkuPriceImpactCte(salesFilter)}
+            SELECT
+                order_time AS ""订单时间"",
+                sale_date AS ""销售日期"",
+                company AS ""公司"",
+                sales_sku AS ""SKU"",
+                sales_sku2 AS ""SKU2"",
+                qty AS ""销量"",
+                revenue_source AS ""销售明细收入来源"",
+                revenue AS ""销售明细金额"",
+                current_price AS ""匹配标准单价"",
+                current_price*qty AS ""标准售价金额"",
+                revenue-current_price*qty AS ""标准售价差额"",
+                CASE WHEN ABS(current_price*qty)>0.000001
+                     THEN (revenue-current_price*qty)/ABS(current_price*qty) END AS ""差额率"",
+                CASE WHEN revenue-current_price*qty>0 THEN '溢价'
+                     WHEN revenue-current_price*qty<0 THEN '折让'
+                     ELSE '一致' END AS ""差额方向"",
+                current_effective_from AS ""标准价生效日期"",
+                current_price_version AS ""价格版本"",
+                baseline_source AS ""匹配来源""
+            FROM sales_priced
+            WHERE baseline_source='成品销售价格历史'
+              AND ABS(revenue-current_price*qty)>0.000001
+            ORDER BY ABS(revenue-current_price*qty) DESC, sale_date, sales_sku, sales_sku2
+        ) TO STDOUT WITH (FORMAT csv, HEADER true)", ctx.RequestAborted);
+    await using var writer = new StreamWriter(ctx.Response.Body, new UTF8Encoding(false), 81920, leaveOpen: true);
+    var buffer = new char[81920];
+    int read;
+    while ((read = await reader.ReadAsync(buffer.AsMemory(), ctx.RequestAborted)) > 0)
+        await writer.WriteAsync(buffer.AsMemory(0, read), ctx.RequestAborted);
+    await writer.FlushAsync(ctx.RequestAborted);
 });
 
 // ============ SKU 盈利分析 ============
@@ -7113,6 +7394,10 @@ sealed class InventoryAgingCostRow
 record SkuRow(string Sku2, long Qty, double Rev, double Var);
 record SkuProfitBase(string Sku, string Name, string Category, double Qty, double Revenue, double OriginalRevenue, double Material, double Outsourcing, double Machining, double Packaging, double MinPrice, double MaxPrice, double? StandardUnitCost, long RowCount, int ActiveMonths);
 record SkuProductMatchSummary(long RowCount, int SkuCount);
+record SalesAnalysisSummary(double Revenue, double Qty, long RowCount, int SkuCount, long MatchedRows, long VarianceRows, double ComparableRevenue, double StandardAmount, double VarianceAmount, double PremiumAmount, double DiscountAmount, double UnmatchedRevenue, double MatchedAbsoluteRevenue, double AbsoluteRevenue);
+record SalesAnalysisTrend(string Ym, double Revenue, double ComparableRevenue, double StandardAmount, double VarianceAmount, double MatchedAbsoluteRevenue, double AbsoluteRevenue);
+record SalesAnalysisRow(string Sku, string Name, string Category, double Qty, double Revenue, double MatchedQty, double ComparableRevenue, double StandardAmount, double VarianceAmount, double? ActualUnitPrice, double? StandardUnitPrice, double? VarianceRate, double MatchedAbsoluteRevenue, double AbsoluteRevenue, long MatchedRows, long RowCount);
+record SalesAnalysisRevenueSource(string Source, long RowCount, double Revenue, double AbsoluteRevenue);
 record SkuPriceImpactBase(string Sku, double WeightedQty, double CurrentPriceAmount, double PreviousPriceAmount, double PriceChangeImpact, double DiscountImpact, double NetPriceImpact, double SalesDetailRevenue, double CurrentBaselineRevenue, double PreviousBaselineRevenue, double MatchedRevenue, double AbsoluteRevenue, long MatchedRows, long RowCount, long PriceHistoryBaselineRows, long OriginalPriceFallbackRows, int PriceVersionCount);
 record SkuPriceImpactTrend(string Ym, double PriceChangeImpact, double DiscountImpact, double NetPriceImpact, double MatchedRevenue, double AbsoluteRevenue);
 record PriceImpactRevenueSource(string Source, long RowCount, double Revenue, double AbsoluteRevenue);

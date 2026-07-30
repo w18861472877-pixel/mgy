@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
 import { exportSkuPriceImpactDetails, exportSkuUnmatchedProductDetails, fmtMoney, fmtNum, fmtPct, getSkuProfitability, moneyScale, moneyUnit } from '../api'
 
@@ -19,21 +19,24 @@ const categoryFilter = ref('all')
 const sortBy = ref('profitDesc')
 const page = ref(1)
 const pageSize = ref(20)
-const selectedSku = ref('')
 const unmatchedExporting = ref(false)
 const priceImpactExporting = ref(false)
 const priceImpactExportType = ref('')
-const trendEl = ref(null)
-const rankEl = ref(null)
-const scatterEl = ref(null)
 const priceImpactEl = ref(null)
-let trendChart
-let rankChart
-let scatterChart
 let priceImpactChart
 let loadRequestId = 0
 
 const rows = computed(() => data.value?.rows || [])
+const profitContributionRows = computed(() => [...rows.value]
+  .filter((row) => Number(row.operatingProfit || 0) >= 0)
+  .sort((a, b) => Number(b.operatingProfit || 0) - Number(a.operatingProfit || 0)))
+const lossSkuRows = computed(() => [...rows.value]
+  .filter((row) => Number(row.operatingProfit || 0) < 0)
+  .sort((a, b) => Number(a.operatingProfit || 0) - Number(b.operatingProfit || 0)))
+const profitLossExportRows = computed(() => [
+  ...profitContributionRows.value,
+  ...lossSkuRows.value
+])
 const priceImpactSummary = computed(() => data.value?.priceImpact?.summary || {})
 const priceImpactDetails = computed(() => [...rows.value]
   .filter((row) => Number(row.priceMatchedQty || 0) > 0)
@@ -64,11 +67,6 @@ const totalPages = computed(() => Math.max(1, Math.ceil(filteredRows.value.lengt
 const pagedRows = computed(() => filteredRows.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
 const pageStart = computed(() => filteredRows.value.length ? (page.value - 1) * pageSize.value + 1 : 0)
 const pageEnd = computed(() => Math.min(page.value * pageSize.value, filteredRows.value.length))
-const selected = computed(() => rows.value.find((row) => row.sku === selectedSku.value) || rows.value[0] || null)
-const maxSelectedCost = computed(() => {
-  if (!selected.value) return 1
-  return Math.max(1, selected.value.material, selected.value.outsourcing, selected.value.machining, selected.value.packaging, selected.value.allocatedManufacturing, selected.value.allocatedPeriodExpense)
-})
 
 function money(value, digits = props.unit === 'yuan' ? 0 : 1) {
   return fmtMoney(value, props.unit, digits)
@@ -86,19 +84,12 @@ function chartMoney(value) {
 function resetPage() {
   page.value = 1
 }
-function selectRow(row) {
-  selectedSku.value = row.sku
-}
 function applyDrill() {
   if (props.drill?.module !== 'sku-profitability' || !props.drill?.sku) return
   search.value = props.drill.sku
   statusFilter.value = 'all'
   categoryFilter.value = 'all'
-  selectedSku.value = props.drill.sku
   page.value = 1
-}
-function costWidth(value) {
-  return `${Math.max(2, Number(value || 0) / maxSelectedCost.value * 100)}%`
 }
 function csvCell(value) {
   const text = String(value ?? '')
@@ -121,6 +112,58 @@ function exportCsv() {
 function safeFilePart(value, fallback) {
   const text = !value || value === 'all' ? fallback : String(value)
   return text.replace(/[\\/:*?"<>|]+/g, '_')
+}
+function exportProfitLossDetails() {
+  const exportRows = [
+    ...profitContributionRows.value.map((row, index) => ({ row, group: '利润贡献', rank: index + 1 })),
+    ...lossSkuRows.value.map((row, index) => ({ row, group: '亏损 SKU', rank: index + 1 }))
+  ]
+  if (!exportRows.length) return
+  const amountUnit = unitLabel()
+  const headers = [
+    '图表分组', '组内排名', '筛选期间', '公司范围', 'SKU', '名称', '产品类别', '销量',
+    `销售收入(${amountUnit})`, `直接材料(${amountUnit})`, `委外加工(${amountUnit})`,
+    `机加人工(${amountUnit})`, `包装人工(${amountUnit})`, `直接成本(${amountUnit})`,
+    `直接贡献(${amountUnit})`, '直接贡献率', `分摊制造费用(${amountUnit})`,
+    `分摊营业利润前费用(${amountUnit})`, `经营利润(${amountUnit})`, '经营利润率',
+    '单位售价(元)', '单位直接成本(元)', '销售明细行数', '活跃月份数', '状态'
+  ]
+  const body = exportRows.map(({ row, group, rank }) => [
+    group,
+    rank,
+    props.period === 'all' ? '全部期间' : props.period,
+    props.company === 'all' ? '全部公司' : props.company,
+    row.sku,
+    row.name,
+    row.category,
+    fmtNum(row.qty, 1),
+    money(row.revenue),
+    money(row.material),
+    money(row.outsourcing),
+    money(row.machining),
+    money(row.packaging),
+    money(row.directCost),
+    money(row.directContribution),
+    fmtPct(row.directMargin),
+    money(row.allocatedManufacturing),
+    money(row.allocatedPeriodExpense),
+    money(row.operatingProfit),
+    fmtPct(row.operatingMargin),
+    fmtNum(row.unitRevenue, 2),
+    fmtNum(row.unitDirectCost, 2),
+    row.rowCount,
+    row.activeMonths,
+    row.status
+  ])
+  const csv = [headers, ...body].map((line) => line.map(csvCell).join(',')).join('\r\n')
+  const url = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' }))
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = `SKU利润贡献与亏损明细_${safeFilePart(props.period, '全部期间')}_${safeFilePart(props.company, '全部公司')}_${amountUnit}.csv`
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 async function exportUnmatchedProductDetails() {
   if (!unmatchedProductRows.value || unmatchedExporting.value) return
@@ -194,12 +237,9 @@ function ensureChart(instance, element) {
   return instance || echarts.getInstanceByDom(element) || echarts.init(element)
 }
 function disposeCharts() {
-  for (const chart of [trendChart, rankChart, scatterChart, priceImpactChart]) {
+  for (const chart of [priceImpactChart]) {
     if (chart && !chart.isDisposed()) chart.dispose()
   }
-  trendChart = null
-  rankChart = null
-  scatterChart = null
   priceImpactChart = null
 }
 function renderCharts() {
@@ -208,63 +248,6 @@ function renderCharts() {
     disposeCharts()
     return
   }
-  if (!trendEl.value || !rankEl.value || !scatterEl.value) return
-  const trend = data.value.trend || []
-  trendChart = ensureChart(trendChart, trendEl.value)
-  trendChart.setOption({
-    tooltip: { trigger: 'axis' },
-    legend: { bottom: 0, textStyle: { fontSize: 11 } },
-    grid: { left: 62, right: 28, top: 28, bottom: 48 },
-    xAxis: { type: 'category', data: trend.map((item) => item.ym) },
-    yAxis: [
-      { type: 'value', name: unitLabel(), splitLine: { lineStyle: { color: '#edf1f7' } } },
-      { type: 'value', name: '利润率', axisLabel: { formatter: '{value}%' }, splitLine: { show: false } }
-    ],
-    series: [
-      { name: '收入', type: 'bar', barMaxWidth: 28, data: trend.map((item) => chartMoney(item.revenue)), itemStyle: { color: '#8ab8ff', borderRadius: [5, 5, 0, 0] } },
-      { name: '经营利润', type: 'line', smooth: true, symbolSize: 7, data: trend.map((item) => chartMoney(item.operatingProfit)), lineStyle: { width: 3, color: '#2f6fed' }, itemStyle: { color: '#2f6fed' } },
-      { name: '经营利润率', type: 'line', yAxisIndex: 1, smooth: true, data: trend.map((item) => +(Number(item.operatingMargin || 0) * 100).toFixed(1)), lineStyle: { width: 2, color: '#f2a900' }, itemStyle: { color: '#f2a900' } }
-    ]
-  }, true)
-
-  const profits = [...rows.value].sort((a, b) => b.operatingProfit - a.operatingProfit).slice(0, 6)
-  const losses = [...rows.value].filter((row) => row.operatingProfit < 0).sort((a, b) => a.operatingProfit - b.operatingProfit).slice(0, 6).reverse()
-  const portfolio = [...profits, ...losses.filter((row) => !profits.some((item) => item.sku === row.sku))]
-  rankChart = ensureChart(rankChart, rankEl.value)
-  rankChart.setOption({
-    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, valueFormatter: (value) => `${fmtNum(value, 1)} ${unitLabel()}` },
-    grid: { left: 86, right: 28, top: 18, bottom: 24 },
-    xAxis: { type: 'value', splitLine: { lineStyle: { color: '#edf1f7' } } },
-    yAxis: { type: 'category', data: portfolio.map((row) => row.sku), axisLabel: { width: 76, overflow: 'truncate' } },
-    series: [{
-      type: 'bar',
-      barMaxWidth: 18,
-      data: portfolio.map((row) => ({ value: chartMoney(row.operatingProfit), itemStyle: { color: row.operatingProfit >= 0 ? '#2f6fed' : '#ef4d63', borderRadius: row.operatingProfit >= 0 ? [0, 5, 5, 0] : [5, 0, 0, 5] } }))
-    }]
-  }, true)
-
-  scatterChart = ensureChart(scatterChart, scatterEl.value)
-  scatterChart.setOption({
-    tooltip: {
-      formatter: (params) => {
-        const row = params.data.row
-        return `<b>${row.sku}</b><br>${row.name}<br>收入：${money(row.revenue)} ${unitLabel()}<br>经营利润率：${fmtPct(row.operatingMargin)}<br>销量：${fmtNum(row.qty, 1)}`
-      }
-    },
-    grid: { left: 62, right: 30, top: 28, bottom: 42 },
-    xAxis: { type: 'value', name: `收入(${unitLabel()})`, splitLine: { lineStyle: { color: '#edf1f7' } } },
-    yAxis: { type: 'value', name: '经营利润率', axisLabel: { formatter: '{value}%' }, splitLine: { lineStyle: { color: '#edf1f7' } } },
-    series: [{
-      type: 'scatter',
-      data: rows.value.map((row) => ({
-        value: [chartMoney(row.revenue), +(row.operatingMargin * 100).toFixed(1), row.qty],
-        row,
-        itemStyle: { color: row.operatingProfit >= 0 ? '#2f6fed' : '#ef4d63', opacity: 0.72 },
-        symbolSize: Math.max(8, Math.min(30, 7 + Math.sqrt(Math.abs(Number(row.qty || 0))) / 3))
-      }))
-    }]
-  }, true)
-
   const priceTrend = data.value.priceImpact?.trend || []
   if (priceImpactEl.value) {
     priceImpactChart = ensureChart(priceImpactChart, priceImpactEl.value)
@@ -284,9 +267,6 @@ function renderCharts() {
 }
 
 function onResize() {
-  trendChart?.resize()
-  rankChart?.resize()
-  scatterChart?.resize()
   priceImpactChart?.resize()
 }
 async function load() {
@@ -297,7 +277,6 @@ async function load() {
     const result = await getSkuProfitability(props.period, props.company)
     if (requestId !== loadRequestId) return
     data.value = result
-    selectedSku.value = data.value.rows?.[0]?.sku || ''
     page.value = 1
     applyDrill()
     await nextTick()
@@ -314,6 +293,14 @@ onMounted(() => {
   window.addEventListener('resize', onResize)
   load()
 })
+onActivated(() => {
+  window.addEventListener('resize', onResize)
+  nextTick(() => {
+    renderCharts()
+    onResize()
+  })
+})
+onDeactivated(() => window.removeEventListener('resize', onResize))
 onBeforeUnmount(() => {
   loadRequestId++
   window.removeEventListener('resize', onResize)
@@ -485,7 +472,7 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
             <table>
               <thead><tr><th>SKU</th><th>匹配销量</th><th>销售明细收入</th><th>上一版基准收入</th><th>本期基准收入</th><th>调价影响</th><th>折扣/溢价</th><th>净价格影响</th><th>基准来源</th></tr></thead>
               <tbody>
-                <tr v-for="row in priceImpactDetails" :key="row.sku" @click="selectRow(row)">
+                <tr v-for="row in priceImpactDetails" :key="row.sku">
                   <td><b>{{ row.sku }}</b><span>{{ row.name }}</span></td>
                   <td>{{ fmtNum(row.priceMatchedQty, 1) }}</td>
                   <td>{{ money(row.salesDetailRevenue) }}</td>
@@ -501,74 +488,16 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
           </div>
         </div>
 
-        <div class="row c2">
-          <div class="card">
-            <h3>月度收入与经营利润</h3>
-            <div class="hint">观察销售规模、利润额和利润率是否同步改善</div>
-            <div ref="trendEl" class="chart lg"></div>
-          </div>
-          <div class="card">
-            <h3>利润贡献与亏损 SKU</h3>
-            <div class="hint">蓝色为利润贡献，红色为分摊后亏损</div>
-            <div ref="rankEl" class="chart lg"></div>
-          </div>
-        </div>
-
-        <div class="row c2">
-          <div class="card">
-            <h3>SKU 收入—利润率矩阵</h3>
-            <div class="hint">横轴为收入，纵轴为经营利润率，气泡大小代表销量</div>
-            <div ref="scatterEl" class="chart lg"></div>
-          </div>
-          <div class="card sku-selected" v-if="selected">
-            <div class="sku-selected-head">
-              <div>
-                <span class="tag" :class="selected.status === '亏损' ? 'r' : selected.status === '低利润' ? 'o' : 'g'">{{ selected.status }}</span>
-                <h3>{{ selected.sku }}</h3>
-                <div class="hint">{{ selected.name }} · {{ selected.category }}</div>
-              </div>
-              <div class="sku-selected-profit" :class="selected.operatingProfit >= 0 ? 'pos' : 'neg'">
-                {{ signedMoney(selected.operatingProfit) }} {{ unitLabel() }}
-                <small>经营利润率 {{ fmtPct(selected.operatingMargin) }}</small>
-              </div>
-            </div>
-            <div class="sku-unit-grid">
-              <div><span>单位售价</span><b>{{ fmtNum(selected.unitRevenue, 2) }} 元</b></div>
-              <div><span>单位直接成本</span><b>{{ fmtNum(selected.unitDirectCost, 2) }} 元</b></div>
-              <div><span>标准单位成本</span><b>{{ selected.standardUnitCost == null ? '--' : fmtNum(selected.standardUnitCost, 2) + ' 元' }}</b></div>
-              <div><span>标准成本偏差</span><b :class="Number(selected.standardVarianceRate || 0) > 0 ? 'neg' : 'pos'">{{ selected.standardVarianceRate == null ? '--' : fmtPct(selected.standardVarianceRate) }}</b></div>
-              <div><span>上一版销售基准价</span><b>{{ selected.previousReferencePrice == null ? '--' : fmtNum(selected.previousReferencePrice, 2) + ' 元' }}</b></div>
-              <div><span>本期销售基准价</span><b>{{ selected.currentReferencePrice == null ? '--' : fmtNum(selected.currentReferencePrice, 2) + ' 元' }}</b></div>
-            </div>
-            <div class="sku-selected-price-impact">
-              <div><span>调价影响</span><b :class="selected.priceChangeImpact >= 0 ? 'pos' : 'neg'">{{ signedMoney(selected.priceChangeImpact) }}</b></div>
-              <div><span>折扣 / 溢价</span><b :class="selected.discountRevenueImpact >= 0 ? 'pos' : 'neg'">{{ signedMoney(selected.discountRevenueImpact) }}</b></div>
-              <div><span>净价格影响</span><b :class="selected.netPriceImpact >= 0 ? 'pos' : 'neg'">{{ signedMoney(selected.netPriceImpact) }}</b></div>
-            </div>
-            <div class="sku-cost-list">
-              <div v-for="item in [
-                ['直接材料', selected.material, 'material'],
-                ['委外加工', selected.outsourcing, 'outsourcing'],
-                ['机加人工', selected.machining, 'machining'],
-                ['包装人工', selected.packaging, 'packaging'],
-                ['分摊制造费用', selected.allocatedManufacturing, 'manufacturing'],
-                ['分摊营业利润前费用', selected.allocatedPeriodExpense, 'period']
-              ]" :key="item[0]" class="sku-cost-row">
-                <span>{{ item[0] }}</span>
-                <div><i :class="item[2]" :style="{ width: costWidth(item[1]) }"></i></div>
-                <b>{{ money(item[1]) }}</b>
-              </div>
-            </div>
-          </div>
-        </div>
-
         <div class="card sku-table-card">
           <div class="sku-table-head">
             <div>
               <h3>SKU 盈利明细</h3>
-              <div class="hint">点击任意行可查看成本结构；支持筛选、排序和导出</div>
+              <div class="hint">支持筛选、排序和导出</div>
             </div>
             <div class="sku-filters">
+              <button class="btn o sm" :disabled="!profitLossExportRows.length" @click="exportProfitLossDetails">
+                导出盈利亏损明细（{{ profitLossExportRows.length }}）
+              </button>
               <input v-model="search" placeholder="搜索 SKU、名称或类别" />
               <select v-model="statusFilter" class="sel">
                 <option value="all">全部状态</option><option>盈利</option><option>低利润</option><option>亏损</option>
@@ -585,7 +514,7 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
             <table>
               <thead><tr><th>SKU / 名称</th><th>类别</th><th>销量</th><th>收入({{ unitLabel() }})</th><th>调价影响({{ unitLabel() }})</th><th>折扣/溢价({{ unitLabel() }})</th><th>净价格影响({{ unitLabel() }})</th><th>直接成本({{ unitLabel() }})</th><th>直接贡献率</th><th>经营利润({{ unitLabel() }})</th><th>经营利润率</th><th>单位成本</th><th>标准偏差</th><th>状态</th></tr></thead>
               <tbody>
-                <tr v-for="row in pagedRows" :key="row.sku" :class="{ selected: selectedSku === row.sku }" @click="selectRow(row)">
+                <tr v-for="row in pagedRows" :key="row.sku">
                   <td><b>{{ row.sku }}</b><div class="muted">{{ row.name }}</div></td>
                   <td>{{ row.category }}</td>
                   <td>{{ fmtNum(row.qty, 1) }}</td>
@@ -632,18 +561,10 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
 .sku-profit-kpis .val{font-size:22px}.sku-profit-kpis .sub{white-space:normal}
 .sku-empty{text-align:center;color:var(--mut);padding:38px}
 .sku-price-impact-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}.sku-price-impact-head h3{margin-bottom:5px}.sku-price-source{flex:none;border-radius:999px;background:#edf5ff;color:#41658f;padding:7px 10px;font-size:11px;font-weight:700}.sku-price-impact-body{display:grid;grid-template-columns:minmax(270px,.75fr) minmax(420px,1.25fr);align-items:stretch;gap:18px;margin-top:14px}.sku-price-impact-kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.sku-price-impact-kpis>div{display:flex;flex-direction:column;justify-content:flex-start;min-height:118px;padding:12px 14px;border:1px solid #e5edf8;border-radius:10px;background:#f8faff}.sku-price-impact-kpis span{color:var(--mut);font-size:11px}.sku-price-impact-kpis b{margin-top:5px;font-size:19px}.sku-price-impact-kpis b small{font-size:10px;color:var(--mut)}.sku-price-impact-kpis em{margin-top:5px;color:#8190a5;font-size:10px;font-style:normal}.sku-impact-export{align-self:flex-start;margin-top:auto;padding:4px 0 0;border:0;background:transparent;color:#2f6fed;font-size:10px;font-weight:700;cursor:pointer}.sku-impact-export:hover{text-decoration:underline}.sku-impact-export:disabled{color:#9cadc1;cursor:not-allowed;text-decoration:none}.sku-price-impact-chart{height:286px}
-.sku-price-head-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}.sku-price-revenue-bridge{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin-top:14px}.sku-price-revenue-bridge>div{padding:11px 13px;border:1px solid #e5edf8;border-radius:10px;background:#fff}.sku-price-revenue-bridge span,.sku-price-revenue-bridge em{display:block;color:var(--mut);font-size:10px}.sku-price-revenue-bridge b{display:block;margin:5px 0;color:#203652;font-size:15px}.sku-price-revenue-bridge em{font-style:normal;line-height:1.45}.sku-price-source-breakdown{display:flex;gap:7px;flex-wrap:wrap;margin-top:9px}.sku-price-source-breakdown>span{padding:6px 9px;border-radius:8px;background:#f3f6fa;color:#60728c;font-size:10px}.sku-price-detail-head{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;margin-top:16px}.sku-price-detail-head h4{margin:0 0 4px;color:#1f3550;font-size:13px}.sku-price-detail-head span{color:var(--mut);font-size:10px}.sku-price-detail-head>b{color:#527092;font-size:10px}.sku-price-detail-table{overflow:auto;max-height:360px;margin-top:9px;border:1px solid #e5ebf3;border-radius:9px}.sku-price-detail-table table{min-width:1260px}.sku-price-detail-table th{position:sticky;top:0;z-index:1}.sku-price-detail-table tbody tr{cursor:pointer}.sku-price-detail-table tbody tr:hover{background:#f3f7fd}.sku-price-detail-table td:first-child b,.sku-price-detail-table td:first-child span{display:block}.sku-price-detail-table td:first-child span{max-width:220px;margin-top:2px;overflow:hidden;color:var(--mut);font-size:10px;text-overflow:ellipsis;white-space:nowrap}
-.sku-selected{display:flex;flex-direction:column;gap:14px}
-.sku-selected-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
-.sku-selected-head h3{margin:7px 0 3px}.sku-selected-profit{text-align:right;font-size:18px;font-weight:800}
-.sku-selected-profit small{display:block;margin-top:5px;color:var(--mut);font-size:11px;font-weight:500}
-.sku-unit-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.sku-unit-grid div{background:#f7f9fc;border-radius:8px;padding:9px 11px}.sku-unit-grid span{display:block;color:var(--mut);font-size:11px;margin-bottom:3px}.sku-unit-grid b{font-size:13px}
-.sku-selected-price-impact{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.sku-selected-price-impact div{padding:8px 10px;border:1px solid #e8edf5;border-radius:8px}.sku-selected-price-impact span{display:block;color:var(--mut);font-size:10px;margin-bottom:3px}.sku-selected-price-impact b{font-size:12px}
-.sku-cost-list{display:flex;flex-direction:column;gap:8px}.sku-cost-row{display:grid;grid-template-columns:118px minmax(80px,1fr) 78px;align-items:center;gap:9px;font-size:11px}.sku-cost-row>span{color:#586b84}.sku-cost-row>b{text-align:right}.sku-cost-row>div{height:7px;border-radius:6px;background:#edf1f7;overflow:hidden}.sku-cost-row i{display:block;height:100%;border-radius:6px;background:#7daaf7}.sku-cost-row i.outsourcing{background:#8f7bea}.sku-cost-row i.machining{background:#45b4a2}.sku-cost-row i.packaging{background:#e2a347}.sku-cost-row i.manufacturing{background:#6e83a3}.sku-cost-row i.period{background:#ef7a8b}
+.sku-price-head-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}.sku-price-revenue-bridge{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin-top:14px}.sku-price-revenue-bridge>div{padding:11px 13px;border:1px solid #e5edf8;border-radius:10px;background:#fff}.sku-price-revenue-bridge span,.sku-price-revenue-bridge em{display:block;color:var(--mut);font-size:10px}.sku-price-revenue-bridge b{display:block;margin:5px 0;color:#203652;font-size:15px}.sku-price-revenue-bridge em{font-style:normal;line-height:1.45}.sku-price-source-breakdown{display:flex;gap:7px;flex-wrap:wrap;margin-top:9px}.sku-price-source-breakdown>span{padding:6px 9px;border-radius:8px;background:#f3f6fa;color:#60728c;font-size:10px}.sku-price-detail-head{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;margin-top:16px}.sku-price-detail-head h4{margin:0 0 4px;color:#1f3550;font-size:13px}.sku-price-detail-head span{color:var(--mut);font-size:10px}.sku-price-detail-head>b{color:#527092;font-size:10px}.sku-price-detail-table{overflow:auto;max-height:360px;margin-top:9px;border:1px solid #e5ebf3;border-radius:9px}.sku-price-detail-table table{min-width:1260px}.sku-price-detail-table th{position:sticky;top:0;z-index:1}.sku-price-detail-table tbody tr:hover{background:#f3f7fd}.sku-price-detail-table td:first-child b,.sku-price-detail-table td:first-child span{display:block}.sku-price-detail-table td:first-child span{max-width:220px;margin-top:2px;overflow:hidden;color:var(--mut);font-size:10px;text-overflow:ellipsis;white-space:nowrap}
 .sku-table-card{padding-bottom:12px}.sku-table-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:12px}.sku-filters{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}.sku-filters input{min-width:210px}.sku-filters .sel{min-width:128px}
-.sku-table-wrap{overflow:auto;max-height:560px}.sku-table-wrap table{min-width:1680px}.sku-table-wrap th{position:sticky;top:0;z-index:1}.sku-table-wrap tbody tr{cursor:pointer}.sku-table-wrap tbody tr:hover,.sku-table-wrap tbody tr.selected{background:#f1f6ff}.sku-empty-row{text-align:center!important;padding:28px!important;color:var(--mut)}
+.sku-table-wrap{overflow:auto;max-height:560px}.sku-table-wrap table{min-width:1680px}.sku-table-wrap th{position:sticky;top:0;z-index:1}.sku-table-wrap tbody tr:hover{background:#f1f6ff}.sku-empty-row{text-align:center!important;padding:28px!important;color:var(--mut)}
 .sku-pager{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:13px;color:var(--mut);font-size:12px}.sku-pager>div,.sku-pager label{display:flex;align-items:center;gap:8px}.sku-pager select{border:1px solid var(--line);border-radius:7px;padding:5px;background:#fff}
 @container page-content (max-width:1300px){.sku-profit-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}}
-@container page-content (max-width:900px){.sku-profit-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.sku-price-impact-head,.sku-table-head,.sku-profit-title,.sku-pager,.sku-price-detail-head{flex-direction:column;align-items:flex-start}.sku-price-impact-body{grid-template-columns:1fr}.sku-price-revenue-bridge{grid-template-columns:repeat(2,minmax(0,1fr))}.sku-title-actions,.sku-filters,.sku-price-head-actions{justify-content:flex-start}.sku-selected-head{flex-direction:column}.sku-selected-profit{text-align:left}}
+@container page-content (max-width:900px){.sku-profit-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.sku-price-impact-head,.sku-table-head,.sku-profit-title,.sku-pager,.sku-price-detail-head{flex-direction:column;align-items:flex-start}.sku-price-impact-body{grid-template-columns:1fr}.sku-price-revenue-bridge{grid-template-columns:repeat(2,minmax(0,1fr))}.sku-title-actions,.sku-filters,.sku-price-head-actions{justify-content:flex-start}}
 </style>

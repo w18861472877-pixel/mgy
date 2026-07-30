@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
+import { computed, ref, onActivated, onMounted, onBeforeUnmount, onDeactivated, nextTick, watch } from 'vue'
 import * as echarts from 'echarts'
 import { getProduction, fmtMoney, fmtPct, fmtNum, moneyScale, moneyUnit } from '../api'
 
@@ -203,6 +203,11 @@ async function load() {
 }
 
 onMounted(() => { window.addEventListener('resize', onResize); load() })
+onActivated(() => {
+  window.addEventListener('resize', onResize)
+  nextTick(onResize)
+})
+onDeactivated(() => window.removeEventListener('resize', onResize))
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
   valueChart?.dispose()
@@ -217,6 +222,11 @@ watch(() => props.unit, () => nextTick(render))
 <template>
   <div v-if="error" class="err">{{ error }}</div>
   <template v-if="d">
+    <section class="production-title">
+      <h2>生产成本分析</h2>
+      <p>生产入库产值、成本构成与机加效率分析</p>
+    </section>
+
     <div class="production-grid">
       <section class="production-block finished-block">
         <div class="block-head">
@@ -343,6 +353,9 @@ watch(() => props.unit, () => nextTick(render))
 </template>
 
 <style scoped>
+.production-title{margin-bottom:16px}
+.production-title h2{font-size:28px;line-height:1.1;margin-bottom:6px}
+.production-title p{font-size:13px;color:var(--mut)}
 .production-grid{display:grid;grid-template-columns:1.12fr .88fr;gap:16px;margin-bottom:16px}
 .production-block{position:relative;overflow:hidden;border:1px solid #dce8f7;border-radius:22px;padding:22px;background:linear-gradient(145deg,#fff 0%,#f7faff 100%);box-shadow:0 14px 30px rgba(47,111,237,.07)}
 .production-block::after{content:"";position:absolute;width:180px;height:180px;border-radius:50%;right:-70px;top:-90px;background:rgba(47,111,237,.07)}

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
 import { getOverview, fmtMoney, fmtNum, fmtPct, moneyUnit } from '../api'
 
@@ -898,17 +898,34 @@ async function load() {
 function onResize() {
   flowChart?.resize()
 }
+function startGreetingTimer() {
+  if (greetingTimer) window.clearInterval(greetingTimer)
+  currentTime.value = new Date()
+  greetingTimer = window.setInterval(() => { currentTime.value = new Date() }, 60_000)
+}
+function stopGreetingTimer() {
+  if (greetingTimer) window.clearInterval(greetingTimer)
+  greetingTimer = null
+}
 
 onMounted(() => {
   window.addEventListener('resize', onResize)
-  currentTime.value = new Date()
-  greetingTimer = window.setInterval(() => { currentTime.value = new Date() }, 60_000)
+  startGreetingTimer()
   load()
+})
+onActivated(() => {
+  window.addEventListener('resize', onResize)
+  startGreetingTimer()
+  nextTick(onResize)
+})
+onDeactivated(() => {
+  window.removeEventListener('resize', onResize)
+  stopGreetingTimer()
 })
 
 onBeforeUnmount(() => {
   loadRequestId++
-  if (greetingTimer) window.clearInterval(greetingTimer)
+  stopGreetingTimer()
   window.removeEventListener('resize', onResize)
   flowChart?.dispose()
 })

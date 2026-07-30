@@ -2,7 +2,7 @@
 
 > 安全基线（2026-07-28）：已启用 HttpOnly/SameSite 会话 Cookie、CSRF、服务端模块与 `data_scope` 鉴权、AI 会话与报告隔离、分钟级限流、用量审计、专用 AI 只读数据库角色和运行账号最小权限检查。内部部署不设置 AI 每日费用上限，仍受模型供应商账户额度约束。模型 API Key 使用受保护密钥环静态加密；部署到 HTTPS 环境时必须设置 `Security:Cookies:Secure=true`。
 
-汽车外饰件代工厂经营分析系统。当前版本 **v0.8.0**，18 个功能模块已接入真实 PostgreSQL 数据。
+汽车外饰件代工厂经营分析系统。当前版本 **v0.8.1**，19 个功能模块已接入真实 PostgreSQL 数据。
 
 ## 技术栈
 - 前端：Vue 3 + Vite + ECharts（`frontend/`，端口 5173）

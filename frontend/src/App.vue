@@ -25,6 +25,8 @@ const DatabaseBackup = defineAsyncComponent(() => import('./views/DatabaseBackup
 
 const user = ref(getStoredUser())
 const menuOpen = ref(false)
+const mobileNavOpen = ref(false)
+const mobileFiltersOpen = ref(false)
 const passwordDialog = ref(false)
 const passwordSaving = ref(false)
 const passwordError = ref('')
@@ -259,12 +261,16 @@ async function onLogin(session) {
   storeSession(session.user)
   user.value = session.user
   menuOpen.value = false
+  mobileNavOpen.value = false
+  mobileFiltersOpen.value = false
   moduleViewStates.clear()
   await loadLookups()
 }
 
 function clearSession() {
   menuOpen.value = false
+  mobileNavOpen.value = false
+  mobileFiltersOpen.value = false
   moduleViewStates.clear()
   user.value = null
   clearStoredSession()
@@ -306,6 +312,8 @@ function openAccountSettings() {
   const item = allItems.value.find((candidate) => candidate.key === 'acct')
   if (item) activateItem(item)
   menuOpen.value = false
+  mobileNavOpen.value = false
+  mobileFiltersOpen.value = false
 }
 
 function rememberActiveView() {
@@ -353,6 +361,8 @@ function activateItem(item, overrides = {}) {
 function selectItem(item) {
   drill.value = null
   activateItem(item)
+  mobileNavOpen.value = false
+  mobileFiltersOpen.value = false
 }
 
 function navigateFromInsight(target) {
@@ -365,6 +375,8 @@ function navigateFromInsight(target) {
     warehouse: target.params?.warehouse
   })
   history.replaceState(null, '', `${location.pathname}?m=${encodeURIComponent(item.key)}`)
+  mobileNavOpen.value = false
+  mobileFiltersOpen.value = false
 }
 
 function changeUnit() {
@@ -409,13 +421,22 @@ async function loadLookups() {
 onMounted(async () => {
   window.addEventListener('auth-expired', clearSession)
   window.addEventListener('click', closeDateMenus)
+  window.addEventListener('resize', closeMobilePanelsOnDesktop)
   if (user.value) await loadLookups()
   else ready.value = true
 })
 onBeforeUnmount(() => {
   window.removeEventListener('auth-expired', clearSession)
   window.removeEventListener('click', closeDateMenus)
+  window.removeEventListener('resize', closeMobilePanelsOnDesktop)
 })
+
+function closeMobilePanelsOnDesktop() {
+  if (window.innerWidth > 720) {
+    mobileNavOpen.value = false
+    mobileFiltersOpen.value = false
+  }
+}
 </script>
 
 <template>
@@ -430,9 +451,28 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+        <div class="mobile-header-actions">
+          <button
+            type="button"
+            class="mobile-header-btn"
+            :class="{ on: mobileNavOpen }"
+            :aria-expanded="mobileNavOpen"
+            aria-label="打开功能菜单"
+            @click.stop="mobileNavOpen = !mobileNavOpen"
+          ><span aria-hidden="true">☰</span>菜单</button>
+          <button
+            type="button"
+            class="mobile-header-btn"
+            :class="{ on: mobileFiltersOpen }"
+            :aria-expanded="mobileFiltersOpen"
+            aria-label="打开筛选条件"
+            @click.stop="mobileFiltersOpen = !mobileFiltersOpen"
+          ><span aria-hidden="true">⌁</span>筛选</button>
+        </div>
+
         <div class="sp"></div>
 
-        <div class="toolbar-shell">
+        <div class="toolbar-shell" :class="{ 'mobile-open': mobileFiltersOpen }">
           <div class="toolbar-field">
             <label>单位</label>
             <select v-model="unit" class="sel shell-sel unit-sel" @change="changeUnit">
@@ -532,7 +572,18 @@ onBeforeUnmount(() => {
     </header>
 
     <div class="shell-body">
-      <aside class="side side-light">
+      <button
+        v-if="mobileNavOpen"
+        type="button"
+        class="mobile-nav-back"
+        aria-label="关闭功能菜单"
+        @click="mobileNavOpen = false"
+      ></button>
+      <aside class="side side-light" :class="{ 'mobile-open': mobileNavOpen }">
+        <div class="mobile-nav-head">
+          <div><strong>功能菜单</strong><small>{{ cur.name }}</small></div>
+          <button type="button" aria-label="关闭功能菜单" @click="mobileNavOpen = false">×</button>
+        </div>
         <nav class="nav nav-light">
           <div v-for="group in visibleGroups" :key="group.title" class="navgroup">
             <div class="grouphead grouphead-light" @click="toggleGroup(group.title)">

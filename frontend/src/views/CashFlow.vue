@@ -38,19 +38,29 @@ const cashflowGroups = computed(() => {
   const ytdItems = data.value?.ytd?.items || []
   const currentItemMap = new Map(currentItems.map((item) => [`${item.category}\u0000${item.name}`, item]))
   const ytdItemMap = new Map(ytdItems.map((item) => [`${item.category}\u0000${item.name}`, item]))
-  const categoryNames = [...new Set([...currentCategories.map((item) => item.name), ...ytdCategories.map((item) => item.name)])]
+  const itemNamesByCategory = new Map()
+
+  for (const item of [...currentItems, ...ytdItems]) {
+    const categoryName = item.category || '未分类'
+    const itemNames = itemNamesByCategory.get(categoryName) || []
+    if (!itemNames.includes(item.name)) itemNames.push(item.name)
+    itemNamesByCategory.set(categoryName, itemNames)
+  }
+
+  const categoryNames = [...new Set([
+    ...currentCategories.map((item) => item.name),
+    ...ytdCategories.map((item) => item.name),
+    ...currentItems.map((item) => item.category || '未分类'),
+    ...ytdItems.map((item) => item.category || '未分类')
+  ])]
 
   return categoryNames.map((name) => {
     const category = currentCategoryMap.get(name) || { name, income: 0, payment: 0, net: 0 }
-    const itemNames = [...new Set([
-      ...currentItems.filter((item) => item.category === name).map((item) => item.name),
-      ...ytdItems.filter((item) => item.category === name).map((item) => item.name)
-    ])]
     return {
       ...category,
       currentAmount: Number(category.net || 0),
       ytdAmount: Number(ytdCategoryMap.get(name)?.net || 0),
-      items: itemNames.map((itemName) => {
+      items: (itemNamesByCategory.get(name) || []).map((itemName) => {
         const key = `${name}\u0000${itemName}`
         const item = currentItemMap.get(key) || { name: itemName, category: name, income: 0, payment: 0, net: 0 }
         return { ...item, ytdAmount: Number(ytdItemMap.get(key)?.net || 0) }
@@ -127,7 +137,13 @@ async function load() {
   try {
     error.value = ''
     data.value = await getCashFlow(props.period, props.company)
-    expandedCategories.value = Object.fromEntries((data.value.categories || []).map((category) => [category.name, true]))
+    const categoryNames = new Set([
+      ...(data.value.categories || []).map((category) => category.name),
+      ...(data.value.ytd?.categories || []).map((category) => category.name),
+      ...(data.value.items || []).map((item) => item.category || '未分类'),
+      ...(data.value.ytd?.items || []).map((item) => item.category || '未分类')
+    ])
+    expandedCategories.value = Object.fromEntries([...categoryNames].map((name) => [name, true]))
   } catch (e) {
     error.value = '加载失败：' + (e?.response?.data?.detail || e.message)
   }
@@ -194,14 +210,14 @@ watch(detailTotalPages, (total) => {
       <div class="row">
         <div class="card">
           <h3>现金流项目 Top</h3>
-          <div class="hint">类别为主目录，展开后查看其下现金流项目；本年累计期间 {{ data.ytd.start }} 至 {{ data.ytd.end }}</div>
+          <div class="hint">现金流量大类为一级目录，展开后查看对应现金流量明细；本年累计期间 {{ data.ytd.start }} 至 {{ data.ytd.end }}</div>
           <table class="cashflow-tree-table">
             <thead>
-              <tr><th>类别 / 项目</th><th>本期发生额({{ unitLabel() }})</th><th>本年累计({{ unitLabel() }})</th></tr>
+              <tr><th>现金流量大类 / 明细</th><th>本期发生额({{ unitLabel() }})</th><th>本年累计({{ unitLabel() }})</th></tr>
             </thead>
             <tbody>
               <template v-for="group in cashflowGroups" :key="group.name">
-                <tr class="cashflow-tree-parent" @click="toggleCategory(group.name)">
+                <tr class="cashflow-tree-parent" data-tree-level="1" @click="toggleCategory(group.name)">
                   <td>
                     <button class="row-toggle" :class="{ closed: !isCategoryOpen(group.name) }" type="button">⌃</button>
                     <strong>{{ group.name }}</strong>
@@ -213,8 +229,9 @@ watch(detailTotalPages, (total) => {
                 <tr
                   v-for="item in group.items"
                   v-show="isCategoryOpen(group.name)"
-                  :key="group.name + item.name"
+                  :key="`${group.name}\u0000${item.name}`"
                   class="cashflow-tree-child"
+                  data-tree-level="2"
                 >
                   <td><span class="cashflow-branch"></span>{{ item.name }}</td>
                   <td :class="item.net >= 0 ? 'pos' : 'neg'">{{ signedMoney(item.net) }}</td>

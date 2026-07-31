@@ -585,10 +585,15 @@ onBeforeUnmount(() => {
           期间：{{ data.agingLegacy ? '历史未标日期' : (data.agingPeriod || '无匹配快照') }}
         </div>
         <div class="aging-coverage-line">
-          覆盖 {{ agingTypeComparison(type)?.matchedRows || 0 }}/{{ agingTypeComparison(type)?.totalRows || 0 }} 行
-          <span v-if="agingTypeComparison(type)?.unpricedSourceAmount">
-            · 未覆盖 {{ money(agingTypeComparison(type).unpricedSourceAmount) }}{{ unitLabel() }}
+          <span>
+            覆盖 {{ agingTypeComparison(type)?.matchedRows || 0 }}/{{ agingTypeComparison(type)?.totalRows || 0 }} 行
+            <template v-if="agingTypeComparison(type)?.unpricedSourceAmount">
+              · 未覆盖 {{ money(agingTypeComparison(type).unpricedSourceAmount) }}{{ unitLabel() }}
+            </template>
           </span>
+          <strong class="aging-total-cost">
+            总库龄成本 {{ money(agingTotal(agingForType(type))) }}{{ unitLabel() }}
+          </strong>
         </div>
         <div class="chart-shell">
           <div class="chart sm" :ref="(el) => (els[type] = el)"></div>
@@ -730,7 +735,8 @@ onBeforeUnmount(() => {
 .cost-view-switch{display:inline-flex;padding:3px;border:1px solid #dce7f5;border-radius:10px;background:#f4f8fd}
 .cost-view-switch button{border:0;border-radius:7px;background:transparent;color:#617793;padding:8px 12px;font-size:12px;font-weight:800;cursor:pointer;white-space:nowrap}
 .cost-view-switch button.active{background:#2f6fed;color:#fff;box-shadow:0 3px 9px rgba(47,111,237,.2)}
-.aging-coverage-line{min-height:18px;margin-top:7px;color:#74859f;font-size:11px}
+.aging-coverage-line{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:18px;margin-top:7px;color:#74859f;font-size:11px}
+.aging-total-cost{color:#2f5f9f;font-size:12px;font-weight:800;white-space:nowrap}
 .chart-shell{position:relative}
 .chart-empty{position:absolute;inset:18px 10px 34px;display:flex;align-items:center;justify-content:center;padding:16px;border-radius:10px;background:rgba(248,251,255,.94);color:#8b99ac;font-size:12px;text-align:center;z-index:2}
 .cost-status{display:inline-flex;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:800;white-space:nowrap}
@@ -767,6 +773,7 @@ onBeforeUnmount(() => {
   .stale-pager{align-items:flex-start;flex-direction:column}
   .stale-page-controls{justify-content:flex-start}
   .cost-warning{align-items:flex-start;flex-direction:column}
+  .aging-coverage-line{align-items:flex-start;flex-direction:column;gap:5px}
 }
 @container page-content (max-width: 560px){
   .cost-summary-grid{grid-template-columns:1fr}

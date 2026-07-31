@@ -460,6 +460,26 @@ await integrationTest('后端接口', '现金流收付恒等式', async () => {
   assert(near(body.ytd.summary.net, body.ytd.summary.income - body.ytd.summary.payment), '本年累计净额不等于累计流入减累计流出')
   assert(near(body.summary.net, body.categories.reduce((sum, row) => sum + Number(row.net || 0), 0)), '本期类别发生额汇总不等于本期净现金流')
   assert(near(body.ytd.summary.net, body.ytd.categories.reduce((sum, row) => sum + Number(row.net || 0), 0)), '累计类别发生额汇总不等于本年累计净现金流')
+  const categoryNames = new Set(body.categories.map(item => item.name))
+  assert(body.items.every(item => categoryNames.has(item.category)), '现金流量明细未正确归入现金流量大类')
+})
+
+await test('前端关键流程', '现金流量大类固定为一级目录且明细为二级目录', async () => {
+  const source = readFileSync(new URL('../frontend/src/views/CashFlow.vue', import.meta.url), 'utf8')
+  assert(source.includes('现金流量大类为一级目录，展开后查看对应现金流量明细')
+    && source.includes('data-tree-level="1"')
+    && source.includes('data-tree-level="2"')
+    && source.includes('...currentItems.map((item) => item.category')
+    && source.includes('items: (itemNamesByCategory.get(name) || []).map((itemName) =>'),
+  '现金流量大类与明细的父子层级可能被再次交换')
+})
+
+await test('前端关键流程', '各类存货库龄图展示当前口径的总库龄成本', async () => {
+  const source = readFileSync(new URL('../frontend/src/views/Inventory.vue', import.meta.url), 'utf8')
+  assert(source.includes('总库龄成本 {{ money(agingTotal(agingForType(type))) }}{{ unitLabel() }}')
+    && source.includes('class="aging-total-cost"')
+    && source.includes('.aging-coverage-line{display:flex;align-items:center;justify-content:space-between'),
+  '原材料、半成品或成品库龄图缺少与当前金额口径同步的总库龄成本')
 })
 
 await integrationTest('后端接口', '销售分析差额与趋势可勾稽且明细可导出', async () => {
@@ -683,13 +703,19 @@ await test('前端关键流程', '高显示缩放按内容区响应且数据表�
   assert(appSource.includes('<strong>经营管理驾驶舱</strong>')
     && !appSource.includes('真实案例数据')
     && !appSource.includes('<span class="top-section">{{ cur.name }}</span>')
+    && appSource.includes('const mobileNavOpen = ref(false)')
+    && appSource.includes('const mobileFiltersOpen = ref(false)')
+    && appSource.includes('class="mobile-header-btn"')
+    && appSource.includes("'mobile-open': mobileNavOpen")
     && appSource.indexOf('<header class="top top-light">') < appSource.indexOf('<div class="shell-body">')
     && styleSource.includes('.app-shell{display:grid;grid-template-rows:auto minmax(0,1fr)')
     && styleSource.includes('.shell-body{display:flex;min-height:0;overflow:hidden}')
     && styleSource.includes('font-size:clamp(17px,1.15vw,20px)')
     && styleSource.includes('.top-brand .brand-copy{transform:translateX(8px)}')
-    && styleSource.includes('font-size:15px;color:#41536c;cursor:pointer;user-select:none;letter-spacing:0;font-weight:900'),
-  '顶部品牌仍与侧栏目录混排，或真实案例数据标签尚未移除')
+    && styleSource.includes('font-size:15px;color:#41536c;cursor:pointer;user-select:none;letter-spacing:0;font-weight:900')
+    && styleSource.includes('.side.mobile-open{transform:translateX(0)}')
+    && styleSource.includes('.toolbar-shell.mobile-open{display:grid}'),
+  '顶部品牌、目录层级或手机端菜单/筛选布局缺少回归防护')
   assert(styleSource.includes('container-name:shell-content')
     && styleSource.includes('container-name:page-content')
     && styleSource.includes('@container shell-content (max-width: 980px)')

@@ -806,7 +806,7 @@ static string NormCompany(string? c) => string.IsNullOrWhiteSpace(c) || c == "al
 static string CompanyAnd(string company, string col = "公司")
     => company == "all" ? "" : $" AND \"{col}\"='{company.Replace("'", "''")}'";
 
-app.MapGet("/", () => Results.Ok(new { ok = true, service = "FinanceApi v0.8.1" }));
+app.MapGet("/", () => Results.Ok(new { ok = true, service = "FinanceApi v0.8.2" }));
 app.MapGet("/api/health", async () =>
 {
     try { using var db = Db(); await db.ExecuteScalarAsync<int>("SELECT 1"); return Results.Ok(new { db = "ok" }); }

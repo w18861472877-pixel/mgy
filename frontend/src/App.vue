@@ -604,7 +604,7 @@ function closeMobilePanelsOnDesktop() {
           </div>
         </nav>
 
-        <div class="foot foot-light">v0.8.1 · 已接 PG 5433</div>
+        <div class="foot foot-light">v0.8.2 · 已接 PG 5433</div>
       </aside>
 
       <div class="main main-light">

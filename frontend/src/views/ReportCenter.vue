@@ -287,7 +287,7 @@ onActivated(load)
       </div>
       <div v-else ref="reportPreviewEl" class="report-preview">
         <h2 style="text-align:center;font-size:20px;margin:6px 0">蘑菇云 · 经营分析报告</h2>
-        <div style="text-align:center;color:var(--mut);font-size:12px;border-bottom:1px solid var(--line);padding-bottom:12px;margin-bottom:16px">汽车外饰件代工厂 · 生成人 王经理 + AI 助手</div>
+        <div style="text-align:center;color:var(--text-muted);font-size:12px;border-bottom:1px solid var(--border-subtle);padding-bottom:12px;margin-bottom:16px">汽车外饰件代工厂 · 生成人 王经理 + AI 助手</div>
         <div v-for="(r, i) in picked" :key="r.id" class="block">
           <h4>{{ i + 1 }}. {{ r.title }}</h4>
           <div v-if="reportSlides(r).length" class="report-slide-list">
@@ -305,11 +305,11 @@ onActivated(load)
 
 <style scoped>
 .report-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.export-hint { margin-top: 4px; color: #a85a18; }
+.export-hint { margin-top: 4px; color: var(--state-attention); }
 .report-slide-list { display: flex; flex-direction: column; gap: 18px; margin-top: 10px; }
 .report-slide-entry { min-width: 0; }
-.report-slide-index { margin: 0 0 6px; color: var(--mut); font-size: 11px; text-align: right; }
-.report-slide-canvas { border: 1px solid var(--line); box-shadow: 0 6px 22px rgba(20, 28, 48, .1); }
+.report-slide-index { margin: 0 0 6px; color: var(--text-muted); font-size: 11px; text-align: right; }
+.report-slide-canvas { border: 1px solid var(--border-strong); box-shadow: 0 6px 22px rgba(0, 0, 0, .35); }
 .report-body {
   position: relative;
   contain: layout paint style;
@@ -317,25 +317,27 @@ onActivated(load)
   overflow: auto;
   font-size: 13.5px;
   line-height: 1.85;
-  color: var(--text);
+  color: var(--text-body);
 }
-.report-md :deep(h1) { font-size: 20px; margin: 6px 0 12px; }
-.report-md :deep(h2) { font-size: 17px; margin: 18px 0 9px; padding-bottom: 5px; border-bottom: 1px solid var(--line); color: var(--text); }
-.report-md :deep(h3) { font-size: 15px; margin: 14px 0 7px; color: var(--accent); }
-.report-md :deep(h4) { font-size: 14px; margin: 12px 0 6px; }
-.report-md :deep(p) { margin: 8px 0; }
-.report-md :deep(ul), .report-md :deep(ol) { margin: 8px 0 8px 22px; }
+.report-md :deep(h1) { font-size: 20px; margin: 6px 0 12px; color: var(--text-strong); }
+.report-md :deep(h2) { font-size: 17px; margin: 18px 0 9px; padding-bottom: 5px; border-bottom: 1px solid var(--border-subtle); color: var(--text-strong); }
+.report-md :deep(h3) { font-size: 15px; margin: 14px 0 7px; color: var(--accent-finance); }
+.report-md :deep(h4) { font-size: 14px; margin: 12px 0 6px; color: var(--text-strong); }
+.report-md :deep(p) { margin: 8px 0; color: var(--text-body); }
+.report-md :deep(ul), .report-md :deep(ol) { margin: 8px 0 8px 22px; color: var(--text-body); }
 .report-md :deep(li) { margin: 3px 0; }
-.report-md :deep(strong) { color: #16203a; }
-.report-md :deep(code) { background: #f1f4f9; border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; font-size: 12px; font-family: Consolas, Menlo, monospace; }
-.report-md :deep(pre) { background: #1b2538; color: #e6ecf7; border-radius: 9px; padding: 13px 15px; overflow: auto; margin: 10px 0; }
+.report-md :deep(strong) { color: var(--text-strong); font-weight: 700; }
+.report-md :deep(em) { color: var(--text-body); font-style: italic; }
+.report-md :deep(code) { background: var(--surface-raised); border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5px; font-size: 12px; font-family: Consolas, Menlo, monospace; color: var(--accent-finance); }
+.report-md :deep(pre) { background: #1b2538; color: #e6ecf7; border: 1px solid var(--border-subtle); border-radius: 9px; padding: 13px 15px; overflow: auto; margin: 10px 0; }
 .report-md :deep(pre code) { background: none; border: none; color: inherit; padding: 0; }
-.report-md :deep(blockquote) { border-left: 3px solid var(--accent); background: #f7f9fc; padding: 8px 14px; margin: 10px 0; color: var(--mut); border-radius: 0 8px 8px 0; }
-.report-md :deep(hr) { border: none; border-top: 1px solid var(--line); margin: 16px 0; }
+.report-md :deep(blockquote) { border-left: 3px solid var(--accent-finance); background: var(--surface-raised); padding: 8px 14px; margin: 10px 0; color: var(--text-muted); border-radius: 0 8px 8px 0; }
+.report-md :deep(hr) { border: none; border-top: 1px solid var(--border-subtle); margin: 16px 0; }
 .report-md :deep(.md-tbl) { width: 100%; border-collapse: collapse; font-size: 12.5px; margin: 12px 0; }
-.report-md :deep(.md-tbl th), .report-md :deep(.md-tbl td) { border: 1px solid var(--line); padding: 7px 10px; text-align: left; }
-.report-md :deep(.md-tbl thead th) { background: #f7f9fc; color: var(--mut); font-weight: 600; }
-.report-md :deep(.md-tbl tbody tr:nth-child(even)) { background: #fafbfd; }
-.report-md :deep(a) { color: var(--accent); }
-.rc-notice { margin: 8px 0 12px; padding: 9px 12px; border: 1px solid #d8e8ff; background: #f1f7ff; color: var(--accent); border-radius: 10px; font-size: 12px; }
+.report-md :deep(.md-tbl th), .report-md :deep(.md-tbl td) { border: 1px solid var(--border-subtle); padding: 7px 10px; text-align: left; color: var(--text-body); }
+.report-md :deep(.md-tbl thead th) { background: var(--surface-raised); color: var(--text-muted); font-weight: 600; }
+.report-md :deep(.md-tbl tbody tr:nth-child(even)) { background: var(--surface-hover); }
+.report-md :deep(.md-tbl tbody tr:hover) { background: var(--surface-raised); }
+.report-md :deep(a) { color: var(--accent-finance); }
+.rc-notice { margin: 8px 0 12px; padding: 9px 12px; border: 1px solid var(--accent-finance); background: var(--accent-finance-soft); color: var(--text-strong); border-radius: 10px; font-size: 12px; }
 </style>

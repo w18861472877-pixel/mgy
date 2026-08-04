@@ -135,7 +135,7 @@ onMounted(load)
         <span v-for="m in MODS" :key="m[0]" class="tag" :class="has(form, m[0]) ? 'g' : 'm'" style="cursor:pointer" @click="toggleMod(m[0])">{{ m[1] }}</span>
       </div>
     </div>
-    <div v-if="scopeWarnings.length" style="margin:10px 0;padding:10px 12px;border:1px solid #efd89e;background:#fffaee;border-radius:8px;color:#855f12;font-size:12px;line-height:1.7">
+    <div v-if="scopeWarnings.length" style="margin:10px 0;padding:10px 12px;border:1px solid var(--state-attention);background:var(--state-attention-soft);border-radius:8px;color:var(--state-attention);font-size:12px;line-height:1.7">
       <b>权限与数据范围存在冲突</b>
       <div v-for="warning in scopeWarnings" :key="warning">• {{ warning }}</div>
     </div>
@@ -159,7 +159,7 @@ onMounted(load)
 </template>
 
 <style scoped>
-.detail-access-toggle{border:1px solid #d6deea;background:#f5f7fb;color:#6f7e92;border-radius:999px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer}
-.detail-access-toggle.on{border-color:#99d4b7;background:#edf9f2;color:#168057}
+.detail-access-toggle{border:1px solid var(--border-subtle);background:var(--surface-raised);color:var(--text-muted);border-radius:999px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer}
+.detail-access-toggle.on{border-color:var(--state-positive);background:var(--state-positive-soft);color:var(--state-positive)}
 .detail-access-toggle:disabled{opacity:.55;cursor:wait}
 </style>

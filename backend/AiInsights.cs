@@ -215,24 +215,24 @@ public sealed class AiInsightService
         if (canScanGlobalOnlyData || canScanSiteOutsourcing)
         {
             var outsourcing = await db.QueryAsync<OutsourcingRow>(new CommandDefinition($@"
-            SELECT COALESCE(NULLIF(""供应商简称"",''),NULLIF(""委外供应商"",''),'未分类') AS Supplier,
-                   COALESCE(SUM(ABS(""验收/退货数量"")),0)::float8 AS ReceiptQty,
-                   COALESCE(SUM(""报废数量""),0)::float8 AS ScrapQty,
-                   COALESCE(SUM(""扣款金额""),0)::float8 AS Deduct
-            FROM fact_outsourcing_receipt
-            WHERE {PeriodFilter("验收/退货日")}
-              AND (@sitePrefix IS NULL OR ""仓库名称"" LIKE @sitePrefix)
-            GROUP BY COALESCE(NULLIF(""供应商简称"",''),NULLIF(""委外供应商"",''),'未分类')
-            HAVING COALESCE(SUM(ABS(""验收/退货数量"")),0) > 0
-            ORDER BY COALESCE(SUM(""报废数量""),0)/NULLIF(COALESCE(SUM(ABS(""验收/退货数量"")),0),0) DESC
+            SELECT COALESCE(NULLIF(o.""供应商简称"",''),NULLIF(o.""委外供应商"",''),'未分类') AS Supplier,
+                   COALESCE(SUM(ABS(o.receipt_qty)),0)::float8 AS ReceiptQty,
+                   COALESCE(SUM(o.""报废数量""),0)::float8 AS ScrapQty,
+                   COALESCE(SUM(COALESCE(o.""报废数量"",0)*COALESCE(o.scrap_unit_cost,0)),0)::float8 AS ShouldDeduct
+            FROM vw_outsourcing_payment_base o
+            WHERE {PeriodFilter("验收/退货日", "o")}
+              AND (@sitePrefix IS NULL OR o.""仓库名称"" LIKE @sitePrefix)
+            GROUP BY COALESCE(NULLIF(o.""供应商简称"",''),NULLIF(o.""委外供应商"",''),'未分类')
+            HAVING COALESCE(SUM(ABS(o.receipt_qty)),0) > 0
+            ORDER BY COALESCE(SUM(o.""报废数量""),0)/NULLIF(COALESCE(SUM(ABS(o.receipt_qty)),0),0) DESC
             LIMIT 5", args, cancellationToken: cancellationToken));
             foreach (var row in outsourcing.Where(x => Margin(x.ScrapQty, x.ReceiptQty) > .005).Take(3))
             {
                 var rate = Margin(row.ScrapQty, row.ReceiptQty);
                 candidates.Add(Build("outsourcing", "委外", rate >= .02 ? "high" : "medium", 60 + Math.Min(25, rate * 500),
-                    $"{row.Supplier} 委外报废率偏高", $"验收数量 {row.ReceiptQty:N0}，报废 {row.ScrapQty:N0}，报废率 {Pct(rate)}，已记录扣款 {Wan(row.Deduct)}。",
-                    Pct(rate), ["fact_outsourcing_receipt.供应商简称/验收退货数量/报废数量/扣款金额/仓库名称"],
-                    "委外报废率 = 报废数量 ÷ 验收/退货数量绝对值；扣款取单据扣款金额合计",
+                    $"{row.Supplier} 委外报废率偏高", $"验收数量 {row.ReceiptQty:N0}，报废 {row.ScrapQty:N0}，报废率 {Pct(rate)}，按半成品成本测算应扣供应商货款 {Wan(row.ShouldDeduct)}；该金额不代表已扣或已追回。",
+                    Pct(rate), ["fact_outsourcing_receipt.供应商简称/验收退货数量/报废数量/品号/仓库名称", "fact_semi_finished_cost.元件品号/合计"],
+                    "委外报废率 = 报废数量 ÷ 验收/退货数量绝对值；应扣供应商货款 = 报废数量 × 半成品单位成本。该金额是应扣测算额，实际扣款/追回完成额未在本指标中提供，不得据此计算追偿率或评价追偿力度",
                     "outsourcing-payment", "查看委外付款明细",
                     new Dictionary<string, string> { ["supplier"] = row.Supplier, ["period"] = period }));
             }
@@ -359,7 +359,13 @@ public sealed class AiInsightService
     static string PeriodFilter(string column, string? alias = null)
     {
         var name = (alias == null ? "" : alias + ".") + $"\"{column}\"";
-        return $"(@period='all' OR EXISTS (SELECT 1 FROM unnest(string_to_array(@period, ',')) AS selected(value) WHERE (selected.value ~ '^\\d{{4}}$' AND substring({name},1,4)=selected.value) OR (selected.value ~ '^\\d{{4}}-\\d{{2}}$' AND substring({name},1,7)=selected.value)))";
+        var month = $@"CASE
+            WHEN {name} ~ '^\d{{6}}$' THEN substring({name},1,4)||'-'||substring({name},5,2)
+            WHEN {name} ~ '^\d{{4}}-\d{{1,2}}([ T-].*)?$'
+                THEN substring({name},1,4)||'-'||lpad(substring({name} from '^\d{{4}}-(\d{{1,2}})'),2,'0')
+            ELSE substring({name},1,7)
+        END";
+        return $"(@period='all' OR EXISTS (SELECT 1 FROM unnest(string_to_array(@period, ',')) AS selected(value) WHERE (selected.value ~ '^\\d{{4}}$' AND substring({name},1,4)=selected.value) OR (selected.value ~ '^\\d{{4}}-\\d{{2}}$' AND {month}=selected.value)))";
     }
     static string CompanyFilter() => "(@company='all' OR \"公司\"=@company)";
     static string NormalizePeriod(string? value)
@@ -384,7 +390,7 @@ public sealed class AiInsightService
     sealed record StaleItemRow(string Sku, string Name, string Warehouse, double Stale);
     sealed record SkuRow(string Sku, double Revenue, double DirectCost, double OperatingProfit);
     sealed record ProductionVarianceRow(string Sku, double Actual, double Standard);
-    sealed record OutsourcingRow(string Supplier, double ReceiptQty, double ScrapQty, double Deduct);
+    sealed record OutsourcingRow(string Supplier, double ReceiptQty, double ScrapQty, double ShouldDeduct);
 }
 
 public static class AiInsightEndpoints

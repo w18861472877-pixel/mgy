@@ -12,6 +12,45 @@ const efficiencyEl = ref(null)
 const trendEl = ref(null)
 let valueChart, costChart, efficiencyChart, trendChart
 
+function cssVar(name) {
+  if (typeof window === 'undefined') return ''
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+}
+
+function readThemeTokens() {
+  const isLight = document.documentElement.dataset.theme === 'light'
+  if (isLight) {
+    return {
+      lineSubtle: '#cfd6cd',
+      lineFaint: '#dde2da',
+      textBody: '#3a4641',
+      textMuted: '#5e6a64',
+      finishedBar: '#3a6f8a',
+      semiBar: '#4a8a6f',
+      materialBar: '#3a6f8a',
+      outsourceBar: '#c47a3c',
+      packagingBar: '#7a5b8c',
+      attendanceBar: '#9aa9bc',
+      finishedArea: 'rgba(58,111,138,.12)',
+      semiArea: 'rgba(74,138,111,.10)'
+    }
+  }
+  return {
+    lineSubtle: '#2a3331',
+    lineFaint: '#232b29',
+    textBody: '#d8d4ca',
+    textMuted: '#8b938c',
+    finishedBar: '#82a7b8',
+    semiBar: '#76b39d',
+    materialBar: '#82a7b8',
+    outsourceBar: '#d6a05b',
+    packagingBar: '#b08fbf',
+    attendanceBar: '#7a857d',
+    finishedArea: 'rgba(130,167,184,.18)',
+    semiArea: 'rgba(118,179,157,.16)'
+  }
+}
+
 const money = value => fmtMoney(value, props.unit)
 const unitLabel = () => moneyUnit(props.unit)
 const chartValue = value => +(Number(value || 0) / moneyScale(props.unit)).toFixed(props.unit === 'yuan' ? 0 : 2)
@@ -80,36 +119,42 @@ function exportUnmatchedStandardHours() {
 
 function render() {
   if (!d.value || !valueEl.value || !costEl.value) return
+  const themeTokens = readThemeTokens()
+  const axisLine = themeTokens.lineSubtle
+  const splitLine = themeTokens.lineFaint
+  const labelMuted = themeTokens.textMuted
+  const labelBody = themeTokens.textBody
+  const legendText = themeTokens.textMuted
   const names = ['成品生产入库', '半成品生产入库']
   valueChart = valueChart || echarts.init(valueEl.value)
   valueChart.setOption({
     tooltip: { trigger: 'axis', valueFormatter: value => `${fmtNum(value, props.unit === 'yuan' ? 0 : 2)}${unitLabel()}` },
     grid: { left: 32, right: 24, top: 28, bottom: 30, containLabel: true },
-    xAxis: { type: 'category', data: names, axisTick: { show: false }, axisLine: { lineStyle: { color: '#dce7f6' } }, axisLabel: { color: '#53657e', fontWeight: 600 } },
-    yAxis: { type: 'value', name: unitLabel(), splitLine: { lineStyle: { color: '#edf3fb' } }, axisLabel: { color: '#8291a8' } },
+    xAxis: { type: 'category', data: names, axisTick: { show: false }, axisLine: { lineStyle: { color: axisLine } }, axisLabel: { color: labelBody, fontWeight: 600 } },
+    yAxis: { type: 'value', name: unitLabel(), splitLine: { lineStyle: { color: splitLine } }, axisLabel: { color: labelMuted } },
     series: [{
       name: '生产入库产值', type: 'bar', barWidth: 54,
       data: [
-        { value: chartValue(finished.value.outputValue), itemStyle: { color: '#2f6fed', borderRadius: [9, 9, 0, 0] } },
-        { value: chartValue(semi.value.outputValue), itemStyle: { color: '#24a995', borderRadius: [9, 9, 0, 0] } }
+        { value: chartValue(finished.value.outputValue), itemStyle: { color: themeTokens.finishedBar, borderRadius: [9, 9, 0, 0] } },
+        { value: chartValue(semi.value.outputValue), itemStyle: { color: themeTokens.semiBar, borderRadius: [9, 9, 0, 0] } }
       ],
-      label: { show: true, position: 'top', color: '#23344f', fontWeight: 700, formatter: p => `${fmtNum(p.value, props.unit === 'yuan' ? 0 : 1)}${unitLabel()}` }
+      label: { show: true, position: 'top', color: labelBody, fontWeight: 700, formatter: p => `${fmtNum(p.value, props.unit === 'yuan' ? 0 : 1)}${unitLabel()}` }
     }]
   }, true)
 
   costChart = costChart || echarts.init(costEl.value)
   const series = [
-    ['直接材料', '#2f6fed', [finished.value.directMaterial, semi.value.directMaterial]],
-    ['委外加工', '#ffad4d', [finished.value.outsourcing, 0]],
-    ['包装人工', '#866ef2', [finished.value.packagingLabor, 0]],
-    ['机加人工', '#24a995', [0, semi.value.machiningLabor]]
+    ['直接材料', themeTokens.materialBar, [finished.value.directMaterial, semi.value.directMaterial]],
+    ['委外加工', themeTokens.outsourceBar, [finished.value.outsourcing, 0]],
+    ['包装人工', themeTokens.packagingBar, [finished.value.packagingLabor, 0]],
+    ['机加人工', themeTokens.semiBar, [0, semi.value.machiningLabor]]
   ]
   costChart.setOption({
     tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, valueFormatter: value => `${fmtNum(value, props.unit === 'yuan' ? 0 : 2)}${unitLabel()}` },
-    legend: { bottom: 0, itemWidth: 10, itemHeight: 10, textStyle: { color: '#60728c' } },
+    legend: { bottom: 0, itemWidth: 10, itemHeight: 10, textStyle: { color: legendText } },
     grid: { left: 34, right: 24, top: 20, bottom: 50, containLabel: true },
-    xAxis: { type: 'category', data: names, axisTick: { show: false }, axisLine: { lineStyle: { color: '#dce7f6' } }, axisLabel: { color: '#53657e', fontWeight: 600 } },
-    yAxis: { type: 'value', name: unitLabel(), splitLine: { lineStyle: { color: '#edf3fb' } }, axisLabel: { color: '#8291a8' } },
+    xAxis: { type: 'category', data: names, axisTick: { show: false }, axisLine: { lineStyle: { color: axisLine } }, axisLabel: { color: labelBody, fontWeight: 600 } },
+    yAxis: { type: 'value', name: unitLabel(), splitLine: { lineStyle: { color: splitLine } }, axisLabel: { color: labelMuted } },
     series: series.map(([name, color, values]) => ({
       name, type: 'bar', stack: 'cost', barWidth: 54,
       data: values.map(chartValue), itemStyle: { color }, emphasis: { focus: 'series' }
@@ -138,31 +183,31 @@ function render() {
           return `${row?.ym || '所选期间'}<br/>标准应耗工时：${fmtNum(row?.standardHours, 1)} h<br/>机加作业工时：${fmtNum(row?.productionHours ?? row?.attendanceHours, 1)} h<br/>实际出勤总工时：${fmtNum(row?.attendanceHours, 1)} h<br/>生产效率：${rate}`
         }
       },
-      legend: { bottom: 0, itemWidth: 10, itemHeight: 10, textStyle: { color: '#60728c' } },
+      legend: { bottom: 0, itemWidth: 10, itemHeight: 10, textStyle: { color: legendText } },
       grid: { left: 28, right: 16, top: 16, bottom: 46, containLabel: true },
       xAxis: {
         type: 'category', data: efficiencyRows.map(row => row.ym), axisTick: { show: false },
-        axisLine: { lineStyle: { color: '#dce7f6' } }, axisLabel: { color: '#60728c' }
+        axisLine: { lineStyle: { color: axisLine } }, axisLabel: { color: labelBody }
       },
-      yAxis: { type: 'value', name: '小时', splitLine: { lineStyle: { color: '#edf3fb' } }, axisLabel: { color: '#8291a8' } },
+      yAxis: { type: 'value', name: '小时', splitLine: { lineStyle: { color: splitLine } }, axisLabel: { color: labelMuted } },
       series: [
         {
           name: '标准应耗工时', type: 'bar', barMaxWidth: 34,
           data: efficiencyRows.map(row => Number(row.standardHours || 0)),
-          itemStyle: { color: '#24a995', borderRadius: [7, 7, 0, 0] },
-          label: { show: efficiencyRows.length <= 4, position: 'top', color: '#37516f', formatter: p => fmtNum(p.value, 1) }
+          itemStyle: { color: themeTokens.semiBar, borderRadius: [7, 7, 0, 0] },
+          label: { show: efficiencyRows.length <= 4, position: 'top', color: labelBody, formatter: p => fmtNum(p.value, 1) }
         },
         {
           name: allocation.value.applied ? '机加作业工时' : '实际出勤总工时', type: 'bar', barMaxWidth: 34,
           data: efficiencyRows.map(row => Number(row.productionHours ?? row.attendanceHours ?? 0)),
-          itemStyle: { color: '#2f6fed', borderRadius: [7, 7, 0, 0] },
-          label: { show: efficiencyRows.length <= 4, position: 'top', color: '#37516f', formatter: p => fmtNum(p.value, 1) }
+          itemStyle: { color: themeTokens.finishedBar, borderRadius: [7, 7, 0, 0] },
+          label: { show: efficiencyRows.length <= 4, position: 'top', color: labelBody, formatter: p => fmtNum(p.value, 1) }
         },
         ...(allocation.value.applied ? [{
           name: '实际出勤总工时', type: 'bar', barMaxWidth: 34,
           data: efficiencyRows.map(row => Number(row.attendanceHours || 0)),
-          itemStyle: { color: '#9aa9bc', borderRadius: [7, 7, 0, 0] },
-          label: { show: efficiencyRows.length <= 4, position: 'top', color: '#667992', formatter: p => fmtNum(p.value, 1) }
+          itemStyle: { color: themeTokens.attendanceBar, borderRadius: [7, 7, 0, 0] },
+          label: { show: efficiencyRows.length <= 4, position: 'top', color: labelMuted, formatter: p => fmtNum(p.value, 1) }
         }] : [])
       ]
     }, true)
@@ -172,13 +217,13 @@ function render() {
     trendChart = trendChart || echarts.init(trendEl.value)
     trendChart.setOption({
       tooltip: { trigger: 'axis', valueFormatter: value => `${fmtNum(value, props.unit === 'yuan' ? 0 : 2)}${unitLabel()}` },
-      legend: { bottom: 0, textStyle: { color: '#60728c' } },
+      legend: { bottom: 0, textStyle: { color: legendText } },
       grid: { left: 34, right: 24, top: 22, bottom: 48, containLabel: true },
-      xAxis: { type: 'category', boundaryGap: false, data: d.value.trend.map(x => x.ym), axisLine: { lineStyle: { color: '#dce7f6' } } },
-      yAxis: { type: 'value', name: unitLabel(), splitLine: { lineStyle: { color: '#edf3fb' } } },
+      xAxis: { type: 'category', boundaryGap: false, data: d.value.trend.map(x => x.ym), axisLine: { lineStyle: { color: axisLine } } },
+      yAxis: { type: 'value', name: unitLabel(), splitLine: { lineStyle: { color: splitLine } } },
       series: [
-        { name: '成品入库产值', type: 'line', smooth: true, symbolSize: 7, data: d.value.trend.map(x => chartValue(x.finishedOutputValue)), lineStyle: { width: 3, color: '#2f6fed' }, itemStyle: { color: '#2f6fed' }, areaStyle: { color: 'rgba(47,111,237,.08)' } },
-        { name: '半成品入库产值', type: 'line', smooth: true, symbolSize: 7, data: d.value.trend.map(x => chartValue(x.semiOutputValue)), lineStyle: { width: 3, color: '#24a995' }, itemStyle: { color: '#24a995' }, areaStyle: { color: 'rgba(36,169,149,.06)' } }
+        { name: '成品入库产值', type: 'line', smooth: true, symbolSize: 7, data: d.value.trend.map(x => chartValue(x.finishedOutputValue)), lineStyle: { width: 3, color: themeTokens.finishedBar }, itemStyle: { color: themeTokens.finishedBar }, areaStyle: { color: themeTokens.finishedArea } },
+        { name: '半成品入库产值', type: 'line', smooth: true, symbolSize: 7, data: d.value.trend.map(x => chartValue(x.semiOutputValue)), lineStyle: { width: 3, color: themeTokens.semiBar }, itemStyle: { color: themeTokens.semiBar }, areaStyle: { color: themeTokens.semiArea } }
       ]
     }, true)
   }
@@ -202,14 +247,23 @@ async function load() {
   }
 }
 
-onMounted(() => { window.addEventListener('resize', onResize); load() })
+onMounted(() => {
+  window.addEventListener('resize', onResize)
+  window.addEventListener('theme-change', onThemeChange)
+  load()
+})
 onActivated(() => {
   window.addEventListener('resize', onResize)
+  window.addEventListener('theme-change', onThemeChange)
   nextTick(onResize)
 })
-onDeactivated(() => window.removeEventListener('resize', onResize))
+onDeactivated(() => {
+  window.removeEventListener('resize', onResize)
+  window.removeEventListener('theme-change', onThemeChange)
+})
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
+  window.removeEventListener('theme-change', onThemeChange)
   valueChart?.dispose()
   costChart?.dispose()
   efficiencyChart?.dispose()
@@ -217,6 +271,10 @@ onBeforeUnmount(() => {
 })
 watch(() => props.period, load)
 watch(() => props.unit, () => nextTick(render))
+
+function onThemeChange() {
+  nextTick(render)
+}
 </script>
 
 <template>
@@ -354,49 +412,49 @@ watch(() => props.unit, () => nextTick(render))
 
 <style scoped>
 .production-title{margin-bottom:16px}
-.production-title h2{font-size:28px;line-height:1.1;margin-bottom:6px}
+.production-title h2{font-size:28px;line-height:1.1;margin-bottom:6px;color:var(--text)}
 .production-title p{font-size:13px;color:var(--mut)}
 .production-grid{display:grid;grid-template-columns:1.12fr .88fr;gap:16px;margin-bottom:16px}
-.production-block{position:relative;overflow:hidden;border:1px solid #dce8f7;border-radius:22px;padding:22px;background:linear-gradient(145deg,#fff 0%,#f7faff 100%);box-shadow:0 14px 30px rgba(47,111,237,.07)}
-.production-block::after{content:"";position:absolute;width:180px;height:180px;border-radius:50%;right:-70px;top:-90px;background:rgba(47,111,237,.07)}
-.semi-block{background:linear-gradient(145deg,#fff 0%,#f4fcfa 100%);border-color:#d7eee9}
-.semi-block::after{background:rgba(36,169,149,.08)}
+.production-block{position:relative;overflow:hidden;border:1px solid var(--border-subtle);border-radius:22px;padding:22px;background:linear-gradient(145deg,var(--surface-panel) 0%,var(--surface-raised) 100%);box-shadow:var(--shadow-panel)}
+.production-block::after{content:"";position:absolute;width:180px;height:180px;border-radius:50%;right:-70px;top:-90px;background:var(--accent-finance-soft);opacity:.55}
+.finished-block::after{background:var(--state-info-soft);opacity:.7}
+.semi-block::after{background:var(--state-positive-soft);opacity:.6}
 .block-head{position:relative;z-index:1;display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
-.eyebrow{font-size:10px;font-weight:800;letter-spacing:.12em;color:#7790b5}
-.block-head h2{font-size:21px;color:#172b49;margin:4px 0 0}
-.quantity{border:1px solid #dce8f7;background:rgba(255,255,255,.78);border-radius:999px;padding:8px 12px;font-size:12px;color:#6f8099;white-space:nowrap}
-.quantity strong{color:#213653;margin-left:5px;font-size:14px}
-.output-value{position:relative;z-index:1;margin:24px 0 20px;display:flex;align-items:flex-end;justify-content:space-between;gap:12px;padding-bottom:17px;border-bottom:1px solid #e3ebf6}
-.output-value>span{font-size:13px;color:#61748e;font-weight:700}
-.output-value>strong{font-size:34px;line-height:1;color:#142b50;letter-spacing:-.035em}
-.semi-block .output-value>strong{color:#126f64}
-.output-value small,.cost-metrics small{font-size:12px;color:#7e8da3;margin-left:4px;font-weight:600}
+.eyebrow{font-size:10px;font-weight:800;letter-spacing:.12em;color:var(--text-faint)}
+.block-head h2{font-size:21px;color:var(--text);margin:4px 0 0}
+.quantity{border:1px solid var(--border-subtle);background:var(--surface-raised);border-radius:999px;padding:8px 12px;font-size:12px;color:var(--text-muted);white-space:nowrap}
+.quantity strong{color:var(--text);margin-left:5px;font-size:14px}
+.output-value{position:relative;z-index:1;margin:24px 0 20px;display:flex;align-items:flex-end;justify-content:space-between;gap:12px;padding-bottom:17px;border-bottom:1px solid var(--border-subtle)}
+.output-value>span{font-size:13px;color:var(--text-muted);font-weight:700}
+.output-value>strong{font-size:34px;line-height:1;color:var(--text);letter-spacing:-.035em}
+.semi-block .output-value>strong{color:var(--state-positive)}
+.output-value small,.cost-metrics small{font-size:12px;color:var(--text-muted);margin-left:4px;font-weight:600}
 .cost-metrics{position:relative;z-index:1;display:grid;gap:10px}
 .cost-metrics.three{grid-template-columns:repeat(3,1fr)}
 .cost-metrics.two{grid-template-columns:repeat(2,1fr)}
-.cost-metrics>div{min-width:0;background:rgba(255,255,255,.72);border:1px solid #e4edf8;border-radius:14px;padding:13px}
-.cost-metrics span{display:flex;align-items:center;font-size:12px;color:#667992;font-weight:700}
-.cost-metrics b{display:block;margin:9px 0 5px;font-size:19px;color:#203653;white-space:nowrap}
-.cost-metrics em{display:block;font-style:normal;font-size:11px;color:#8a99ad}
-.match-note{position:relative;z-index:1;margin-top:10px;text-align:right;font-size:11px;color:#7d8da4}
-.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px}.material{background:#2f6fed}.outsourcing{background:#ffad4d}.packaging{background:#866ef2}.machining{background:#24a995}
-.efficiency-card{display:grid;grid-template-columns:230px minmax(360px,.9fr) minmax(420px,1.15fr);gap:22px;align-items:stretch;margin-bottom:16px;padding:20px 22px;border-color:#d7e8e5;background:linear-gradient(135deg,#fff 0%,#f8fcfb 100%)}
-.efficiency-copy{padding:4px 18px 4px 2px;border-right:1px solid #e1ecea}
-.efficiency-copy h3{margin:5px 0 14px;font-size:20px;color:#17314d}
-.efficiency-rate{display:flex;align-items:flex-end;gap:8px}.efficiency-rate strong{font-size:38px;line-height:1;color:#157d70;letter-spacing:-.04em}.efficiency-rate span{padding-bottom:4px;font-size:11px;color:#75869d}
-.efficiency-rate.missing strong{color:#91a0b3}.efficiency-rate.watch strong{color:#de8d24}.efficiency-rate.bad strong{color:#e75066}
-.efficiency-status{display:inline-flex;margin-top:12px;padding:5px 9px;border-radius:999px;background:#e9f8f4;color:#168071;font-size:11px;font-weight:800}.efficiency-status.missing{background:#f0f3f7;color:#78879a}.efficiency-status.watch{background:#fff4df;color:#c67b19}.efficiency-status.bad{background:#fff0f2;color:#dc4359}
-.efficiency-copy p{margin:12px 0 0;color:#7a8ca3;font-size:11px;line-height:1.55}
+.cost-metrics>div{min-width:0;background:var(--surface-raised);border:1px solid var(--border-subtle);border-radius:14px;padding:13px}
+.cost-metrics span{display:flex;align-items:center;font-size:12px;color:var(--text-muted);font-weight:700}
+.cost-metrics b{display:block;margin:9px 0 5px;font-size:19px;color:var(--text);white-space:nowrap}
+.cost-metrics em{display:block;font-style:normal;font-size:11px;color:var(--text-faint)}
+.match-note{position:relative;z-index:1;margin-top:10px;text-align:right;font-size:11px;color:var(--text-muted)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px}.material{background:var(--state-info)}.outsourcing{background:var(--state-attention)}.packaging{background:var(--state-info)}.machining{background:var(--state-positive)}
+.efficiency-card{display:grid;grid-template-columns:230px minmax(360px,.9fr) minmax(420px,1.15fr);gap:22px;align-items:stretch;margin-bottom:16px;padding:20px 22px;border:1px solid var(--border-subtle);background:var(--surface-panel);box-shadow:var(--shadow-panel)}
+.efficiency-copy{padding:4px 18px 4px 2px;border-right:1px solid var(--border-subtle)}
+.efficiency-copy h3{margin:5px 0 14px;font-size:20px;color:var(--text)}
+.efficiency-rate{display:flex;align-items:flex-end;gap:8px}.efficiency-rate strong{font-size:38px;line-height:1;color:var(--state-positive);letter-spacing:-.04em}.efficiency-rate span{padding-bottom:4px;font-size:11px;color:var(--text-muted)}
+.efficiency-rate.missing strong{color:var(--text-faint)}.efficiency-rate.watch strong{color:var(--state-attention)}.efficiency-rate.bad strong{color:var(--state-negative)}
+.efficiency-status{display:inline-flex;margin-top:12px;padding:5px 9px;border-radius:999px;background:var(--state-positive-soft);color:var(--state-positive);font-size:11px;font-weight:800}.efficiency-status.missing{background:var(--surface-raised);color:var(--text-muted)}.efficiency-status.watch{background:var(--state-attention-soft);color:var(--state-attention)}.efficiency-status.bad{background:var(--state-negative-soft);color:var(--state-negative)}
+.efficiency-copy p{margin:12px 0 0;color:var(--text-muted);font-size:11px;line-height:1.55}
 .efficiency-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-content:center}
-.efficiency-facts>div{border:1px solid #e2eceb;border-radius:14px;background:rgba(255,255,255,.82);padding:13px 14px}.efficiency-facts span{font-size:12px;color:#6e8097;font-weight:700}.efficiency-facts b{display:block;margin:7px 0 5px;color:#1b3552;font-size:22px;white-space:nowrap}.efficiency-facts b.positive{color:#157d70}.efficiency-facts b.negative{color:#e75066}.efficiency-facts small{margin-left:4px;color:#8090a3;font-size:11px}.efficiency-facts em{display:block;color:#8a99aa;font-size:10px;font-style:normal;line-height:1.35}
+.efficiency-facts>div{border:1px solid var(--border-subtle);border-radius:14px;background:var(--surface-raised);padding:13px 14px}.efficiency-facts span{font-size:12px;color:var(--text-muted);font-weight:700}.efficiency-facts b{display:block;margin:7px 0 5px;color:var(--text);font-size:22px;white-space:nowrap}.efficiency-facts b.positive{color:var(--state-positive)}.efficiency-facts b.negative{color:var(--state-negative)}.efficiency-facts small{margin-left:4px;color:var(--text-muted);font-size:11px}.efficiency-facts em{display:block;color:var(--text-faint);font-size:10px;font-style:normal;line-height:1.35}
 .standard-match-head{display:flex;align-items:center;justify-content:space-between;gap:8px}.standard-match-head .btn{flex:0 0 auto;padding:5px 8px;font-size:10px}
-.efficiency-visual{min-width:0}.efficiency-chart-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:2px 4px 0}.efficiency-chart-head b{color:#425975;font-size:12px}.efficiency-chart-head span{color:#e75066;font-size:10px}.efficiency-chart{height:225px}
-.allocation-card{margin-bottom:16px;padding:20px 22px}.allocation-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:14px}.allocation-head h3{margin:4px 0 0;color:#17314d;font-size:19px}.allocation-state{padding:6px 11px;border-radius:999px;font-size:11px;font-weight:800}.allocation-state.ok{background:#e9f8f4;color:#168071}.allocation-state.warn{background:#fff4df;color:#c67b19}.allocation-metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}.allocation-metrics>div{border:1px solid #e2eaf5;border-radius:13px;padding:12px 13px;background:#fbfdff}.allocation-metrics span{font-size:11px;color:#6e8097;font-weight:700}.allocation-metrics b{display:block;margin-top:7px;color:#1b3552;font-size:19px}.allocation-metrics b.positive{color:#157d70}.allocation-metrics b.negative{color:#e75066}.allocation-metrics small{margin-left:3px;color:#8090a3;font-size:10px}.allocation-metrics em{display:block;margin-top:4px;color:#8a99aa;font-size:10px;font-style:normal}.allocation-breakdown{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}.allocation-breakdown span{padding:6px 9px;border-radius:9px;background:#f2f6fb;color:#71829a;font-size:10px}.allocation-breakdown b{margin-right:5px;color:#435a76}
-.packaging-allocation-summary{position:relative;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:14px;padding:14px;border:1px solid #e3dcfa;border-radius:14px;background:#faf8ff}.packaging-allocation-summary>div{padding:4px 8px}.packaging-allocation-summary span{font-size:11px;color:#756a96;font-weight:700}.packaging-allocation-summary b{display:block;margin-top:7px;color:#59488c;font-size:18px}.packaging-allocation-summary b.positive{color:#157d70}.packaging-allocation-summary b.negative{color:#e75066}.packaging-allocation-summary small{margin-left:3px;color:#8b82a5;font-size:10px}.packaging-allocation-summary>em{grid-column:1/-1;font-style:normal;color:#80769c;font-size:10px}.packaging-breakdown span{background:#f7f3ff}
+.efficiency-visual{min-width:0}.efficiency-chart-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:2px 4px 0}.efficiency-chart-head b{color:var(--text-muted);font-size:12px}.efficiency-chart-head span{color:var(--state-negative);font-size:10px}.efficiency-chart{height:225px}
+.allocation-card{margin-bottom:16px;padding:20px 22px;border:1px solid var(--border-subtle);background:var(--surface-panel);box-shadow:var(--shadow-panel)}.allocation-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:14px}.allocation-head h3{margin:4px 0 0;color:var(--text);font-size:19px}.allocation-state{padding:6px 11px;border-radius:999px;font-size:11px;font-weight:800}.allocation-state.ok{background:var(--state-positive-soft);color:var(--state-positive)}.allocation-state.warn{background:var(--state-attention-soft);color:var(--state-attention)}.allocation-metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}.allocation-metrics>div{border:1px solid var(--border-subtle);border-radius:13px;padding:12px 13px;background:var(--surface-raised)}.allocation-metrics span{font-size:11px;color:var(--text-muted);font-weight:700}.allocation-metrics b{display:block;margin-top:7px;color:var(--text);font-size:19px}.allocation-metrics b.positive{color:var(--state-positive)}.allocation-metrics b.negative{color:var(--state-negative)}.allocation-metrics small{margin-left:3px;color:var(--text-muted);font-size:10px}.allocation-metrics em{display:block;margin-top:4px;color:var(--text-faint);font-size:10px;font-style:normal}.allocation-breakdown{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}.allocation-breakdown span{padding:6px 9px;border-radius:9px;background:var(--surface-raised);color:var(--text-muted);font-size:10px;border:1px solid var(--border-subtle)}.allocation-breakdown b{margin-right:5px;color:var(--text-body)}
+.packaging-allocation-summary{position:relative;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:14px;padding:14px;border:1px solid var(--border-subtle);border-radius:14px;background:var(--surface-raised)}.packaging-allocation-summary>div{padding:4px 8px}.packaging-allocation-summary span{font-size:11px;color:var(--text-muted);font-weight:700}.packaging-allocation-summary b{display:block;margin-top:7px;color:var(--text);font-size:18px}.packaging-allocation-summary b.positive{color:var(--state-positive)}.packaging-allocation-summary b.negative{color:var(--state-negative)}.packaging-allocation-summary small{margin-left:3px;color:var(--text-muted);font-size:10px}.packaging-allocation-summary>em{grid-column:1/-1;font-style:normal;color:var(--text-faint);font-size:10px}.packaging-breakdown span{background:var(--surface-raised)}
 .visual-row{align-items:stretch}.production-chart{height:310px}.trend-card{margin-top:16px}.production-trend{height:300px}
-.calculation-note{margin-top:12px;padding:10px 14px;border-radius:12px;background:#f5f8fc;color:#71829a;font-size:11px;line-height:1.6}
+.calculation-note{margin-top:12px;padding:10px 14px;border-radius:12px;background:var(--surface-raised);color:var(--text-muted);font-size:11px;line-height:1.6;border:1px solid var(--border-subtle)}
 @container page-content (max-width:1350px){.efficiency-card{grid-template-columns:210px 1fr}.efficiency-visual{grid-column:1/-1}.efficiency-chart{height:240px}}
 @container page-content (max-width:1350px){.allocation-metrics{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @container page-content (max-width:1100px){.production-grid{grid-template-columns:1fr}.cost-metrics.three{grid-template-columns:repeat(3,1fr)}}
-@container page-content (max-width:720px){.block-head,.output-value,.allocation-head{align-items:flex-start;flex-direction:column}.cost-metrics.three,.cost-metrics.two,.allocation-metrics,.packaging-allocation-summary{grid-template-columns:1fr}.output-value>strong{font-size:29px}.efficiency-card{grid-template-columns:1fr}.efficiency-copy{border-right:0;border-bottom:1px solid #e1ecea;padding:2px 0 16px}.efficiency-facts{grid-template-columns:1fr}.efficiency-visual{grid-column:auto}}
+@container page-content (max-width:720px){.block-head,.output-value,.allocation-head{align-items:flex-start;flex-direction:column}.cost-metrics.three,.cost-metrics.two,.allocation-metrics,.packaging-allocation-summary{grid-template-columns:1fr}.output-value>strong{font-size:29px}.efficiency-card{grid-template-columns:1fr}.efficiency-copy{border-right:0;border-bottom:1px solid var(--border-subtle);padding:2px 0 16px}.efficiency-facts{grid-template-columns:1fr}.efficiency-visual{grid-column:auto}}
 </style>

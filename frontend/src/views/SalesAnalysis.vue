@@ -10,6 +10,7 @@ import {
   moneyScale,
   moneyUnit
 } from '../api'
+import { themeColors } from '../themeColors'
 
 const props = defineProps({
   period: { type: String, default: 'all' },
@@ -149,6 +150,7 @@ function disposeCharts() {
 }
 function renderCharts() {
   if (!data.value || !trendEl.value || !varianceEl.value) return
+  const t = themeColors()
   const trend = data.value.trend || []
   trendChart = ensureChart(trendChart, trendEl.value)
   trendChart.setOption({
@@ -157,28 +159,28 @@ function renderCharts() {
       trigger: 'axis',
       valueFormatter: (value) => `${fmtNum(value, props.unit === 'yuan' ? 0 : 2)} ${unitLabel()}`
     },
-    legend: { bottom: 0, textStyle: { fontSize: 11, color: '#64758f' } },
+    legend: { bottom: 0, textStyle: { fontSize: 11, color: t.textMuted } },
     grid: { left: 64, right: 64, top: 30, bottom: 50 },
     xAxis: {
       type: 'category',
       boundaryGap: true,
       data: trend.map((item) => item.ym),
-      axisLine: { lineStyle: { color: '#dfe8f5' } },
-      axisLabel: { color: '#76879f' }
+      axisLine: { lineStyle: { color: t.border } },
+      axisLabel: { color: t.textFaint }
     },
     yAxis: [
       {
         type: 'value',
         name: unitLabel(),
-        nameTextStyle: { color: '#8796aa' },
-        axisLabel: { color: '#76879f' },
-        splitLine: { lineStyle: { color: '#edf2f8' } }
+        nameTextStyle: { color: t.textMuted },
+        axisLabel: { color: t.textFaint },
+        splitLine: { lineStyle: { color: t.border } }
       },
       {
         type: 'value',
         name: `差额(${unitLabel()})`,
-        nameTextStyle: { color: '#8796aa' },
-        axisLabel: { color: '#76879f' },
+        nameTextStyle: { color: t.textMuted },
+        axisLabel: { color: t.textFaint },
         splitLine: { show: false }
       }
     ],
@@ -189,9 +191,9 @@ function renderCharts() {
         smooth: true,
         symbolSize: 7,
         data: trend.map((item) => chartMoney(item.revenue)),
-        lineStyle: { width: 3, color: '#2f6fed' },
-        itemStyle: { color: '#2f6fed' },
-        areaStyle: { color: 'rgba(47,111,237,.08)' }
+        lineStyle: { width: 3, color: t.finance },
+        itemStyle: { color: t.finance },
+        areaStyle: { color: t.financeSoft + '33' }
       },
       {
         name: '标准售价金额',
@@ -199,8 +201,8 @@ function renderCharts() {
         smooth: true,
         symbolSize: 6,
         data: trend.map((item) => chartMoney(item.standardAmount)),
-        lineStyle: { width: 2, color: '#7d91ad', type: 'dashed' },
-        itemStyle: { color: '#7d91ad' }
+        lineStyle: { width: 2, color: t.textFaint, type: 'dashed' },
+        itemStyle: { color: t.textFaint }
       },
       {
         name: '标准售价差额',
@@ -210,7 +212,7 @@ function renderCharts() {
         data: trend.map((item) => ({
           value: chartMoney(item.varianceAmount),
           itemStyle: {
-            color: Number(item.varianceAmount || 0) >= 0 ? '#2ca58d' : '#ef4d63',
+            color: Number(item.varianceAmount || 0) >= 0 ? t.positive : t.negative,
             borderRadius: Number(item.varianceAmount || 0) >= 0 ? [4, 4, 0, 0] : [0, 0, 4, 4]
           }
         }))
@@ -240,14 +242,14 @@ function renderCharts() {
     grid: { left: 102, right: 34, top: 16, bottom: 28 },
     xAxis: {
       type: 'value',
-      splitLine: { lineStyle: { color: '#edf2f8' } },
-      axisLabel: { color: '#76879f' }
+      splitLine: { lineStyle: { color: t.border } },
+      axisLabel: { color: t.textFaint }
     },
     yAxis: {
       type: 'category',
       data: topRows.map((row) => row.sku),
-      axisLabel: { color: '#60728d', width: 90, overflow: 'truncate' },
-      axisLine: { lineStyle: { color: '#dfe8f5' } }
+      axisLabel: { color: t.textMuted, width: 90, overflow: 'truncate' },
+      axisLine: { lineStyle: { color: t.border } }
     },
     series: [{
       type: 'bar',
@@ -256,7 +258,7 @@ function renderCharts() {
         value: chartMoney(row.varianceAmount),
         row,
         itemStyle: {
-          color: Number(row.varianceAmount || 0) >= 0 ? '#2ca58d' : '#ef4d63',
+          color: Number(row.varianceAmount || 0) >= 0 ? t.positive : t.negative,
           borderRadius: Number(row.varianceAmount || 0) >= 0 ? [0, 5, 5, 0] : [5, 0, 0, 5]
         }
       }))
@@ -288,6 +290,7 @@ async function load() {
 
 onMounted(() => {
   window.addEventListener('resize', onResize)
+  window.addEventListener('theme-change', onThemeChange)
   load()
 })
 onActivated(() => {
@@ -301,8 +304,12 @@ onDeactivated(() => window.removeEventListener('resize', onResize))
 onBeforeUnmount(() => {
   requestId++
   window.removeEventListener('resize', onResize)
+  window.removeEventListener('theme-change', onThemeChange)
   disposeCharts()
 })
+function onThemeChange() {
+  nextTick(renderCharts)
+}
 watch(() => [props.period, props.company], load)
 watch(() => props.unit, () => nextTick(renderCharts))
 watch([search, statusFilter, sortBy, pageSize], resetPage)
@@ -525,60 +532,61 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
 <style scoped>
 .sales-page{display:flex;flex-direction:column;gap:16px}
 .sales-title{display:flex;align-items:flex-end;justify-content:space-between;gap:18px;padding:2px 2px 0}
-.sales-title h2{font-size:26px;letter-spacing:-.02em;color:#172c4a;margin:2px 0 5px}
-.sales-title p{color:#71839d;font-size:13px}
-.eyebrow{font-size:10px;font-weight:800;letter-spacing:.18em;color:#2f6fed}
-.export-btn{display:inline-flex;align-items:center;gap:7px;padding:10px 16px;border-radius:12px;box-shadow:0 9px 20px rgba(47,111,237,.18)}
-.method-note{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:11px 15px;border:1px solid #dce8f8;border-radius:14px;background:rgba(255,255,255,.72);color:#667994;font-size:12px}
-.method-note b{color:#24456d}
-.method-note i{width:3px;height:3px;border-radius:50%;background:#9db0c8}
-.quality-note{display:flex;align-items:center;gap:12px;padding:13px 15px;border:1px solid #f2d7a9;border-radius:14px;background:#fff9ee;color:#825d22}
-.quality-icon{width:27px;height:27px;display:grid;place-items:center;flex:0 0 auto;border-radius:9px;background:#ffb15c;color:#fff;font-weight:900}
-.quality-note b{font-size:13px}.quality-note p{font-size:12px;margin-top:2px;color:#9a7338}
+.sales-title h2{font-size:26px;letter-spacing:-.02em;color:var(--text-strong);margin:2px 0 5px}
+.sales-title p{color:var(--text-muted);font-size:13px}
+.eyebrow{font-size:10px;font-weight:800;letter-spacing:.18em;color:var(--accent-finance)}
+.export-btn{display:inline-flex;align-items:center;gap:7px;padding:10px 16px;border-radius:12px;box-shadow:var(--shadow-panel)}
+.method-note{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:11px 15px;border:1px solid var(--border-subtle);border-radius:14px;background:var(--surface-raised);color:var(--text-muted);font-size:12px}
+.method-note b{color:var(--text)}
+.method-note i{width:3px;height:3px;border-radius:50%;background:var(--text-faint)}
+.quality-note{display:flex;align-items:center;gap:12px;padding:13px 15px;border:1px solid var(--state-attention);border-radius:14px;background:var(--state-attention-soft);color:var(--state-attention)}
+.quality-icon{width:27px;height:27px;display:grid;place-items:center;flex:0 0 auto;border-radius:9px;background:var(--state-attention);color:var(--surface-app);font-weight:900}
+.quality-note b{font-size:13px}.quality-note p{font-size:12px;margin-top:2px;color:var(--text-muted)}
 .sales-kpis{grid-template-columns:1.15fr repeat(4,minmax(160px,1fr));margin-bottom:0}
 .sales-kpis .kpi{position:relative;overflow:hidden;padding:17px 17px 15px;border-radius:17px}
 .sales-kpis .val{font-size:25px;margin:8px 0 5px}
-.hero-kpi{background:linear-gradient(145deg,#244fae,#4388f4);border-color:transparent;color:#fff}
-.hero-kpi .lab,.hero-kpi .sub,.hero-kpi .val small{color:rgba(255,255,255,.75)}
-.hero-kpi:after{content:'';position:absolute;width:90px;height:90px;border-radius:50%;right:-35px;top:-35px;background:rgba(255,255,255,.09)}
-.premium-text{color:#17866f!important;font-weight:800}.discount-text{color:#d9445c!important;font-weight:800}
+.hero-kpi{background:linear-gradient(145deg,var(--accent-finance),var(--state-info));border-color:transparent;color:var(--surface-app)}
+.hero-kpi .val{color:var(--text-strong)}
+.hero-kpi .lab,.hero-kpi .sub,.hero-kpi .val small{color:var(--text-muted)}
+.hero-kpi:after{content:'';position:absolute;width:90px;height:90px;border-radius:50%;right:-35px;top:-35px;background:rgb(255 255 255 / .08)}
+.premium-text{color:var(--state-positive)!important;font-weight:800}.discount-text{color:var(--state-negative)!important;font-weight:800}
 .variance-split{display:flex;gap:10px;flex-wrap:wrap;font-size:11px}
-.coverage-bar{height:5px;border-radius:9px;background:#edf2f8;overflow:hidden;margin:11px 0 7px}
-.coverage-bar i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#2f6fed,#65a8ff)}
-.source-strip{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:13px 16px;background:#f8fbff;border:1px solid #e0eaf7;border-radius:15px}
+.coverage-bar{height:5px;border-radius:9px;background:var(--surface-raised);overflow:hidden;margin:11px 0 7px}
+.coverage-bar i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,var(--accent-finance),var(--state-info))}
+.source-strip{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:13px 16px;background:var(--surface-raised);border:1px solid var(--border-subtle);border-radius:15px}
 .source-intro{display:flex;align-items:center;gap:10px;white-space:nowrap}
-.source-intro b{color:#29486e}.source-intro span{font-size:12px;color:#71839c}
+.source-intro b{color:var(--text)}.source-intro span{font-size:12px;color:var(--text-muted)}
 .source-pills{display:flex;justify-content:flex-end;gap:7px;flex-wrap:wrap}
-.source-pill{padding:5px 9px;border:1px solid #deebfa;border-radius:999px;background:#fff;color:#73839b;font-size:11px}
-.source-pill b{color:#35577e;margin-left:3px}
+.source-pill{padding:5px 9px;border:1px solid var(--border-subtle);border-radius:999px;background:var(--surface-panel);color:var(--text-muted);font-size:11px}
+.source-pill b{color:var(--text);margin-left:3px}
 .chart-grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(340px,1fr);gap:16px}
 .chart-card{padding:18px 19px 12px;border-radius:19px}
 .panel-head,.detail-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
-.panel-head h3,.detail-head h3{font-size:16px;margin:0 0 4px}
-.panel-head p,.detail-head p{font-size:12px;color:#7b8ba2}
-.panel-tag{padding:5px 9px;border-radius:9px;background:#eef5ff;color:#2f6fed;font-size:11px;font-weight:800}
-.legend-inline{display:flex;gap:10px;color:#75869e;font-size:11px;white-space:nowrap}
+.panel-head h3,.detail-head h3{font-size:16px;margin:0 0 4px;color:var(--text-strong)}
+.panel-head p,.detail-head p{font-size:12px;color:var(--text-muted)}
+.panel-tag{padding:5px 9px;border-radius:9px;background:var(--accent-finance-soft);color:var(--accent-finance);font-size:11px;font-weight:800}
+.legend-inline{display:flex;gap:10px;color:var(--text-muted);font-size:11px;white-space:nowrap}
 .legend-inline span{display:flex;align-items:center;gap:5px}
-.legend-inline i{width:7px;height:7px;border-radius:50%}.premium-dot{background:#2ca58d}.discount-dot{background:#ef4d63}
+.legend-inline i{width:7px;height:7px;border-radius:50%}.premium-dot{background:var(--state-positive)}.discount-dot{background:var(--state-negative)}
 .sales-chart{height:310px;width:100%}
 .detail-card{padding:18px 19px 12px;border-radius:19px}
 .detail-head{align-items:center;margin-bottom:14px}
 .detail-tools{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
-.search-input,.filter-select,.page-size{border:1px solid #dce6f3;border-radius:10px;background:#fff;color:#2b405e;font:inherit;font-size:12px;outline:none}
+.search-input,.filter-select,.page-size{border:1px solid var(--border-subtle);border-radius:10px;background:var(--surface-panel);color:var(--text);font:inherit;font-size:12px;outline:none}
 .search-input{width:220px;padding:9px 11px}.filter-select{padding:9px 10px}
-.search-input:focus,.filter-select:focus{border-color:#8bb7fa;box-shadow:0 0 0 3px rgba(47,111,237,.08)}
-.sales-table{border:1px solid #e5edf7;border-radius:13px;max-height:630px}
+.search-input:focus,.filter-select:focus{border-color:var(--accent-finance);box-shadow:0 0 0 3px var(--accent-finance-soft)}
+.sales-table{border:1px solid var(--border-subtle);border-radius:13px;max-height:630px}
 .sales-table table{min-width:1360px}
-.sales-table th{position:sticky;top:0;z-index:2;padding:11px 10px;background:#f4f8fd;color:#6b7d96;font-size:11px;text-transform:none}
+.sales-table th{position:sticky;top:0;z-index:2;padding:11px 10px;background:var(--surface-panel);color:var(--text-muted);font-size:11px;text-transform:none}
 .sales-table td{padding:10px;font-size:12px}
-.sku-code{color:#294f81}.product-cell{text-align:left!important;max-width:220px}.product-cell b{display:block;max-width:205px;overflow:hidden;text-overflow:ellipsis}.product-cell small{display:block;color:#8897aa;margin-top:3px}
+.sku-code{color:var(--text)}.product-cell{text-align:left!important;max-width:220px}.product-cell b{display:block;max-width:205px;overflow:hidden;text-overflow:ellipsis}.product-cell small{display:block;color:var(--text-faint);margin-top:3px}
 .status-tag{display:inline-flex;padding:3px 8px;border-radius:999px;font-size:10px;font-weight:800}
-.status-tag.premium{background:#e6f7f2;color:#17866f}.status-tag.discount{background:#ffe9ed;color:#d9445c}.status-tag.same{background:#edf3fb;color:#667b98}.status-tag.unmatched{background:#fff2df;color:#a66e18}
-.empty-row{text-align:center!important;color:#8796aa;padding:34px!important}
-.pagination{display:flex;align-items:center;justify-content:space-between;gap:14px;padding-top:13px;color:#7a8ba3;font-size:12px}
-.pagination>div{display:flex;align-items:center;gap:9px}.page-size{padding:6px 8px}.page-btn{padding:6px 10px;border:1px solid #dce6f3;border-radius:8px;background:#fff;color:#4c617e;cursor:pointer}.page-btn:disabled{opacity:.4;cursor:not-allowed}
-.calculation-details{border:1px dashed #ccd9eb;border-radius:13px;background:rgba(255,255,255,.58);padding:11px 14px;color:#6e809a;font-size:12px}
-.calculation-details summary{cursor:pointer;color:#456382;font-weight:700}.calculation-details p{line-height:1.7;margin:10px 0}.calculation-details div{display:flex;gap:6px;flex-wrap:wrap}.calculation-details span{background:#eef4fc;border-radius:7px;padding:4px 7px}
+.status-tag.premium{background:var(--state-positive-soft);color:var(--state-positive)}.status-tag.discount{background:var(--state-negative-soft);color:var(--state-negative)}.status-tag.same{background:var(--surface-hover);color:var(--text-muted)}.status-tag.unmatched{background:var(--state-attention-soft);color:var(--state-attention)}
+.empty-row{text-align:center!important;color:var(--text-faint);padding:34px!important}
+.pagination{display:flex;align-items:center;justify-content:space-between;gap:14px;padding-top:13px;color:var(--text-muted);font-size:12px}
+.pagination>div{display:flex;align-items:center;gap:9px}.page-size{padding:6px 8px}.page-btn{padding:6px 10px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--surface-panel);color:var(--text-muted);cursor:pointer}.page-btn:disabled{opacity:.4;cursor:not-allowed}
+.calculation-details{border:1px dashed var(--border-subtle);border-radius:13px;background:var(--surface-raised);padding:11px 14px;color:var(--text-muted);font-size:12px}
+.calculation-details summary{cursor:pointer;color:var(--text-strong);font-weight:700}.calculation-details p{line-height:1.7;margin:10px 0}.calculation-details div{display:flex;gap:6px;flex-wrap:wrap}.calculation-details span{background:var(--surface-panel);border:1px solid var(--border-subtle);border-radius:7px;padding:4px 7px;color:var(--text-body)}
 
 @media (max-width:1350px){
   .sales-kpis{grid-template-columns:repeat(3,minmax(180px,1fr))}

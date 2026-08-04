@@ -280,6 +280,7 @@ watch(unmatchedTotalPages, (v) => {
         <div class="lab">应扣供应商货款</div>
         <div class="val">{{ money(d.deduct) }}<small>{{ unitLabel() }}</small></div>
         <span class="chip d">报废扣款</span>
+        <div class="sub">报废数量 × 半成品单位成本；测算应扣，非实际已追回</div>
       </div>
       <div class="kpi">
         <div class="lab">净应付货款</div>
@@ -464,10 +465,10 @@ watch(unmatchedTotalPages, (v) => {
 .unmatched-head,.export-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:12px}
 .unmatched-head .hint,.export-head .hint{margin-bottom:0}
 .head-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
-.unmatched-pager{display:flex;align-items:center;justify-content:space-between;gap:14px;padding-top:14px;color:#74859f;font-size:12px}
+.unmatched-pager{display:flex;align-items:center;justify-content:space-between;gap:14px;padding-top:14px;color:var(--text-muted);font-size:12px}
 .pager-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .pager-controls label{display:flex;align-items:center;gap:6px}
-.pager-controls select{border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--text);padding:5px 8px;font-size:12px}
+.pager-controls select{border:1px solid var(--line);border-radius:8px;background:var(--surface-panel);color:var(--text);padding:5px 8px;font-size:12px}
 @container page-content (max-width: 760px){
   .unmatched-head,.export-head,.unmatched-pager{flex-direction:column}
   .unmatched-head,.export-head{align-items:stretch}

@@ -797,7 +797,8 @@ static string YmExpr(string col)
     var q = QuoteIdent(col);
     return $@"CASE
         WHEN {q} ~ '^\d{{6}}$' THEN substring({q},1,4)||'-'||substring({q},5,2)
-        WHEN {q} ~ '^\d{{4}}-\d{{1,2}}(-\d{{1,2}})?$' THEN to_char(to_date(CASE WHEN {q} ~ '^\d{{4}}-\d{{1,2}}$' THEN {q}||'-01' ELSE {q} END, 'YYYY-MM-DD'), 'YYYY-MM')
+        WHEN {q} ~ '^\d{{4}}-\d{{1,2}}([ T-].*)?$'
+            THEN substring({q},1,4)||'-'||lpad(substring({q} from '^\d{{4}}-(\d{{1,2}})'),2,'0')
         ELSE substring({q},1,7)
     END";
 }
@@ -3137,6 +3138,7 @@ app.MapGet("/api/cashflow", async (string? period, string? company) =>
         var payment = CashAmount("付款金额(元)");
         var exTax = CashAmount("不含税");
         var net = $"(COALESCE({income},0)-COALESCE({payment},0))";
+        var cashMonth = YmExpr("月");
 
         var summary = await db.QuerySingleAsync<CashSummary>($@"
             SELECT
@@ -3151,14 +3153,14 @@ app.MapGet("/api/cashflow", async (string? period, string? company) =>
 
         var trend = (await db.QueryAsync<CashTrendRow>($@"
             SELECT
-                substring(""月"",1,7) Ym,
+                {cashMonth} Ym,
                 COALESCE(SUM({income}),0)::float8 Income,
                 COALESCE(SUM({payment}),0)::float8 Payment,
                 COALESCE(SUM({net}),0)::float8 Net
             FROM fact_cash_flow
             WHERE {where} AND ""月"" IS NOT NULL
-            GROUP BY substring(""月"",1,7)
-            HAVING substring(""月"",1,7) ~ '^\d{{4}}-\d{{2}}$'
+            GROUP BY {cashMonth}
+            HAVING {cashMonth} ~ '^\d{{4}}-\d{{2}}$'
             ORDER BY Ym")).ToList();
 
         var categories = (await db.QueryAsync<CashBreakdownRow>($@"
@@ -3200,9 +3202,9 @@ app.MapGet("/api/cashflow", async (string? period, string? company) =>
             LIMIT 80")).ToList();
 
         var latestCashMonth = await db.ExecuteScalarAsync<string?>($@"
-            SELECT MAX(substring(""月"",1,7))
+            SELECT MAX({cashMonth})
             FROM fact_cash_flow
-            WHERE substring(""月"",1,7) ~ '^\d{{4}}-\d{{2}}$'{CompanyAnd(company2)}");
+            WHERE {cashMonth} ~ '^\d{{4}}-\d{{2}}$'{CompanyAnd(company2)}");
         var selectedPeriods = PeriodParts(period);
         var selectedMonths = selectedPeriods.Where(value => value.Length == 7).OrderBy(value => value, StringComparer.Ordinal).ToList();
         var selectedYears = selectedPeriods.Select(value => value[..4]).Distinct(StringComparer.Ordinal).OrderBy(value => value, StringComparer.Ordinal).ToList();
@@ -3212,7 +3214,7 @@ app.MapGet("/api/cashflow", async (string? period, string? company) =>
         var ytdStart = ytdEnd![..4] + "-01";
         var ytdWhere = period == "none"
             ? "1=0"
-            : $"substring(\"月\",1,7) BETWEEN '{ytdStart}' AND '{ytdEnd}'" + CompanyAnd(company2);
+            : $"{cashMonth} BETWEEN '{ytdStart}' AND '{ytdEnd}'" + CompanyAnd(company2);
         var ytdSummary = await db.QuerySingleAsync<CashSummary>($@"
             SELECT
                 COALESCE(SUM({income}),0)::float8 Income,
@@ -3255,7 +3257,7 @@ app.MapGet("/api/cashflow", async (string? period, string? company) =>
                 COALESCE({net},0)::float8 AS ""Net""
             FROM fact_cash_flow
             WHERE {where}
-            ORDER BY substring(""月"",1,7) DESC, ABS({net}) DESC
+            ORDER BY {cashMonth} DESC, ABS({net}) DESC
             LIMIT 2000")).ToList();
 
         return Results.Ok(new
@@ -5619,7 +5621,7 @@ app.MapGet("/api/outsourcing-payment", async (HttpContext httpCtx, string? perio
             unmatchedWeightDetails,
             supplierSkuDetails,
             dataSources = new[] { "fact_outsourcing_receipt", "dim_outsourcing_price", "dim_outsourcing_weight", "vw_outsourcing_payment_base" },
-            calculation = "按验收日匹配启用价格：供应商＋工艺＋品名专用价优先，价格表品名为空时使用供应商＋工艺通用价。按件应付=计价数量（为空或0时取验收数量）×元/件单价；按重量应付=计价数量×SKU单位重量×元/KG单价；退货反向冲减。按件记录不要求维护重量。"
+            calculation = "按验收日匹配启用价格：供应商＋工艺＋品名专用价优先，价格表品名为空时使用供应商＋工艺通用价。按件应付=计价数量（为空或0时取验收数量）×元/件单价；按重量应付=计价数量×SKU单位重量×元/KG单价；退货反向冲减。按件记录不要求维护重量。报废应扣供应商货款=报废数量×半成品单位成本，属于应扣测算额，不代表已经扣款或追回；净应付=应付加工费-报废应扣货款。"
         });
     }
     catch (Exception ex) { return Results.Problem(ex.ToString()); }

@@ -169,7 +169,7 @@ onMounted(loadTasks)
           </thead>
           <tbody>
             <tr v-for="row in grid.rows" :key="row.key">
-              <td v-for="(col, ci) in grid.columns" :key="col" style="position:sticky;left:0;background:#fff;z-index:0">{{ row.labels[ci] || row.dimValues[grid.template.dims[ci]?.key] }}</td>
+              <td v-for="(col, ci) in grid.columns" :key="col" style="position:sticky;left:0;background:var(--surface-panel);z-index:0">{{ row.labels[ci] || row.dimValues[grid.template.dims[ci]?.key] }}</td>
               <td v-for="m in grid.months" :key="m" style="text-align:right">
                 <input v-if="canEdit" type="number" style="width:80px;text-align:right;border:1px solid var(--line);border-radius:4px;padding:4px 6px"
                   :value="getCellValue(row.key, m)" @input="onCellInput(row.key, m, $event.target.value)" />

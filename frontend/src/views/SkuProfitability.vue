@@ -2,6 +2,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
 import { exportSkuPriceImpactDetails, exportSkuUnmatchedProductDetails, fmtMoney, fmtNum, fmtPct, getSkuProfitability, moneyScale, moneyUnit } from '../api'
+import { themeColors } from '../themeColors'
 
 const props = defineProps({
   period: { type: String, default: 'all' },
@@ -248,19 +249,20 @@ function renderCharts() {
     disposeCharts()
     return
   }
+  const t = themeColors()
   const priceTrend = data.value.priceImpact?.trend || []
   if (priceImpactEl.value) {
     priceImpactChart = ensureChart(priceImpactChart, priceImpactEl.value)
     priceImpactChart.setOption({
       tooltip: { trigger: 'axis', valueFormatter: (value) => `${fmtNum(value, 2)} ${unitLabel()}` },
-      legend: { bottom: 0, textStyle: { fontSize: 11 } },
+      legend: { bottom: 0, textStyle: { fontSize: 11, color: t.textMuted } },
       grid: { left: 68, right: 28, top: 28, bottom: 48 },
-      xAxis: { type: 'category', data: priceTrend.map((item) => item.ym) },
-      yAxis: { type: 'value', name: unitLabel(), splitLine: { lineStyle: { color: '#edf1f7' } } },
+      xAxis: { type: 'category', data: priceTrend.map((item) => item.ym), axisLabel: { color: t.textFaint }, axisLine: { lineStyle: { color: t.border } } },
+      yAxis: { type: 'value', name: unitLabel(), nameTextStyle: { color: t.textMuted }, axisLabel: { color: t.textFaint }, splitLine: { lineStyle: { color: t.border } } },
       series: [
-        { name: '调价影响', type: 'bar', barMaxWidth: 24, data: priceTrend.map((item) => chartMoney(item.priceChangeImpact)), itemStyle: { color: '#6d8ff0', borderRadius: [4, 4, 0, 0] } },
-        { name: '折扣/溢价影响', type: 'bar', barMaxWidth: 24, data: priceTrend.map((item) => chartMoney(item.discountRevenueImpact)), itemStyle: { color: '#e6a548', borderRadius: [4, 4, 0, 0] } },
-        { name: '净价格影响', type: 'line', smooth: true, symbolSize: 7, data: priceTrend.map((item) => chartMoney(item.netPriceImpact)), lineStyle: { width: 3, color: '#2ca58d' }, itemStyle: { color: '#2ca58d' } }
+        { name: '调价影响', type: 'bar', barMaxWidth: 24, data: priceTrend.map((item) => chartMoney(item.priceChangeImpact)), itemStyle: { color: t.finance, borderRadius: [4, 4, 0, 0] } },
+        { name: '折扣/溢价影响', type: 'bar', barMaxWidth: 24, data: priceTrend.map((item) => chartMoney(item.discountRevenueImpact)), itemStyle: { color: t.attention, borderRadius: [4, 4, 0, 0] } },
+        { name: '净价格影响', type: 'line', smooth: true, symbolSize: 7, data: priceTrend.map((item) => chartMoney(item.netPriceImpact)), lineStyle: { width: 3, color: t.positive }, itemStyle: { color: t.positive } }
       ]
     }, true)
   }
@@ -291,6 +293,7 @@ async function load() {
 
 onMounted(() => {
   window.addEventListener('resize', onResize)
+  window.addEventListener('theme-change', onThemeChange)
   load()
 })
 onActivated(() => {
@@ -304,8 +307,12 @@ onDeactivated(() => window.removeEventListener('resize', onResize))
 onBeforeUnmount(() => {
   loadRequestId++
   window.removeEventListener('resize', onResize)
+  window.removeEventListener('theme-change', onThemeChange)
   disposeCharts()
 })
+function onThemeChange() {
+  nextTick(renderCharts)
+}
 watch(() => [props.period, props.company], load)
 watch(() => props.unit, () => nextTick(renderCharts))
 watch([search, statusFilter, categoryFilter, sortBy, pageSize], resetPage)
@@ -553,18 +560,18 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
 .sku-profit-page{display:flex;flex-direction:column;gap:16px}
 .sku-profit-title{display:flex;align-items:flex-start;justify-content:space-between;gap:18px}
 .sku-profit-title h2{margin:0 0 5px}.sku-profit-title p{margin:0;color:var(--mut);font-size:13px}
-.sku-title-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}.sku-unmatched-summary{color:#c47718;font-size:11px;font-weight:700}
-.allocation-note{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#eef5ff;border:1px solid #d9e8ff;border-radius:10px;padding:10px 13px;color:#496582;font-size:12px}
-.allocation-note b{color:#17457d}.allocation-note span{padding-left:9px;border-left:1px solid #c6daf7}
-.sales-quality-warning{display:flex;align-items:center;gap:9px;flex-wrap:wrap;padding:10px 13px;border:1px solid #ffd9a5;border-radius:10px;background:#fff8ed;color:#8a5a16;font-size:12px}.sales-quality-warning b{color:#a05f00}.sales-quality-warning span{padding-left:9px;border-left:1px solid #efc98f}.sales-quality-warning.allocation-warning{border-color:#ffd1d8;background:#fff4f6;color:#8c4551}.sales-quality-warning.allocation-warning b{color:#b02d43}.sales-quality-warning.allocation-warning span{border-left-color:#efbac3}
+.sku-title-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}.sku-unmatched-summary{color:var(--state-attention);font-size:11px;font-weight:700}
+.allocation-note{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:var(--accent-finance-soft);border:1px solid var(--border-subtle);border-radius:10px;padding:10px 13px;color:var(--text-muted);font-size:12px}
+.allocation-note b{color:var(--text)}.allocation-note span{padding-left:9px;border-left:1px solid var(--border-strong)}
+.sales-quality-warning{display:flex;align-items:center;gap:9px;flex-wrap:wrap;padding:10px 13px;border:1px solid var(--state-attention);border-radius:10px;background:var(--state-attention-soft);color:var(--state-attention);font-size:12px}.sales-quality-warning b{color:var(--state-attention)}.sales-quality-warning span{padding-left:9px;border-left:1px solid var(--border-strong)}.sales-quality-warning.allocation-warning{border-color:var(--state-negative);background:var(--state-negative-soft);color:var(--state-negative)}.sales-quality-warning.allocation-warning b{color:var(--state-negative)}.sales-quality-warning.allocation-warning span{border-left-color:var(--border-strong)}
 .sku-profit-kpis{grid-template-columns:repeat(6,minmax(0,1fr))}
 .sku-profit-kpis .val{font-size:22px}.sku-profit-kpis .sub{white-space:normal}
 .sku-empty{text-align:center;color:var(--mut);padding:38px}
-.sku-price-impact-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}.sku-price-impact-head h3{margin-bottom:5px}.sku-price-source{flex:none;border-radius:999px;background:#edf5ff;color:#41658f;padding:7px 10px;font-size:11px;font-weight:700}.sku-price-impact-body{display:grid;grid-template-columns:minmax(270px,.75fr) minmax(420px,1.25fr);align-items:stretch;gap:18px;margin-top:14px}.sku-price-impact-kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.sku-price-impact-kpis>div{display:flex;flex-direction:column;justify-content:flex-start;min-height:118px;padding:12px 14px;border:1px solid #e5edf8;border-radius:10px;background:#f8faff}.sku-price-impact-kpis span{color:var(--mut);font-size:11px}.sku-price-impact-kpis b{margin-top:5px;font-size:19px}.sku-price-impact-kpis b small{font-size:10px;color:var(--mut)}.sku-price-impact-kpis em{margin-top:5px;color:#8190a5;font-size:10px;font-style:normal}.sku-impact-export{align-self:flex-start;margin-top:auto;padding:4px 0 0;border:0;background:transparent;color:#2f6fed;font-size:10px;font-weight:700;cursor:pointer}.sku-impact-export:hover{text-decoration:underline}.sku-impact-export:disabled{color:#9cadc1;cursor:not-allowed;text-decoration:none}.sku-price-impact-chart{height:286px}
-.sku-price-head-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}.sku-price-revenue-bridge{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin-top:14px}.sku-price-revenue-bridge>div{padding:11px 13px;border:1px solid #e5edf8;border-radius:10px;background:#fff}.sku-price-revenue-bridge span,.sku-price-revenue-bridge em{display:block;color:var(--mut);font-size:10px}.sku-price-revenue-bridge b{display:block;margin:5px 0;color:#203652;font-size:15px}.sku-price-revenue-bridge em{font-style:normal;line-height:1.45}.sku-price-source-breakdown{display:flex;gap:7px;flex-wrap:wrap;margin-top:9px}.sku-price-source-breakdown>span{padding:6px 9px;border-radius:8px;background:#f3f6fa;color:#60728c;font-size:10px}.sku-price-detail-head{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;margin-top:16px}.sku-price-detail-head h4{margin:0 0 4px;color:#1f3550;font-size:13px}.sku-price-detail-head span{color:var(--mut);font-size:10px}.sku-price-detail-head>b{color:#527092;font-size:10px}.sku-price-detail-table{overflow:auto;max-height:360px;margin-top:9px;border:1px solid #e5ebf3;border-radius:9px}.sku-price-detail-table table{min-width:1260px}.sku-price-detail-table th{position:sticky;top:0;z-index:1}.sku-price-detail-table tbody tr:hover{background:#f3f7fd}.sku-price-detail-table td:first-child b,.sku-price-detail-table td:first-child span{display:block}.sku-price-detail-table td:first-child span{max-width:220px;margin-top:2px;overflow:hidden;color:var(--mut);font-size:10px;text-overflow:ellipsis;white-space:nowrap}
+.sku-price-impact-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}.sku-price-impact-head h3{margin-bottom:5px}.sku-price-source{flex:none;border-radius:999px;background:var(--accent-finance-soft);color:var(--accent-finance);padding:7px 10px;font-size:11px;font-weight:700}.sku-price-impact-body{display:grid;grid-template-columns:minmax(270px,.75fr) minmax(420px,1.25fr);align-items:stretch;gap:18px;margin-top:14px}.sku-price-impact-kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.sku-price-impact-kpis>div{display:flex;flex-direction:column;justify-content:flex-start;min-height:118px;padding:12px 14px;border:1px solid var(--border-subtle);border-radius:10px;background:var(--surface-raised)}.sku-price-impact-kpis span{color:var(--mut);font-size:11px}.sku-price-impact-kpis b{margin-top:5px;font-size:19px}.sku-price-impact-kpis b small{font-size:10px;color:var(--mut)}.sku-price-impact-kpis em{margin-top:5px;color:var(--text-faint);font-size:10px;font-style:normal}.sku-impact-export{align-self:flex-start;margin-top:auto;padding:4px 0 0;border:0;background:transparent;color:var(--accent-finance);font-size:10px;font-weight:700;cursor:pointer}.sku-impact-export:hover{text-decoration:underline}.sku-impact-export:disabled{color:var(--text-faint);cursor:not-allowed;text-decoration:none}.sku-price-impact-chart{height:286px}
+.sku-price-head-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}.sku-price-revenue-bridge{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin-top:14px}.sku-price-revenue-bridge>div{padding:11px 13px;border:1px solid var(--border-subtle);border-radius:10px;background:var(--surface-panel)}.sku-price-revenue-bridge span,.sku-price-revenue-bridge em{display:block;color:var(--mut);font-size:10px}.sku-price-revenue-bridge b{display:block;margin:5px 0;color:var(--text);font-size:15px}.sku-price-revenue-bridge em{font-style:normal;line-height:1.45}.sku-price-source-breakdown{display:flex;gap:7px;flex-wrap:wrap;margin-top:9px}.sku-price-source-breakdown>span{padding:6px 9px;border-radius:8px;background:var(--surface-raised);color:var(--text-muted);font-size:10px}.sku-price-detail-head{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;margin-top:16px}.sku-price-detail-head h4{margin:0 0 4px;color:var(--text);font-size:13px}.sku-price-detail-head span{color:var(--mut);font-size:10px}.sku-price-detail-head>b{color:var(--text-muted);font-size:10px}.sku-price-detail-table{overflow:auto;max-height:360px;margin-top:9px;border:1px solid var(--border-subtle);border-radius:9px}.sku-price-detail-table table{min-width:1260px}.sku-price-detail-table th{position:sticky;top:0;z-index:1}.sku-price-detail-table tbody tr:hover{background:var(--surface-hover)}.sku-price-detail-table td:first-child b,.sku-price-detail-table td:first-child span{display:block}.sku-price-detail-table td:first-child span{max-width:220px;margin-top:2px;overflow:hidden;color:var(--mut);font-size:10px;text-overflow:ellipsis;white-space:nowrap}
 .sku-table-card{padding-bottom:12px}.sku-table-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:12px}.sku-filters{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}.sku-filters input{min-width:210px}.sku-filters .sel{min-width:128px}
-.sku-table-wrap{overflow:auto;max-height:560px}.sku-table-wrap table{min-width:1680px}.sku-table-wrap th{position:sticky;top:0;z-index:1}.sku-table-wrap tbody tr:hover{background:#f1f6ff}.sku-empty-row{text-align:center!important;padding:28px!important;color:var(--mut)}
-.sku-pager{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:13px;color:var(--mut);font-size:12px}.sku-pager>div,.sku-pager label{display:flex;align-items:center;gap:8px}.sku-pager select{border:1px solid var(--line);border-radius:7px;padding:5px;background:#fff}
+.sku-table-wrap{overflow:auto;max-height:560px}.sku-table-wrap table{min-width:1680px}.sku-table-wrap th{position:sticky;top:0;z-index:1}.sku-table-wrap tbody tr:hover{background:var(--surface-hover)}.sku-empty-row{text-align:center!important;padding:28px!important;color:var(--mut)}
+.sku-pager{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:13px;color:var(--mut);font-size:12px}.sku-pager>div,.sku-pager label{display:flex;align-items:center;gap:8px}.sku-pager select{border:1px solid var(--line);border-radius:7px;padding:5px;background:var(--surface-panel);color:var(--text)}
 @container page-content (max-width:1300px){.sku-profit-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @container page-content (max-width:900px){.sku-profit-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.sku-price-impact-head,.sku-table-head,.sku-profit-title,.sku-pager,.sku-price-detail-head{flex-direction:column;align-items:flex-start}.sku-price-impact-body{grid-template-columns:1fr}.sku-price-revenue-bridge{grid-template-columns:repeat(2,minmax(0,1fr))}.sku-title-actions,.sku-filters,.sku-price-head-actions{justify-content:flex-start}}
 </style>

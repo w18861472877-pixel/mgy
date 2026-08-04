@@ -457,11 +457,29 @@ await integrationTest('后端接口', '现金流收付恒等式', async () => {
   assert(response.ok, `HTTP ${response.status}`)
   assert(near(body.summary.net, body.summary.income - body.summary.payment), '净现金流不等于流入减流出')
   assert(body.ytd?.start === '2026-01' && body.ytd?.end === '2026-04', '本年累计期间不正确')
+  assert(Number(body.ytd?.summary?.rows || 0) >= Number(body.summary?.rows || 0), '单月切片的本年累计明细少于本期明细')
   assert(near(body.ytd.summary.net, body.ytd.summary.income - body.ytd.summary.payment), '本年累计净额不等于累计流入减累计流出')
   assert(near(body.summary.net, body.categories.reduce((sum, row) => sum + Number(row.net || 0), 0)), '本期类别发生额汇总不等于本期净现金流')
   assert(near(body.ytd.summary.net, body.ytd.categories.reduce((sum, row) => sum + Number(row.net || 0), 0)), '累计类别发生额汇总不等于本年累计净现金流')
   const categoryNames = new Set(body.categories.map(item => item.name))
   assert(body.items.every(item => categoryNames.has(item.category)), '现金流量明细未正确归入现金流量大类')
+})
+
+await test('后端接口', '现金流单月切片按标准化月份计算本年累计', async () => {
+  const programSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  const skillSource = readFileSync(new URL('../skills/mfg-cost-data/SKILL.md', import.meta.url), 'utf8')
+  assert(programSource.includes("WHEN {q} ~ '^\\d{{4}}-\\d{{1,2}}([ T-].*)?$'")
+    && programSource.includes("lpad(substring({q} from '^\\d{{4}}-(\\d{{1,2}})'),2,'0')")
+    && programSource.includes('var cashMonth = YmExpr("月");')
+    && programSource.includes('SELECT MAX({cashMonth})')
+    && programSource.includes('$"{cashMonth} BETWEEN \'{ytdStart}\' AND \'{ytdEnd}\'"')
+    && programSource.includes('GROUP BY {cashMonth}'),
+  '现金流累计或趋势仍可能漏掉非标准补零或带时间的月份文本')
+  assert(skillSource.includes('现金流本年累计（强制口径）')
+    && skillSource.includes('只选 `2026-07` 时，本年累计必须汇总 `2026-01` 至 `2026-07`')
+    && skillSource.includes('带时间后缀的日期值')
+    && skillSource.includes('禁止直接用 `substring("月",1,7)` 计算累计'),
+  '现金流本年累计口径尚未固化到 mfg-cost-data SKILL')
 })
 
 await test('前端关键流程', '现金流量大类固定为一级目录且明细为二级目录', async () => {
@@ -710,9 +728,9 @@ await test('前端关键流程', '高显示缩放按内容区响应且数据表�
     && appSource.indexOf('<header class="top top-light">') < appSource.indexOf('<div class="shell-body">')
     && styleSource.includes('.app-shell{display:grid;grid-template-rows:auto minmax(0,1fr)')
     && styleSource.includes('.shell-body{display:flex;min-height:0;overflow:hidden}')
-    && styleSource.includes('font-size:clamp(17px,1.15vw,20px)')
+    && styleSource.includes('.brand-copy strong{display:block;font-size:17px;color:var(--text-strong)')
     && styleSource.includes('.top-brand .brand-copy{transform:translateX(8px)}')
-    && styleSource.includes('font-size:15px;color:#41536c;cursor:pointer;user-select:none;letter-spacing:0;font-weight:900')
+    && styleSource.includes('font-size:11px;color:var(--text-faint);cursor:pointer;user-select:none;letter-spacing:.08em;font-weight:500')
     && styleSource.includes('.side.mobile-open{transform:translateX(0)}')
     && styleSource.includes('.toolbar-shell.mobile-open{display:grid}'),
   '顶部品牌、目录层级或手机端菜单/筛选布局缺少回归防护')
@@ -814,13 +832,38 @@ await test('权限与安全', '受限账号的 AI 异常扫描返回真实覆盖
     && insightSource.includes('CoveredCategories = coveredCategories')
     && insightSource.includes('不得表述为全局无异常'),
   'AI 异常扫描缺少覆盖状态，仍可能把部分扫描表述成全局无异常')
-  assert(insightSource.includes('(@sitePrefix IS NULL OR ""仓库名称"" LIKE @sitePrefix)'),
+  assert(insightSource.includes('(@sitePrefix IS NULL OR o.""仓库名称"" LIKE @sitePrefix)'),
     '厂区级委外异常扫描没有按仓库名称强制过滤')
   assert(programSource.includes('aiInsightService.GenerateAsync(period, company, scope, cancellationToken)'),
     'AI 分析主流程没有把账号数据范围传给异常扫描服务')
   assert(aiViewSource.includes("visibleInsightReport.value?.scanStatus === 'partial'")
     && aiViewSource.includes('在上述已覆盖的数据范围内，未发现达到阈值的异常'),
   'AI 页面仍会把部分扫描的空结果显示成全局无异常')
+})
+
+await test('AI分析', '委外报废统一为应扣测算额且不冒充已追回', async () => {
+  const insightSource = readFileSync(new URL('../backend/AiInsights.cs', import.meta.url), 'utf8')
+  const programSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  const outsourcingSource = readFileSync(new URL('../frontend/src/views/OutsourcingPayment.vue', import.meta.url), 'utf8')
+  const skillSource = readFileSync(new URL('../skills/mfg-cost-data/SKILL.md', import.meta.url), 'utf8')
+  const factsSource = readFileSync(new URL('../skills/mfg-cost-data/reference/facts.md', import.meta.url), 'utf8')
+  assert(insightSource.includes('FROM vw_outsourcing_payment_base o')
+    && insightSource.includes('AS ShouldDeduct')
+    && insightSource.includes('按半成品成本测算应扣供应商货款')
+    && insightSource.includes('该金额不代表已扣或已追回')
+    && !insightSource.includes('已记录扣款')
+    && !insightSource.includes('COALESCE(SUM(""扣款金额""),0)::float8 AS Deduct'),
+  'AI 固定异常扫描仍可能把单据扣款或应扣测算额表述为已追回')
+  assert(insightSource.includes("lpad(substring({name} from '^\\d{{4}}-(\\d{{1,2}})'),2,'0')"),
+    'AI 异常扫描月份过滤仍无法兼容 YYYY-M-D 文本日期')
+  assert(skillSource.includes('不得写成“已扣”“已追回”')
+    && skillSource.includes('缺少实际扣款/追回台账时不得评价追偿力度')
+    && skillSource.includes('只能建议核对执行情况，不能断言追回金额或追偿率'),
+  'mfg-cost-data SKILL 尚未固化应扣与已追回的语义边界')
+  assert(factsSource.includes('与“报废数量 × 半成品单位成本”的应扣测算额分开')
+    && programSource.includes('属于应扣测算额，不代表已经扣款或追回')
+    && outsourcingSource.includes('测算应扣，非实际已追回'),
+  '字段字典、委外付款接口或页面没有同步披露应扣测算口径')
 })
 
 await test('权限与安全', '停用的 AI 模型不会被选择或发起测试请求', async () => {
@@ -1907,7 +1950,8 @@ await integrationTest('Security', 'Backend enforces module permissions for every
   'Site-scoped AI response did not disclose its partial outsourcing-only coverage')
   assert(Array.isArray(zhaoAi.body?.items)
     && zhaoAi.body.items.every(item => item.category === '委外'
-      && item.dataSources?.every(source => source.startsWith('fact_outsourcing_receipt.'))),
+      && item.dataSources?.every(source => source.startsWith('fact_outsourcing_receipt.')
+        || source.startsWith('fact_semi_finished_cost.'))),
   'Site-scoped AI insights included a category outside the warehouse-filterable outsourcing source')
   const zhaoOutsourcing = await request('/outsourcing-payment?period=2026-04', { session: zhaoSession })
   assert(zhaoOutsourcing.response.ok, `Site-scoped outsourcing permission was denied: ${zhaoOutsourcing.response.status}`)

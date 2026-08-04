@@ -73,8 +73,24 @@ const company = ref('all')
 const warehouse = ref('all')
 const storedUnit = localStorage.getItem('amountUnit')
 const unit = ref(storedUnit === 'yuan' || storedUnit === 'wan' ? storedUnit : 'wan')
+const storedTheme = localStorage.getItem('uiTheme')
+const themeMode = ref(storedTheme === 'light' ? 'light' : 'dark')
 const ready = ref(false)
 const drill = ref(null)
+
+const themeLabel = computed(() => themeMode.value === 'dark' ? '护眼亮色' : '深色模式')
+
+function applyTheme(mode) {
+  const nextTheme = mode === 'light' ? 'light' : 'dark'
+  themeMode.value = nextTheme
+  localStorage.setItem('uiTheme', nextTheme)
+  document.documentElement.dataset.theme = nextTheme
+  window.dispatchEvent(new CustomEvent('theme-change', { detail: { theme: nextTheme } }))
+}
+
+function toggleTheme() {
+  applyTheme(themeMode.value === 'dark' ? 'light' : 'dark')
+}
 
 const groups = [
   {
@@ -419,6 +435,7 @@ async function loadLookups() {
 }
 
 onMounted(async () => {
+  applyTheme(themeMode.value)
   window.addEventListener('auth-expired', clearSession)
   window.addEventListener('click', closeDateMenus)
   window.addEventListener('resize', closeMobilePanelsOnDesktop)
@@ -471,6 +488,11 @@ function closeMobilePanelsOnDesktop() {
         </div>
 
         <div class="sp"></div>
+
+        <button type="button" class="theme-toggle" :aria-label="`切换到${themeLabel}`" :title="`切换到${themeLabel}`" @click="toggleTheme">
+          <span class="theme-toggle-mark" aria-hidden="true">{{ themeMode === 'dark' ? '☼' : '◐' }}</span>
+          <span class="theme-toggle-text">{{ themeMode === 'dark' ? '护眼亮色' : '深色模式' }}</span>
+        </button>
 
         <div class="toolbar-shell" :class="{ 'mobile-open': mobileFiltersOpen }">
           <div class="toolbar-field">

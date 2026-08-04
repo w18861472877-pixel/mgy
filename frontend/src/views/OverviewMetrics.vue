@@ -292,21 +292,25 @@ function trendValues(key) {
   return values.map((item) => (item == null ? fallback : Number(item)))
 }
 
-function sparklinePoints(values) {
+function sparklinePath(values) {
   const width = 132
   const height = 40
   const padding = 4
   const nums = values.map((v) => Number(v || 0))
+  if (!nums.length) return ''
   const min = Math.min(...nums)
   const max = Math.max(...nums)
   const span = max - min || 1
-  return nums
-    .map((value, index) => {
+  const points = nums.map((value, index) => {
       const x = padding + (index * (width - padding * 2)) / Math.max(nums.length - 1, 1)
       const y = height - padding - ((value - min) / span) * (height - padding * 2)
-      return `${x},${y}`
+      return { x, y }
     })
-    .join(' ')
+  return points.slice(1).reduce((path, point, index) => {
+    const previous = points[index]
+    const middleX = (previous.x + point.x) / 2
+    return `${path} C ${middleX},${previous.y} ${middleX},${point.y} ${point.x},${point.y}`
+  }, `M ${points[0].x},${points[0].y}`)
 }
 
 const summaryCards = computed(() => {
@@ -625,9 +629,9 @@ const flowWaterfall = computed(() => {
   })
 
   const colors = totals.map((value, index) => {
-    if (index === 4) return value >= 0 ? '#2f6fed' : '#8b7cf6'
-    if (isTotal[index]) return '#2f6fed'
-    return '#ffb15c'
+    if (index === 4) return value >= 0 ? cssThemeColor('--state-positive', '#76b39d') : cssThemeColor('--state-negative', '#d97a70')
+    if (isTotal[index]) return cssThemeColor('--accent-finance', '#d8a657')
+    return cssThemeColor('--state-attention', '#d6a05b')
   })
 
   return {
@@ -693,10 +697,22 @@ function rowYtdRatio(row) {
   return fmtPct(ytdRatio(rowYtdValue(row)))
 }
 
+function cssThemeColor(token, fallback) {
+  if (typeof window === 'undefined') return fallback
+  return getComputedStyle(document.documentElement).getPropertyValue(token).trim() || fallback
+}
+
 function renderFlow() {
   if (!flowChartEl.value || !flowSankey.value) return
   const chart = flowChart || echarts.init(flowChartEl.value)
   const values = flowSankey.value.values
+  const finance = cssThemeColor('--accent-finance', '#d8a657')
+  const positive = cssThemeColor('--state-positive', '#76b39d')
+  const attention = cssThemeColor('--state-attention', '#d6a05b')
+  const negative = cssThemeColor('--state-negative', '#d97a70')
+  const textMuted = cssThemeColor('--text-muted', '#a7ada9')
+  const textBody = cssThemeColor('--text-body', '#c3c7c2')
+  const border = cssThemeColor('--border-subtle', '#343d3d')
   chart.setOption({
     animationDuration: 500,
     animationDurationUpdate: 350,
@@ -733,18 +749,18 @@ function renderFlow() {
         ...node,
         itemStyle: {
           color: ({
-            '钀ヤ笟鏀跺叆': '#2f6fed',
-            '姣涘埄': '#5da2ff',
-            '鏈熼棿璐圭敤': '#ffb15c',
-            '钀ヤ笟鍒╂鼎': values.operating >= 0 ? '#2f6fed' : '#ef4d63',
-            '钀ヤ笟鎴愭湰': '#ffb15c'
+            '钀ヤ笟鏀跺叆': finance,
+            '姣涘埄': positive,
+            '鏈熼棿璐圭敤': attention,
+            '钀ヤ笟鍒╂鼎': values.operating >= 0 ? positive : negative,
+            '钀ヤ笟鎴愭湰': attention
           })[node.name]
         },
       })),
       label: {
-        color: '#40516b',
+        color: textBody,
         fontSize: 12,
-        fontWeight: 600,
+        fontWeight: 500,
         formatter(params) {
           const valueMap = {
             营业收入: values.revenue,
@@ -763,16 +779,16 @@ function renderFlow() {
       },
       edgeLabel: {
         show: true,
-        color: '#4b5d76',
+        color: textMuted,
         fontSize: 12,
         formatter(params) {
           return `${params.data.target}  ${moneyWithUnit(params.data.value)}`
         }
       },
       levels: [
-        { depth: 0, itemStyle: { color: '#2f6fed' }, lineStyle: { color: '#8ebcff', opacity: 0.55 } },
-        { depth: 1, itemStyle: { color: '#5da2ff' }, lineStyle: { color: '#bcd8ff', opacity: 0.5 } },
-        { depth: 2, itemStyle: { color: '#ffb15c' }, lineStyle: { color: '#f5cf9b', opacity: 0.5 } }
+        { depth: 0, itemStyle: { color: finance }, lineStyle: { color: finance, opacity: 0.55 } },
+        { depth: 1, itemStyle: { color: positive }, lineStyle: { color: positive, opacity: 0.5 } },
+        { depth: 2, itemStyle: { color: attention }, lineStyle: { color: attention, opacity: 0.5 } }
       ],
       links: flowSankey.value.links
     }]
@@ -782,6 +798,13 @@ function renderFlow() {
 
 function renderFlowWaterfall() {
   if (!flowChartEl.value || !flowWaterfall.value) return
+  const finance = cssThemeColor('--accent-finance', '#d8a657')
+  const positive = cssThemeColor('--state-positive', '#76b39d')
+  const attention = cssThemeColor('--state-attention', '#d6a05b')
+  const negative = cssThemeColor('--state-negative', '#d97a70')
+  const textMuted = cssThemeColor('--text-muted', '#a7ada9')
+  const textFaint = cssThemeColor('--text-faint', '#747d7b')
+  const border = cssThemeColor('--border-subtle', '#343d3d')
   const chart = flowChart || echarts.init(flowChartEl.value)
   const wf = flowWaterfall.value
   chart.setOption({
@@ -803,8 +826,8 @@ function renderFlowWaterfall() {
       type: 'category',
       data: wf.categories,
       axisTick: { show: false },
-      axisLine: { lineStyle: { color: '#dce8f8' } },
-      axisLabel: { color: '#74859f', fontSize: 12, interval: 0 }
+      axisLine: { lineStyle: { color: border } },
+      axisLabel: { color: textMuted, fontSize: 12, interval: 0 }
     },
     yAxis: {
       type: 'value',
@@ -812,12 +835,12 @@ function renderFlowWaterfall() {
       axisTick: { show: false },
       axisLine: { show: false },
       axisLabel: {
-        color: '#8a99ae',
+        color: textFaint,
         formatter(value) {
           return `${Math.round(value * 100)}%`
         }
       },
-      splitLine: { lineStyle: { color: '#e9f0fb', type: 'dashed' } }
+      splitLine: { lineStyle: { color: border, type: 'dashed' } }
     },
     series: [
       {
@@ -839,13 +862,17 @@ function renderFlowWaterfall() {
         itemStyle: {
           borderRadius: [6, 6, 0, 0],
           color(params) {
-            return wf.colors[params.dataIndex]
+            const index = params.dataIndex
+            const value = Number(wf.totals[index] || 0)
+            if (index === 4) return value >= 0 ? positive : negative
+            if (wf.isTotal[index]) return finance
+            return attention
           }
         },
         label: {
           show: true,
           position: 'top',
-          color: '#63738b',
+          color: textMuted,
           fontSize: 12,
           formatter(params) {
             const raw = Number(wf.totals[params.dataIndex] || 0)
@@ -898,6 +925,13 @@ async function load() {
 function onResize() {
   flowChart?.resize()
 }
+
+function onThemeChange() {
+  nextTick(() => {
+    if (!data.value) return
+    render()
+  })
+}
 function startGreetingTimer() {
   if (greetingTimer) window.clearInterval(greetingTimer)
   currentTime.value = new Date()
@@ -910,6 +944,7 @@ function stopGreetingTimer() {
 
 onMounted(() => {
   window.addEventListener('resize', onResize)
+  window.addEventListener('theme-change', onThemeChange)
   startGreetingTimer()
   load()
 })
@@ -927,6 +962,7 @@ onBeforeUnmount(() => {
   loadRequestId++
   stopGreetingTimer()
   window.removeEventListener('resize', onResize)
+  window.removeEventListener('theme-change', onThemeChange)
   flowChart?.dispose()
 })
 
@@ -976,7 +1012,7 @@ watch(() => props.unit, render)
             {{ card.secondaryText || `${card.secondaryLabel} ${card.pointMode ? signedPoint(card.secondaryChange) : signedPercent(card.secondaryChange)}` }}
           </div>
           <svg class="summary-spark" viewBox="0 0 132 40" preserveAspectRatio="none">
-            <polyline :points="sparklinePoints(card.trend)" fill="none" stroke="#2f6fed" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+            <path :d="sparklinePath(card.trend)" fill="none" stroke="var(--accent-finance)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
         </article>
       </section>
@@ -1044,7 +1080,7 @@ watch(() => props.unit, render)
                 <p>经营状态 {{ healthTone.text }}</p>
               </div>
               <svg class="health-spark" viewBox="0 0 132 40" preserveAspectRatio="none">
-                <polyline :points="sparklinePoints(trendValues('healthScore'))" fill="none" stroke="#2f6fed" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                <path :d="sparklinePath(trendValues('healthScore'))" fill="none" stroke="var(--state-positive)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
             </div>
             <div v-if="healthBreakdown.length" class="health-score-detail">
@@ -1126,94 +1162,94 @@ watch(() => props.unit, render)
 
 <style scoped>
 .overview-shell{display:flex;flex-direction:column;gap:18px}
-.sales-quality-note{display:flex;align-items:center;gap:9px;flex-wrap:wrap;padding:10px 13px;border:1px solid #ffd9a5;border-radius:12px;background:#fff8ed;color:#8a5a16;font-size:12px}.sales-quality-note b{color:#a05f00}.sales-quality-note span{padding-left:9px;border-left:1px solid #efc98f}
+.sales-quality-note{display:flex;align-items:center;gap:9px;flex-wrap:wrap;padding:10px 13px;border:1px solid var(--state-attention);border-left:3px solid var(--state-attention);border-radius:8px;background:var(--state-attention-soft);color:var(--text-body);font-size:12px}.sales-quality-note b{color:var(--state-attention)}.sales-quality-note span{padding-left:9px;border-left:1px solid var(--border-strong)}
 .overview-head{display:grid;grid-template-columns:auto minmax(260px,1fr);align-items:center;gap:28px}
-.overview-head h2{font-size:33px;line-height:1;color:#182b47;letter-spacing:-.02em}
-.overview-head p{margin-top:6px;color:#74859f;font-size:14px}
-.time-greeting{justify-self:start;display:flex;align-items:center;gap:12px;min-width:280px;padding:9px 18px 9px 12px;border:1px solid rgba(47,111,237,.12);border-radius:16px;background:linear-gradient(135deg,rgba(255,255,255,.86),rgba(234,243,255,.72));box-shadow:0 10px 24px rgba(47,111,237,.07)}
-.greeting-icon{display:flex;align-items:center;justify-content:center;width:38px;height:38px;border-radius:12px;background:linear-gradient(135deg,#e9f2ff,#d9e9ff);color:#2f6fed;font-size:21px;line-height:1;box-shadow:inset 0 0 0 1px rgba(47,111,237,.08)}
-.time-greeting strong{display:block;color:#284263;font-size:17px;line-height:1.25;font-weight:800;letter-spacing:.01em}
-.time-greeting small{display:block;margin-top:4px;color:#7b8da7;font-size:12px;line-height:1.2}
-.summary-panel{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:14px;margin-bottom:16px}
-.summary-stat{display:flex;flex-direction:column;justify-content:space-between;min-height:158px;padding:18px 18px 16px;border:1px solid #e5edf8;border-radius:22px;background:linear-gradient(180deg,#ffffff,#f7fbff);box-shadow:0 14px 30px rgba(47,111,237,.08)}
-.statement-panel,.flow-panel,.health-panel{background:#ffffff;border:1px solid #e5edf8;border-radius:22px;box-shadow:0 14px 30px rgba(47,111,237,.08)}
-.summary-head{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:14px;color:#617793}
-.summary-head b{font-size:12px}
-.summary-value{margin-top:10px;font-size:32px;line-height:1;font-weight:800;color:#182b47;letter-spacing:-.02em;white-space:nowrap}
-.summary-value small{font-size:16px;color:#74859f;font-weight:600;margin-left:4px}
-.summary-sub{margin-top:10px;font-size:13px;font-weight:600}
+.overview-head h2{font-size:30px;line-height:1;color:var(--text-strong);letter-spacing:-.02em;font-weight:600}
+.overview-head p{margin-top:6px;color:var(--text-muted);font-size:13px}
+.time-greeting{justify-self:start;display:flex;align-items:center;gap:12px;min-width:280px;padding:9px 18px 9px 12px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--surface-panel);box-shadow:none}
+.greeting-icon{display:flex;align-items:center;justify-content:center;width:36px;height:36px;border-radius:8px;background:var(--accent-finance-soft);color:var(--accent-finance);font-size:20px;line-height:1}
+.time-greeting strong{display:block;color:var(--text-strong);font-size:15px;line-height:1.25;font-weight:500;letter-spacing:.01em}
+.time-greeting small{display:block;margin-top:4px;color:var(--text-muted);font-size:11px;line-height:1.2}
+.summary-panel{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-bottom:16px}
+.summary-stat{display:flex;flex-direction:column;justify-content:space-between;min-height:148px;padding:16px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--surface-panel);box-shadow:none}
+.statement-panel,.flow-panel,.health-panel{background:var(--surface-panel);border:1px solid var(--border-subtle);border-radius:8px;box-shadow:none}
+.summary-head{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;color:var(--text-muted)}
+.summary-head b{font-size:11px}
+.summary-value{margin-top:10px;font-size:30px;line-height:1;font-weight:700;color:var(--text-strong);letter-spacing:-.02em;white-space:nowrap}
+.summary-value small{font-size:14px;color:var(--text-muted);font-weight:500;margin-left:4px}
+.summary-sub{margin-top:10px;font-size:12px;font-weight:500}
 .summary-spark{width:100%;height:34px;margin-top:8px}
-.health-score-detail{display:flex;flex-direction:column;gap:7px;margin-top:12px;padding-top:10px;border-top:1px solid #e5edf8}
-.health-score-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:4px 8px;font-size:12px;color:#617793}
+.health-score-detail{display:flex;flex-direction:column;gap:7px;margin-top:12px;padding-top:10px;border-top:1px solid var(--border-subtle)}
+.health-score-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:4px 8px;font-size:12px;color:var(--text-muted)}
 .health-score-row span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.health-score-row b{font-size:12px;color:#182b47;font-weight:800;white-space:nowrap}
-.health-score-row em{font-style:normal;color:#74859f;white-space:nowrap}
-.health-score-row small{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:#8c9bb0}
-.health-score-row small i{font-style:normal;font-weight:800;white-space:nowrap}
-.overview-main-grid{display:grid;grid-template-columns:1.55fr .95fr;gap:16px;align-items:stretch;min-height:760px}
+.health-score-row b{font-size:12px;color:var(--text-strong);font-weight:500;white-space:nowrap}
+.health-score-row em{font-style:normal;color:var(--text-muted);white-space:nowrap}
+.health-score-row small{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--text-faint)}
+.health-score-row small i{font-style:normal;font-weight:500;white-space:nowrap}
+.overview-main-grid{display:grid;grid-template-columns:1.55fr .95fr;gap:12px;align-items:stretch;min-height:760px}
 .statement-panel{padding:0;overflow:hidden;height:100%}
-.statement-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:18px 20px;border-bottom:1px solid #e5edf8}
-.statement-head h3{font-size:24px;color:#182b47}
+.statement-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:17px 18px;border-bottom:1px solid var(--border-subtle)}
+.statement-head h3{font-size:20px;color:var(--text-strong);font-weight:500}
 .statement-actions{display:flex;gap:8px}
 .statement-table-wrap{height:calc(100% - 85px);min-height:675px;overflow:auto}
-.statement-table{width:100%;border-collapse:collapse;font-size:13px}
-.statement-table thead th{position:sticky;top:0;z-index:1;background:#f3f8ff;color:#74859f;font-weight:700}
-.statement-table th,.statement-table td{padding:12px 14px;text-align:right;border-bottom:1px solid #e8eff9}
+.statement-table{width:100%;border-collapse:collapse;font-size:12px}
+.statement-table thead th{position:sticky;top:0;z-index:1;background:var(--surface-raised);color:var(--text-muted);font-weight:500}
+.statement-table th,.statement-table td{padding:11px 14px;text-align:right;border-bottom:1px solid var(--border-subtle)}
 .statement-table th:first-child,.statement-table td:first-child{text-align:left}
 .statement-table th:not(:first-child),.statement-table td:not(:first-child){min-width:104px;white-space:nowrap}
-.statement-table tbody tr:hover{background:#f8fbff}
-.overview-side-stack{display:grid;grid-template-rows:minmax(0,.45fr) minmax(0,.55fr);gap:16px;height:100%;min-height:760px}
-.flow-panel,.health-panel{display:flex;flex-direction:column;padding:22px 22px 20px}
+.statement-table tbody tr:hover{background:var(--surface-hover)}
+.overview-side-stack{display:grid;grid-template-rows:minmax(0,.45fr) minmax(0,.55fr);gap:12px;height:100%;min-height:760px}
+.flow-panel,.health-panel{display:flex;flex-direction:column;padding:20px 20px 18px}
 .panel-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:14px}
-.panel-head h3{font-size:20px;color:#182b47}
-.panel-head span{font-size:12px;color:#7f8fa8}
+.panel-head h3{font-size:18px;color:var(--text-strong);font-weight:500}
+.panel-head span{font-size:11px;color:var(--text-faint)}
 .health-panel{order:0}
-.health-status-text{font-weight:900}
+.health-status-text{font-weight:500}
 .health-hero{display:grid;grid-template-columns:auto minmax(160px,1fr);align-items:end;gap:24px;margin-bottom:18px}
-.health-hero strong{font-size:58px;line-height:1;color:#182b47;font-weight:900;letter-spacing:-.02em}
-.health-hero small{margin-left:5px;font-size:16px;color:#74859f;font-weight:800}
-.health-hero p{margin-top:8px;font-size:13px;color:#617793;font-weight:700}
-.health-status-green .health-status-text,.health-status-green .health-hero strong,.health-status-green .health-hero p{color:#16a34a}
-.health-status-yellow .health-status-text,.health-status-yellow .health-hero strong,.health-status-yellow .health-hero p{color:#d97706}
-.health-status-red .health-status-text,.health-status-red .health-hero strong,.health-status-red .health-hero p{color:#ef4d63}
+.health-hero strong{font-size:54px;line-height:1;color:var(--text-strong);font-weight:700;letter-spacing:-.02em}
+.health-hero small{margin-left:5px;font-size:14px;color:var(--text-muted);font-weight:500}
+.health-hero p{margin-top:8px;font-size:12px;color:var(--text-muted);font-weight:500}
+.health-status-green .health-status-text,.health-status-green .health-hero strong,.health-status-green .health-hero p{color:var(--state-positive)}
+.health-status-yellow .health-status-text,.health-status-yellow .health-hero strong,.health-status-yellow .health-hero p{color:var(--state-attention)}
+.health-status-red .health-status-text,.health-status-red .health-hero strong,.health-status-red .health-hero p{color:var(--state-negative)}
 .health-spark{width:100%;height:82px}
-.chart-flow{flex:1;min-height:300px;border-radius:16px;background:linear-gradient(180deg,#ffffff,#f7fbff);border:1px solid #e5edf8}
-.flow-diagram{position:relative;min-height:280px;border-radius:18px;background:linear-gradient(180deg,#ffffff,#f7fbff);border:1px solid #e5edf8;overflow:hidden}
+.chart-flow{flex:1;min-height:300px;border-radius:8px;background:var(--surface-raised);border:1px solid var(--border-subtle)}
+.flow-diagram{position:relative;min-height:280px;border-radius:8px;background:var(--surface-raised);border:1px solid var(--border-subtle);overflow:hidden}
 .flow-svg{position:absolute;inset:0;width:100%;height:100%}
 .flow-branch{fill:none;stroke-linecap:round;stroke-width:var(--branch-width,12px);opacity:.95}
-.branch-teal{stroke:#2f6fed}
-.branch-sand{stroke:#ffbf72}
-.branch-blue{stroke:#7db8ff}
-.branch-orange{stroke:#ffb15c}
-.branch-green{stroke:#4f9cff}
-.branch-red{stroke:#ef4d63}
-.flow-node{position:absolute;width:138px;padding:12px 14px;border-radius:18px;background:rgba(255,255,255,.92);border:1px solid rgba(229,237,248,.96);box-shadow:0 10px 22px rgba(47,111,237,.08);backdrop-filter:blur(6px)}
-.flow-node span{display:block;font-size:12px;font-weight:700;letter-spacing:.02em;color:#74859f}
-.flow-node strong{display:block;margin-top:6px;font-size:27px;line-height:1.05;color:#182b47}
-.flow-node small{display:block;margin-top:6px;font-size:12px;color:#8c9bb0}
+.branch-teal{stroke:var(--accent-finance)}
+.branch-sand{stroke:var(--state-attention)}
+.branch-blue{stroke:var(--state-info)}
+.branch-orange{stroke:var(--state-attention)}
+.branch-green{stroke:var(--state-info)}
+.branch-red{stroke:var(--state-negative)}
+.flow-node{position:absolute;width:138px;padding:12px 14px;border-radius:18px;background:var(--surface-panel);border:1px solid var(--border-strong);box-shadow:var(--shadow-panel);backdrop-filter:blur(6px)}
+.flow-node span{display:block;font-size:12px;font-weight:700;letter-spacing:.02em;color:var(--text-muted)}
+.flow-node strong{display:block;margin-top:6px;font-size:27px;line-height:1.05;color:var(--text-strong)}
+.flow-node small{display:block;margin-top:6px;font-size:12px;color:var(--text-faint)}
 .node-revenue{left:18px;top:88px}
 .node-cost{right:18px;top:20px}
 .node-gross{left:236px;top:88px}
 .node-expense{right:18px;top:142px}
 .node-operating{right:18px;top:206px}
-.node-operating.negative strong,.node-operating.negative small{color:#ef4d63}
+.node-operating.negative strong,.node-operating.negative small{color:var(--state-negative)}
 .legacy-flow-list{display:none}
 .flow-list{display:flex;flex-direction:column;gap:14px}
 .flow-item{display:flex;flex-direction:column;gap:8px}
-.flow-meta{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;color:#617793}
-.flow-meta b{font-size:14px;color:#182b47}
-.flow-track{height:16px;border-radius:999px;background:#edf3fb;overflow:hidden}
+.flow-meta{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;color:var(--text-muted)}
+.flow-meta b{font-size:14px;color:var(--text-strong)}
+.flow-track{height:16px;border-radius:999px;background:var(--surface-raised);overflow:hidden}
 .flow-track i{display:block;height:100%;border-radius:999px}
-.empty-plot{display:flex;align-items:center;justify-content:center;height:238px;border:1px dashed #dce8f8;border-radius:18px;background:#f8fbff;color:#7f8fa8;font-size:13px}
-.tone-u,.tone-green{color:#2f6fed}
-.tone-d,.tone-red{color:#ef4d63}
-.tone-m{color:#74859f}
-.tone-teal{background:linear-gradient(90deg,#2f6fed,#65a8ff)}
-.tone-blue{background:linear-gradient(90deg,#9bc2ff,#63a8ff)}
-.tone-sand{background:linear-gradient(90deg,#ffd9a8,#ffb15c)}
-.tone-orange{background:linear-gradient(90deg,#ffc987,#ff9f43)}
-.tone-green{background:linear-gradient(90deg,#8fc4ff,#4f9cff)}
-.tone-red{background:linear-gradient(90deg,#ff9cad,#ef4d63)}
+.empty-plot{display:flex;align-items:center;justify-content:center;height:238px;border:1px dashed var(--border-strong);border-radius:18px;background:var(--surface-raised);color:var(--text-muted);font-size:13px}
+.tone-u,.tone-green{color:var(--state-positive)}
+.tone-d,.tone-red{color:var(--state-negative)}
+.tone-m{color:var(--text-muted)}
+.tone-teal{background:var(--accent-finance)}
+.tone-blue{background:var(--state-info)}
+.tone-sand{background:var(--state-attention)}
+.tone-orange{background:var(--state-attention)}
+.tone-green{background:var(--state-positive)}
+.tone-red{background:var(--state-negative)}
 
 @container page-content (max-width: 1360px){
   .summary-panel{grid-template-columns:repeat(3,minmax(0,1fr))}

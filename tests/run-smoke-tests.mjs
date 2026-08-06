@@ -463,6 +463,10 @@ await integrationTest('后端接口', '现金流收付恒等式', async () => {
   assert(near(body.ytd.summary.net, body.ytd.categories.reduce((sum, row) => sum + Number(row.net || 0), 0)), '累计类别发生额汇总不等于本年累计净现金流')
   const categoryNames = new Set(body.categories.map(item => item.name))
   assert(body.items.every(item => categoryNames.has(item.category)), '现金流量明细未正确归入现金流量大类')
+  const standardLevel1 = new Set(['经营活动现金流入', '经营活动现金流出', '投资活动现金流入', '投资活动现金流出', '筹资活动现金流入', '筹资活动现金流出'])
+  assert(body.categories.every(item => standardLevel1.has(item.name) || item.name === '未分类'), '二级项目或历史倒置值仍混入现金流量一级项目')
+  assert(body.items.every(item => !standardLevel1.has(item.name)), '现金流量一级项目仍被错误展示为二级项目')
+  assert(near(body.summary.operatingNet, body.categories.filter(item => item.name.startsWith('经营活动现金流')).reduce((sum, row) => sum + Number(row.net || 0), 0)), '经营净现金流未按归位后的一级项目汇总')
 })
 
 await test('后端接口', '现金流单月切片按标准化月份计算本年累计', async () => {
@@ -484,12 +488,29 @@ await test('后端接口', '现金流单月切片按标准化月份计算本年�
 
 await test('前端关键流程', '现金流量大类固定为一级目录且明细为二级目录', async () => {
   const source = readFileSync(new URL('../frontend/src/views/CashFlow.vue', import.meta.url), 'utf8')
-  assert(source.includes('现金流量大类为一级目录，展开后查看对应现金流量明细')
+  assert(source.includes('现金流量大类为一级项目，现金流量明细为二级项目')
+    && source.includes('一级项目（现金流量大类）/ 二级项目（现金流量明细）')
     && source.includes('data-tree-level="1"')
     && source.includes('data-tree-level="2"')
     && source.includes('...currentItems.map((item) => item.category')
     && source.includes('items: (itemNamesByCategory.get(name) || []).map((itemName) =>'),
   '现金流量大类与明细的父子层级可能被再次交换')
+})
+
+await test('后端接口', '现金流历史倒置记录按标准一级项目自动归位', async () => {
+  const source = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  const skillSource = readFileSync(new URL('../skills/mfg-cost-data/SKILL.md', import.meta.url), 'utf8')
+  assert(source.includes('var cashFlowLevel1Values =')
+    && source.includes('var cashCategory = $@"CASE')
+    && source.includes('var cashItem = $@"CASE')
+    && source.includes('WHEN TRIM(COALESCE(""现金流量明细"",\'\')) IN {cashFlowLevel1Values}')
+    && source.includes('GROUP BY {cashItem}, {cashCategory}')
+    && source.includes("WHEN {cashCategory} LIKE '经营活动现金流%'"),
+  '后端未完整兼容现金流量大类与明细的历史倒置记录')
+  assert(skillSource.includes('现金流项目层级（强制口径）')
+    && skillSource.includes('`fact_cash_flow."现金流量大类"` 是一级项目')
+    && skillSource.includes('`"现金流量明细"` 是二级具体收付款项目'),
+  '现金流一级/二级项目口径尚未同步到 mfg-cost-data SKILL')
 })
 
 await test('前端关键流程', '各类存货库龄图展示当前口径的总库龄成本', async () => {

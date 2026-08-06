@@ -210,10 +210,10 @@ watch(detailTotalPages, (total) => {
       <div class="row">
         <div class="card">
           <h3>现金流项目 Top</h3>
-          <div class="hint">现金流量大类为一级目录，展开后查看对应现金流量明细；本年累计期间 {{ data.ytd.start }} 至 {{ data.ytd.end }}</div>
+          <div class="hint">现金流量大类为一级项目，现金流量明细为二级项目；历史倒置记录已按标准现金流项目归位。本年累计期间 {{ data.ytd.start }} 至 {{ data.ytd.end }}</div>
           <table class="cashflow-tree-table">
             <thead>
-              <tr><th>现金流量大类 / 明细</th><th>本期发生额({{ unitLabel() }})</th><th>本年累计({{ unitLabel() }})</th></tr>
+              <tr><th>一级项目（现金流量大类）/ 二级项目（现金流量明细）</th><th>本期发生额({{ unitLabel() }})</th><th>本年累计({{ unitLabel() }})</th></tr>
             </thead>
             <tbody>
               <template v-for="group in cashflowGroups" :key="group.name">
@@ -268,7 +268,7 @@ watch(detailTotalPages, (total) => {
               </select>
             </label>
             <label>
-              <span>大类</span>
+              <span>一级项目</span>
               <select v-model="detailCategory" class="sel cashflow-detail-sel">
                 <option value="all">全部</option>
                 <option v-for="category in detailCategoryOptions" :key="category" :value="category">{{ category }}</option>
@@ -280,7 +280,7 @@ watch(detailTotalPages, (total) => {
           <table>
             <thead>
               <tr>
-                <th>月份</th><th>公司</th><th>大类</th><th>明细</th><th>对方账户</th><th>摘要</th><th>流入({{ unitLabel() }})</th><th>流出({{ unitLabel() }})</th><th>净额({{ unitLabel() }})</th>
+                <th>月份</th><th>公司</th><th>一级项目（大类）</th><th>二级项目（明细）</th><th>对方账户</th><th>摘要</th><th>流入({{ unitLabel() }})</th><th>流出({{ unitLabel() }})</th><th>净额({{ unitLabel() }})</th>
               </tr>
             </thead>
             <tbody>

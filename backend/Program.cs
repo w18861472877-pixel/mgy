@@ -3139,6 +3139,21 @@ app.MapGet("/api/cashflow", async (string? period, string? company) =>
         var exTax = CashAmount("不含税");
         var net = $"(COALESCE({income},0)-COALESCE({payment},0))";
         var cashMonth = YmExpr("月");
+        var cashFlowLevel1Values = "('经营活动现金流入','经营活动现金流出','投资活动现金流入','投资活动现金流出','筹资活动现金流入','筹资活动现金流出')";
+        var cashCategory = $@"CASE
+            WHEN TRIM(COALESCE(""现金流量大类"",'')) IN {cashFlowLevel1Values}
+                THEN TRIM(""现金流量大类"")
+            WHEN TRIM(COALESCE(""现金流量明细"",'')) IN {cashFlowLevel1Values}
+                THEN TRIM(""现金流量明细"")
+            ELSE COALESCE(NULLIF(TRIM(""现金流量大类""),''),'未分类')
+        END";
+        var cashItem = $@"CASE
+            WHEN TRIM(COALESCE(""现金流量大类"",'')) IN {cashFlowLevel1Values}
+                THEN COALESCE(NULLIF(TRIM(""现金流量明细""),''),'未分类')
+            WHEN TRIM(COALESCE(""现金流量明细"",'')) IN {cashFlowLevel1Values}
+                THEN COALESCE(NULLIF(TRIM(""现金流量大类""),''),'未分类')
+            ELSE COALESCE(NULLIF(TRIM(""现金流量明细""),''),'未分类')
+        END";
 
         var summary = await db.QuerySingleAsync<CashSummary>($@"
             SELECT
@@ -3146,7 +3161,7 @@ app.MapGet("/api/cashflow", async (string? period, string? company) =>
                 COALESCE(SUM({payment}),0)::float8 Payment,
                 COALESCE(SUM({net}),0)::float8 Net,
                 COALESCE(SUM({exTax}),0)::float8 ExTax,
-                COALESCE(SUM(CASE WHEN COALESCE(""现金流量大类"",'') LIKE '%经营%' THEN {net} ELSE 0 END),0)::float8 OperatingNet,
+                COALESCE(SUM(CASE WHEN {cashCategory} LIKE '经营活动现金流%' THEN {net} ELSE 0 END),0)::float8 OperatingNet,
                 COUNT(*)::bigint Rows
             FROM fact_cash_flow
             WHERE {where}");
@@ -3165,14 +3180,14 @@ app.MapGet("/api/cashflow", async (string? period, string? company) =>
 
         var categories = (await db.QueryAsync<CashBreakdownRow>($@"
             SELECT
-                COALESCE(NULLIF(""现金流量大类"",''),'未分类') Name,
+                {cashCategory} Name,
                 COALESCE(SUM({income}),0)::float8 Income,
                 COALESCE(SUM({payment}),0)::float8 Payment,
                 COALESCE(SUM({net}),0)::float8 Net,
                 COUNT(*)::bigint RowCount
             FROM fact_cash_flow
             WHERE {where}
-            GROUP BY COALESCE(NULLIF(""现金流量大类"",''),'未分类')
+            GROUP BY {cashCategory}
             ORDER BY ABS(COALESCE(SUM({net}),0)) DESC")).ToList();
 
         var companies = (await db.QueryAsync<CashBreakdownRow>($@"
@@ -3189,15 +3204,15 @@ app.MapGet("/api/cashflow", async (string? period, string? company) =>
 
         var items = (await db.QueryAsync<CashItemRow>($@"
             SELECT
-                COALESCE(NULLIF(""现金流量明细"",''),'未分类') Name,
-                COALESCE(NULLIF(""现金流量大类"",''),'未分类') Category,
+                {cashItem} Name,
+                {cashCategory} Category,
                 COALESCE(SUM({income}),0)::float8 Income,
                 COALESCE(SUM({payment}),0)::float8 Payment,
                 COALESCE(SUM({net}),0)::float8 Net,
                 COUNT(*)::bigint RowCount
             FROM fact_cash_flow
             WHERE {where}
-            GROUP BY COALESCE(NULLIF(""现金流量明细"",''),'未分类'), COALESCE(NULLIF(""现金流量大类"",''),'未分类')
+            GROUP BY {cashItem}, {cashCategory}
             ORDER BY ABS(COALESCE(SUM({net}),0)) DESC
             LIMIT 80")).ToList();
 
@@ -3221,35 +3236,35 @@ app.MapGet("/api/cashflow", async (string? period, string? company) =>
                 COALESCE(SUM({payment}),0)::float8 Payment,
                 COALESCE(SUM({net}),0)::float8 Net,
                 COALESCE(SUM({exTax}),0)::float8 ExTax,
-                COALESCE(SUM(CASE WHEN COALESCE(""现金流量大类"",'') LIKE '%经营%' THEN {net} ELSE 0 END),0)::float8 OperatingNet,
+                COALESCE(SUM(CASE WHEN {cashCategory} LIKE '经营活动现金流%' THEN {net} ELSE 0 END),0)::float8 OperatingNet,
                 COUNT(*)::bigint Rows
             FROM fact_cash_flow WHERE {ytdWhere}");
         var ytdCategories = (await db.QueryAsync<CashBreakdownRow>($@"
-            SELECT COALESCE(NULLIF(""现金流量大类"",''),'未分类') Name,
+            SELECT {cashCategory} Name,
                    COALESCE(SUM({income}),0)::float8 Income,
                    COALESCE(SUM({payment}),0)::float8 Payment,
                    COALESCE(SUM({net}),0)::float8 Net,
                    COUNT(*)::bigint RowCount
             FROM fact_cash_flow WHERE {ytdWhere}
-            GROUP BY COALESCE(NULLIF(""现金流量大类"",''),'未分类')
+            GROUP BY {cashCategory}
             ORDER BY ABS(COALESCE(SUM({net}),0)) DESC")).ToList();
         var ytdItems = (await db.QueryAsync<CashItemRow>($@"
-            SELECT COALESCE(NULLIF(""现金流量明细"",''),'未分类') Name,
-                   COALESCE(NULLIF(""现金流量大类"",''),'未分类') Category,
+            SELECT {cashItem} Name,
+                   {cashCategory} Category,
                    COALESCE(SUM({income}),0)::float8 Income,
                    COALESCE(SUM({payment}),0)::float8 Payment,
                    COALESCE(SUM({net}),0)::float8 Net,
                    COUNT(*)::bigint RowCount
             FROM fact_cash_flow WHERE {ytdWhere}
-            GROUP BY COALESCE(NULLIF(""现金流量明细"",''),'未分类'), COALESCE(NULLIF(""现金流量大类"",''),'未分类')
+            GROUP BY {cashItem}, {cashCategory}
             ORDER BY ABS(COALESCE(SUM({net}),0)) DESC")).ToList();
 
         var rows = (await db.QueryAsync<CashDetailRow>($@"
             SELECT
                 ""月"" AS ""Month"",
                 COALESCE(NULLIF(""公司"",''),'未分类') AS ""Company"",
-                COALESCE(NULLIF(""现金流量大类"",''),'未分类') AS ""Category"",
-                COALESCE(NULLIF(""现金流量明细"",''),'未分类') AS ""Item"",
+                {cashCategory} AS ""Category"",
+                {cashItem} AS ""Item"",
                 COALESCE(""对方账户"",'') AS ""Counterparty"",
                 COALESCE(""摘要"",'') AS ""Summary"",
                 COALESCE({income},0)::float8 AS ""Income"",

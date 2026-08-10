@@ -807,23 +807,39 @@ await test('前端关键流程', '明细只读与数据写入权限按账号独�
   '后端未按请求类型拆分只读明细与写入权限')
 })
 
-await test('前端关键流程', '生产成本与委外付款权限独立且提示数据范围冲突', async () => {
+await test('前端关键流程', '生产成本、委外付款与采购分析权限完整且提示数据范围冲突', async () => {
   const appSource = readFileSync(new URL('../frontend/src/App.vue', import.meta.url), 'utf8')
   const accountsSource = readFileSync(new URL('../frontend/src/views/Accounts.vue', import.meta.url), 'utf8')
   const productionSource = readFileSync(new URL('../frontend/src/views/Production.vue', import.meta.url), 'utf8')
   const outsourcingSource = readFileSync(new URL('../frontend/src/views/OutsourcingPayment.vue', import.meta.url), 'utf8')
+  const purchaseSource = readFileSync(new URL('../frontend/src/views/PurchaseAnalysis.vue', import.meta.url), 'utf8')
   const securitySource = readFileSync(new URL('../backend/SecurityGuard.cs', import.meta.url), 'utf8')
+  const scopeSource = readFileSync(new URL('../backend/DataScopeGuard.cs', import.meta.url), 'utf8')
+  const aiScopeSource = readFileSync(new URL('../backend/AiScopedDataTools.cs', import.meta.url), 'utf8')
   assert(productionSource.includes('<h2>生产成本分析</h2>')
-    && outsourcingSource.includes('<h2>委外付款分析</h2>'),
-  '生产成本或委外付款页面缺少页面内标题')
+    && outsourcingSource.includes('<h2>委外付款分析</h2>')
+    && purchaseSource.includes('<h2>采购分析</h2>'),
+  '生产成本、委外付款或采购分析页面缺少页面内标题')
   assert(appSource.includes("{ key: 'prod', permission: 'prod'"), '生产成本未使用独立 prod 权限')
   assert(appSource.includes("{ key: 'outsourcing-payment', permission: 'outsourcing'"), '委外付款未使用独立 outsourcing 权限')
-  assert(accountsSource.includes("['prod', '生产成本']") && accountsSource.includes("['outsourcing', '委外付款']"),
-    '账号设置没有拆分生产成本与委外付款')
+  assert(appSource.includes("{ key: 'purchase-analysis', permission: 'outsourcing'"), '采购分析未复用 outsourcing 权限')
+  assert(purchaseSource.includes('priceSupplierSearch')
+    && purchaseSource.includes('价格环比：降序')
+    && purchaseSource.includes('价格环比：升序')
+    && purchaseSource.includes('priceDirection')
+    && purchaseSource.includes('priceMinChange'),
+  '采购价格变化表缺少供应商搜索、涨跌方向、波动幅度或价格环比排序')
+  assert(accountsSource.includes("['prod', '生产成本']") && accountsSource.includes("['outsourcing', '委外付款/采购分析']"),
+    '账号设置没有正确标记生产成本与采购分析权限')
   assert(accountsSource.includes('数据权限还会二次限制菜单和接口'), '账号设置缺少数据范围冲突说明')
   assert(securitySource.includes('StartsWithSegments("/api/production")) return "prod"')
-    && securitySource.includes('StartsWithSegments("/api/outsourcing-payment")) return "outsourcing"'),
-  '后端接口没有拆分生产成本与委外付款权限')
+    && securitySource.includes('StartsWithSegments("/api/outsourcing-payment")) return "outsourcing"')
+    && securitySource.includes('StartsWithSegments("/api/purchase-analysis")) return "outsourcing"'),
+  '后端接口没有完整保护生产成本、委外付款与采购分析权限')
+  assert(scopeSource.includes('path.StartsWithSegments("/api/purchase-analysis")')
+    && aiScopeSource.includes('HasDeliveryWarehouse')
+    && aiScopeSource.includes('\\"交货仓库\\" LIKE current_setting'),
+  '采购分析未完整接入厂区数据范围和 AI 临时视图隔离')
 })
 
 await test('权限与安全', 'AI SQL 使用专用非超级用户角色并拒绝管理函数', async () => {

@@ -19,6 +19,7 @@ public sealed class AiScopedDataTools
         ["fact_semi_finished_receipt"] = "半成品入库",
         ["fact_semi_finished_cost"] = "半成品成本BOM",
         ["fact_outsourcing_receipt"] = "委外进货",
+        ["fact_purchase_detail"] = "采购明细",
         ["fact_payroll"] = "薪资明细",
         ["fact_labor_allocation"] = "人工工时分摊",
         ["fact_expense"] = "期间费用",
@@ -134,6 +135,8 @@ public sealed class AiScopedDataTools
                         => " WHERE company = current_setting('finance.ai_scope', true)",
                     DataScopeKind.Site when table.HasWarehouseName
                         => " WHERE \"仓库名称\" LIKE current_setting('finance.ai_scope', true) || '%'",
+                    DataScopeKind.Site when table.HasDeliveryWarehouse
+                        => " WHERE \"交货仓库\" LIKE current_setting('finance.ai_scope', true) || '%'",
                     _ => ""
                 };
                 await db.ExecuteAsync(new CommandDefinition(
@@ -295,7 +298,8 @@ public sealed class AiScopedDataTools
             SELECT t.table_name AS ""Name"",
                    bool_or(c.column_name = '公司') AS ""HasCompanyCn"",
                    bool_or(c.column_name = 'company') AS ""HasCompanyEn"",
-                   bool_or(c.column_name = '仓库名称') AS ""HasWarehouseName""
+                   bool_or(c.column_name = '仓库名称') AS ""HasWarehouseName"",
+                   bool_or(c.column_name = '交货仓库') AS ""HasDeliveryWarehouse""
             FROM information_schema.tables t
             JOIN information_schema.columns c
               ON c.table_schema = t.table_schema AND c.table_name = t.table_name
@@ -311,7 +315,7 @@ public sealed class AiScopedDataTools
         return policy.Kind switch
         {
             DataScopeKind.Company => tables.Where(table => table.HasCompanyCn || table.HasCompanyEn).ToList(),
-            DataScopeKind.Site => tables.Where(table => table.HasWarehouseName).ToList(),
+            DataScopeKind.Site => tables.Where(table => table.HasWarehouseName || table.HasDeliveryWarehouse).ToList(),
             DataScopeKind.All => tables,
             _ => []
         };
@@ -325,6 +329,7 @@ public sealed class AiScopedDataTools
         public bool HasCompanyCn { get; init; }
         public bool HasCompanyEn { get; init; }
         public bool HasWarehouseName { get; init; }
+        public bool HasDeliveryWarehouse { get; init; }
     }
 
     sealed class RestrictedRoleState

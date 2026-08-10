@@ -2,12 +2,12 @@
 
 > 安全基线（2026-07-28）：已启用 HttpOnly/SameSite 会话 Cookie、CSRF、服务端模块与 `data_scope` 鉴权、AI 会话与报告隔离、分钟级限流、用量审计、专用 AI 只读数据库角色和运行账号最小权限检查。内部部署不设置 AI 每日费用上限，仍受模型供应商账户额度约束。模型 API Key 使用受保护密钥环静态加密；部署到 HTTPS 环境时必须设置 `Security:Cookies:Secure=true`。
 
-汽车外饰件代工厂经营分析系统。当前版本 **v0.8.2**，19 个功能模块已接入真实 PostgreSQL 数据。
+汽车外饰件代工厂经营分析系统。当前版本 **v0.9.0**，20 个功能模块已接入真实 PostgreSQL 数据。
 
 ## 技术栈
 - 前端：Vue 3 + Vite + ECharts（`frontend/`，端口 5173）
 - 后端：ASP.NET Core (.NET 10) + Npgsql + Dapper（`backend/`，端口 5080）
-- 数据库：PostgreSQL（`localhost:5433` / 库 `postgres`），当前 46 张公共数据表（含导入日志）
+- 数据库：PostgreSQL（`localhost:5433` / 库 `postgres`），采购迁移应用后为 47 张公共数据表（含导入日志）
 
 ## 启动
 双击 `启动.bat` 即可依次检查并启动 PostgreSQL、AI 转发服务、后端和前端；全部连接正常后自动打开系统。重复双击不会重复启动进程，运行日志集中保存在工作区的 `logs/finance-system/`。
@@ -30,6 +30,7 @@ cd frontend && npm install && npm run dev   # http://localhost:5173
 | SKU 盈利 | SKU 直接贡献、费用分摊、经营利润和标准成本偏差 | fact_sales, fact_expense, fact_standard_cost |
 | 生产成本分析 | 入库产值/单位成本/标准差异/人工工时去向与勾稽/委外报废 + 趋势 | fact_finished_goods_receipt, dim_product_price, fact_standard_cost, dim_standard_hours, fact_payroll, fact_labor_allocation, dim_labor_activity, fact_outsourcing_receipt |
 | 委外付款 | 供应商、工艺、价格匹配、报废扣款和付款明细 | fact_outsourcing_receipt, dim_outsourcing_price |
+| 采购分析 | 月度采购、供应商趋势/集中度、退货与开票覆盖、同品号跨月价格变化 | fact_purchase_detail |
 | AI 分析 | 可追溯结论、数据来源/口径、明细跳转和异常 Top10 | 业务事实表 + llm_config |
 | 报告中心 | 采集 AI 结论拼装报告 | ai_report |
 | 预算管理 | 编制/填报/审批 三环节 | app_budget |
@@ -40,7 +41,7 @@ cd frontend && npm install && npm run dev   # http://localhost:5173
 | 大模型配置 | 多厂商模型 CRUD，设默认 | llm_config |
 
 ## 后端接口（backend/Program.cs）
-- 分析：`/api/overview` `/api/cashflow` `/api/inventory2` `/api/cvp` `/api/sku-profitability` `/api/production`
+- 分析：`/api/overview` `/api/cashflow` `/api/inventory2` `/api/cvp` `/api/sku-profitability` `/api/production` `/api/outsourcing-payment` `/api/purchase-analysis`
 - AI：`POST /api/ai/analyze`、`POST /api/ai/stream`、`GET /api/ai/insights`
 - 治理：`/api/data-quality` `/api/monitoring` `/api/database-backups`
 - 应用：`/api/llm` `/api/reports` `/api/budget` `/api/users`
@@ -67,6 +68,12 @@ cd frontend && npm install && npm run dev   # http://localhost:5173
 - 支持按件和按重量两种计价：按件应付=`计价数量 × 单件价格`；按重量应付=`计价数量 × SKU 单位重量 × 元/KG 单价`，退货反向冲减。
 - `dim_outsourcing_weight` 仅供按重量记录使用；按件记录不要求维护重量。付款页面同时展示计算应付、原币价税合计和差异，并可导出逐笔价格来源。
 - 旧版委外价格模板中的“品号”会在导入时兼容转换为“品名”；新模板统一使用委外进货表中的品名作为匹配键。
+
+## 采购分析口径
+- 采购净额取 `fact_purchase_detail.本币税前金额`，退货负数直接冲减；正向验收额只包含异动别为“验收”且金额为正的记录。
+- 跨月未税加权价=`正向本币税前金额 ÷ 正向计价/退货数量`，提供“品号整体”和“同供应商”两种视角，用于识别供应商组合变化。
+- 供应商分析展示采购额、占比、最近活跃月趋势、CR5、开票覆盖和退货率；厂区账号按 `交货仓库` 前缀隔离。
+- 导入模板为 `templates/采购明细导入模板.csv`，页面执行模拟校验、二次确认和原表快照后才正式导入。
 
 ## 关键口径
 - 期间：`订单时间`/`月份`/`日期` 为文本月末日期，按 `substring(...,1,7)` 过滤

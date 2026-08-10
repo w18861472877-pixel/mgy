@@ -94,6 +94,10 @@ export const runRestoreDrill = fileName => api.post(`/database-backups/${encodeU
 export const getProduction = (period) => api.get('/production', { params: { period } }).then(r => r.data)
 export const getOutsourcingPayment = (period, includeDetails = false) =>
   api.get('/outsourcing-payment', { params: { period, includeDetails } }).then(r => r.data)
+export const getPurchaseAnalysis = period =>
+  api.get('/purchase-analysis', { params: { period } }).then(r => r.data)
+export const exportPurchasePriceChanges = period =>
+  api.get('/purchase-analysis/price-change-export', { params: { period }, responseType: 'blob', timeout: 180000 })
 export const getCashFlow = (period, company) => api.get('/cashflow', { params: { period, company } }).then(r => r.data)
 
 export const aiAnalyze = (question, period, company) => api.post('/ai/analyze', { question, period, company }).then(r => r.data)

@@ -202,6 +202,7 @@ public static class SecurityGuard
         if (path.StartsWithSegments("/api/cvp")) return "cvp";
         if (path.StartsWithSegments("/api/production")) return "prod";
         if (path.StartsWithSegments("/api/outsourcing-payment")) return "outsourcing";
+        if (path.StartsWithSegments("/api/purchase-analysis")) return "outsourcing";
         if (path == "/api/detail/import" || path == "/api/detail/import-template") return "dataio";
         if (path.StartsWithSegments("/api/detail")) return "detailview";
         if (path.StartsWithSegments("/api/sales-cost"))

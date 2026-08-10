@@ -807,7 +807,7 @@ static string NormCompany(string? c) => string.IsNullOrWhiteSpace(c) || c == "al
 static string CompanyAnd(string company, string col = "公司")
     => company == "all" ? "" : $" AND \"{col}\"='{company.Replace("'", "''")}'";
 
-app.MapGet("/", () => Results.Ok(new { ok = true, service = "FinanceApi v0.8.2" }));
+app.MapGet("/", () => Results.Ok(new { ok = true, service = "FinanceApi v0.9.0" }));
 app.MapGet("/api/health", async () =>
 {
     try { using var db = Db(); await db.ExecuteScalarAsync<int>("SELECT 1"); return Results.Ok(new { db = "ok" }); }
@@ -824,6 +824,7 @@ app.MapGet("/api/overview/periods", async () =>
             UNION SELECT {YmExpr("日期")} FROM fact_finished_goods_receipt WHERE ""日期"" IS NOT NULL
             UNION SELECT {YmExpr("日期")} FROM fact_semi_finished_receipt WHERE ""日期"" IS NOT NULL
             UNION SELECT {YmExpr("验收/退货日")} FROM fact_outsourcing_receipt WHERE ""验收/退货日"" IS NOT NULL
+            UNION SELECT {YmExpr("验收/退货日")} FROM fact_purchase_detail WHERE ""验收/退货日"" IS NOT NULL
             UNION SELECT {YmExpr("月份")} FROM fact_payroll WHERE ""月份"" IS NOT NULL
         ) t WHERE ym ~ '^\d{{4}}-\d{{2}}$' ORDER BY ym DESC"));
 });
@@ -1994,6 +1995,35 @@ static async Task<SalesPricingNormalization> NormalizeSalesCsvForImportAsync(
 static async Task ValidateImportedTableAsync(NpgsqlConnection db, NpgsqlTransaction tx, string table,
     CancellationToken cancellationToken)
 {
+    if (string.Equals(table, "fact_purchase_detail", StringComparison.OrdinalIgnoreCase))
+    {
+        await db.ExecuteAsync(new CommandDefinition(@"
+            UPDATE fact_purchase_detail
+            SET ""供应商编号""=btrim(COALESCE(""供应商编号"",'')),
+                ""供应商简称""=NULLIF(btrim(COALESCE(""供应商简称"",'')),''),
+                ""验收/退货日""=btrim(COALESCE(""验收/退货日"",'')),
+                ""品号""=btrim(COALESCE(""品号"",'')),
+                ""品名""=NULLIF(btrim(COALESCE(""品名"",'')),''),
+                ""异动别""=btrim(COALESCE(""异动别"",'')),
+                ""单位""=NULLIF(btrim(COALESCE(""单位"",'')),''),
+                ""币种""=COALESCE(NULLIF(upper(btrim(""币种"")),''),'RMB'),
+                ""交货仓库""=NULLIF(btrim(COALESCE(""交货仓库"",'')),'')",
+            transaction: tx, cancellationToken: cancellationToken));
+        var invalid = await db.ExecuteScalarAsync<string?>(new CommandDefinition(@"
+            SELECT CONCAT('供应商=',COALESCE(""供应商编号"",''),', 品号=',COALESCE(""品号"",''),', 日期=',COALESCE(""验收/退货日"",''),', 异动=',COALESCE(""异动别"",''))
+            FROM fact_purchase_detail
+            WHERE COALESCE(""供应商编号"",'')=''
+               OR COALESCE(""品号"",'')=''
+               OR COALESCE(""验收/退货日"",'')!~ '^\d{4}-\d{1,2}-\d{1,2}$'
+               OR ""异动别"" NOT IN ('验收','退货')
+               OR COALESCE(""汇率"",0)<=0
+               OR (""异动别""='验收' AND (COALESCE(""计价/退货数量"",0)<0 OR COALESCE(""本币税前金额"",0)<0))
+               OR (""异动别""='退货' AND (COALESCE(""计价/退货数量"",0)>0 OR COALESCE(""本币税前金额"",0)>0))
+            LIMIT 1", transaction: tx, cancellationToken: cancellationToken));
+        if (!string.IsNullOrWhiteSpace(invalid))
+            throw new InvalidDataException($"采购明细校验失败：{invalid}；请检查供应商、品号、日期、验收/退货方向、汇率以及数量/金额符号");
+        return;
+    }
     if (string.Equals(table, "dim_inventory_cost_mapping", StringComparison.OrdinalIgnoreCase))
     {
         await db.ExecuteAsync(new CommandDefinition(@"
@@ -2264,6 +2294,7 @@ static string TableCnName(string table) => table switch
     "fact_semi_finished_receipt" => "半成品入库",
     "fact_semi_finished_cost" => "半成品成本BOM",
     "fact_outsourcing_receipt" => "委外进货",
+    "fact_purchase_detail" => "采购明细",
     "fact_payroll" => "薪资明细",
     "fact_labor_allocation" => "人工工时分摊",
     "fact_expense" => "期间费用",
@@ -2489,6 +2520,7 @@ app.MapGet("/api/detail/import-template", (HttpContext ctx, string table, string
     var isStandardCost = string.Equals(table, "fact_standard_cost", StringComparison.OrdinalIgnoreCase);
     var isOutsourcingPrice = string.Equals(table, "dim_outsourcing_price", StringComparison.OrdinalIgnoreCase);
     var isOutsourcingWeight = string.Equals(table, "dim_outsourcing_weight", StringComparison.OrdinalIgnoreCase);
+    var isPurchase = string.Equals(table, "fact_purchase_detail", StringComparison.OrdinalIgnoreCase);
     if (isInventoryCostMapping)
     {
         if (string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase))
@@ -2512,10 +2544,20 @@ app.MapGet("/api/detail/import-template", (HttpContext ctx, string table, string
         return Results.File(mappingTemplatePath,
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", mappingTemplateName);
     }
-    if (isSales || isProduct || isProductPrice || isStandardCost || isOutsourcingPrice || isOutsourcingWeight)
+    if (isSales || isProduct || isProductPrice || isStandardCost || isOutsourcingPrice || isOutsourcingWeight || isPurchase)
     {
         var columns = isSales
             ? new[] { "产品类别", "订单时间", "SKU", "SKU2", "原单价", "折扣", "销售单价", "数量", "销售价格", "公司" }
+            : isPurchase
+                ? new[]
+                {
+                    "供应商编号", "供应商简称", "验收/退货日", "品    号", "供应商品号", "品    名", "规    格", "异动别",
+                    "验收/退货单号", "验收数量", "验退数量", "计价/退货数量", "单位", "小单位", "币种", "汇率", "单价",
+                    "原币税前金额", "采购单号", "供应商单号", "交货仓库", "采购人员", "开票", "暂不付款", "备    注",
+                    "原币税额", "本币税前金额", "本币税额", "验收包装数量", "验退包装数量", "包装数量", "包装单位",
+                    "扣款说明", "发票号码", "已开票数量", "原币金额", "本币金额", "破坏数量", "报废数量", "破坏包装数量",
+                    "报废包装数量", "退货数量", "类    型"
+                }
             : isProduct
                 ? DimProductImportColumns().ToArray()
             : isProductPrice
@@ -2526,6 +2568,7 @@ app.MapGet("/api/detail/import-template", (HttpContext ctx, string table, string
                 ? new[] { "工艺编号", "项目名称", "委外供应商", "品名", "计价方式", "单位", "单价", "生效日期", "失效日期" }
                 : new[] { "品号", "品名", "重量", "单位" };
         var generatedTemplateName = isSales ? "销售明细导入模板.csv"
+            : isPurchase ? "采购明细导入模板.csv"
             : isProduct ? "成品SKU主数据导入模板.csv"
             : isProductPrice ? "成品销售价格历史导入模板.csv"
             : isStandardCost ? "标准成本历史导入模板.csv"
@@ -5642,6 +5685,286 @@ app.MapGet("/api/outsourcing-payment", async (HttpContext httpCtx, string? perio
     catch (Exception ex) { return Results.Problem(ex.ToString()); }
 });
 
+// ============ 采购分析 ============
+app.MapGet("/api/purchase-analysis", async (HttpContext ctx, string? period) =>
+{
+    try
+    {
+        period = NormPeriod(period);
+        var policy = DataScopeGuard.Current(ctx);
+        var siteAnd = policy.Kind == DataScopeKind.Site && !string.IsNullOrWhiteSpace(policy.Value)
+            ? $" AND COALESCE(p.\"交货仓库\",'') LIKE '{policy.Value.Replace("'", "''")}%'"
+            : "";
+        var purchaseFilter = Where(period, "验收/退货日").Replace("\"验收/退货日\"", "p.\"验收/退货日\"") + siteAnd;
+        var baseCte = $@"
+            WITH purchase_base AS (
+                SELECT
+                    {YmExpr("验收/退货日").Replace("\"验收/退货日\"", "p.\"验收/退货日\"")} AS ym,
+                    btrim(COALESCE(p.""供应商编号"",'')) AS supplier_code,
+                    COALESCE(NULLIF(btrim(p.""供应商简称""),''),btrim(COALESCE(p.""供应商编号"",'')),'未命名供应商') AS supplier_name,
+                    btrim(COALESCE(p.""品号"",'')) AS item_code,
+                    COALESCE(NULLIF(btrim(p.""品名""),''),btrim(COALESCE(p.""品号"",'')),'未命名物料') AS item_name,
+                    COALESCE(NULLIF(btrim(p.""规格""),''),'') AS specification,
+                    COALESCE(NULLIF(btrim(p.""单位""),''),'未注明') AS unit,
+                    btrim(COALESCE(p.""异动别"",'')) AS movement,
+                    COALESCE(p.""计价/退货数量"",0)::numeric AS priced_qty,
+                    COALESCE(p.""本币税前金额"",0)::numeric AS tax_exclusive_amount,
+                    COALESCE(p.""本币金额"",0)::numeric AS tax_inclusive_amount,
+                    upper(btrim(COALESCE(p.""开票"",''))) AS invoiced,
+                    upper(btrim(COALESCE(p.""暂不付款"",''))) AS payment_hold,
+                    COALESCE(p.""破坏数量"",0)::numeric + COALESCE(p.""报废数量"",0)::numeric AS quality_qty
+                FROM fact_purchase_detail p
+                WHERE {purchaseFilter}
+            )";
+
+        var sql = $@"
+            {baseCte}
+            SELECT
+                COALESCE(SUM(tax_exclusive_amount),0)::float8 AS ""NetAmount"",
+                COALESCE(SUM(tax_inclusive_amount),0)::float8 AS ""TaxInclusiveAmount"",
+                COALESCE(SUM(tax_exclusive_amount) FILTER (WHERE movement='验收' AND tax_exclusive_amount>0),0)::float8 AS ""ReceiptAmount"",
+                COALESCE(-SUM(tax_exclusive_amount) FILTER (WHERE movement='退货' OR tax_exclusive_amount<0),0)::float8 AS ""ReturnAmount"",
+                COALESCE(SUM(tax_exclusive_amount) FILTER (WHERE movement='验收' AND tax_exclusive_amount>0 AND invoiced='Y'),0)::float8 AS ""InvoicedAmount"",
+                COALESCE(SUM(tax_exclusive_amount) FILTER (WHERE movement='验收' AND tax_exclusive_amount>0 AND payment_hold='Y'),0)::float8 AS ""PaymentHoldAmount"",
+                COALESCE(SUM(priced_qty),0)::float8 AS ""NetQuantity"",
+                COALESCE(SUM(quality_qty),0)::float8 AS ""QualityQuantity"",
+                COUNT(*)::bigint AS ""RowCount"",
+                COUNT(DISTINCT NULLIF(supplier_code,''))::int AS ""SupplierCount"",
+                COUNT(DISTINCT NULLIF(item_code,''))::int AS ""ItemCount"",
+                (SELECT COUNT(*)::int FROM (
+                    SELECT item_code,unit FROM purchase_base
+                    WHERE movement='验收' AND priced_qty>0 AND tax_exclusive_amount>0 AND item_code<>''
+                    GROUP BY item_code,unit HAVING COUNT(DISTINCT ym)>=2
+                ) comparable) AS ""ComparableItemCount""
+            FROM purchase_base;
+
+            {baseCte}, monthly_base AS (
+                SELECT ym,
+                       COALESCE(SUM(tax_exclusive_amount),0)::float8 AS net_amount,
+                       COALESCE(SUM(tax_exclusive_amount) FILTER (WHERE movement='验收' AND tax_exclusive_amount>0),0)::float8 AS receipt_amount,
+                       COALESCE(-SUM(tax_exclusive_amount) FILTER (WHERE movement='退货' OR tax_exclusive_amount<0),0)::float8 AS return_amount,
+                       COALESCE(SUM(tax_exclusive_amount) FILTER (WHERE movement='验收' AND tax_exclusive_amount>0 AND invoiced='Y'),0)::float8 AS invoiced_amount,
+                       COUNT(DISTINCT NULLIF(supplier_code,''))::int AS supplier_count,
+                       COUNT(DISTINCT NULLIF(item_code,''))::int AS item_count
+                FROM purchase_base WHERE ym ~ '^\d{{4}}-\d{{2}}$' GROUP BY ym
+            )
+            SELECT ym AS ""Ym"", net_amount AS ""NetAmount"", receipt_amount AS ""ReceiptAmount"",
+                   return_amount AS ""ReturnAmount"", invoiced_amount AS ""InvoicedAmount"",
+                   supplier_count AS ""SupplierCount"", item_count AS ""ItemCount"",
+                   CASE WHEN ABS(LAG(net_amount) OVER (ORDER BY ym))>0.000001
+                        THEN (net_amount-LAG(net_amount) OVER (ORDER BY ym))/ABS(LAG(net_amount) OVER (ORDER BY ym)) END::float8 AS ""MomRate""
+            FROM monthly_base ORDER BY ym;
+
+            {baseCte}, supplier_month AS (
+                SELECT supplier_code,MAX(supplier_name) AS supplier_name,ym,
+                       COALESCE(SUM(tax_exclusive_amount),0)::float8 AS amount
+                FROM purchase_base WHERE supplier_code<>'' GROUP BY supplier_code,ym
+            ), supplier_ranked AS (
+                SELECT *,ROW_NUMBER() OVER (PARTITION BY supplier_code ORDER BY ym DESC) AS rn
+                FROM supplier_month
+            ), supplier_total AS (
+                SELECT supplier_code,MAX(supplier_name) AS supplier_name,
+                       COALESCE(SUM(tax_exclusive_amount),0)::float8 AS amount,
+                       COALESCE(SUM(tax_exclusive_amount) FILTER (WHERE movement='验收' AND tax_exclusive_amount>0),0)::float8 AS receipt_amount,
+                       COALESCE(-SUM(tax_exclusive_amount) FILTER (WHERE movement='退货' OR tax_exclusive_amount<0),0)::float8 AS return_amount,
+                       COALESCE(SUM(tax_exclusive_amount) FILTER (WHERE movement='验收' AND tax_exclusive_amount>0 AND invoiced='Y'),0)::float8 AS invoiced_amount,
+                       COUNT(DISTINCT NULLIF(item_code,''))::int AS item_count,
+                       COUNT(DISTINCT ym)::int AS active_months,
+                       COUNT(*)::bigint AS row_count
+                FROM purchase_base WHERE supplier_code<>'' GROUP BY supplier_code
+            )
+            SELECT t.supplier_code AS ""SupplierCode"",t.supplier_name AS ""SupplierName"",
+                   t.amount AS ""Amount"",t.receipt_amount AS ""ReceiptAmount"",t.return_amount AS ""ReturnAmount"",
+                   t.invoiced_amount AS ""InvoicedAmount"",t.item_count AS ""ItemCount"",t.active_months AS ""ActiveMonths"",
+                   t.row_count AS ""RowCount"",
+                   MAX(r.ym) FILTER (WHERE r.rn=1) AS ""CurrentMonth"",
+                   COALESCE(MAX(r.amount) FILTER (WHERE r.rn=1),0)::float8 AS ""CurrentAmount"",
+                   MAX(r.ym) FILTER (WHERE r.rn=2) AS ""PreviousMonth"",
+                   COALESCE(MAX(r.amount) FILTER (WHERE r.rn=2),0)::float8 AS ""PreviousAmount""
+            FROM supplier_total t LEFT JOIN supplier_ranked r ON r.supplier_code=t.supplier_code AND r.rn<=2
+            GROUP BY t.supplier_code,t.supplier_name,t.amount,t.receipt_amount,t.return_amount,t.invoiced_amount,t.item_count,t.active_months,t.row_count
+            ORDER BY ABS(t.amount) DESC,t.supplier_code;
+
+            {baseCte}, positive AS (
+                SELECT * FROM purchase_base
+                WHERE movement='验收' AND priced_qty>0 AND tax_exclusive_amount>0 AND item_code<>''
+            ), item_month AS (
+                SELECT item_code,MAX(item_name) AS item_name,MAX(specification) AS specification,unit,ym,
+                       SUM(tax_exclusive_amount)::float8 AS amount,SUM(priced_qty)::float8 AS qty,
+                       (SUM(tax_exclusive_amount)/NULLIF(SUM(priced_qty),0))::float8 AS price,
+                       COUNT(DISTINCT supplier_code)::int AS supplier_count
+                FROM positive GROUP BY item_code,unit,ym
+            ), ranked AS (
+                SELECT *,ROW_NUMBER() OVER (PARTITION BY item_code,unit ORDER BY ym DESC) AS rn
+                FROM item_month
+            )
+            SELECT item_code AS ""ItemCode"",MAX(item_name) AS ""ItemName"",MAX(specification) AS ""Specification"",unit AS ""Unit"",
+                   '' AS ""SupplierCode"",'' AS ""SupplierName"",COUNT(*)::int AS ""ComparableMonths"",
+                   MAX(ym) FILTER (WHERE rn=1) AS ""CurrentMonth"",MAX(price) FILTER (WHERE rn=1)::float8 AS ""CurrentPrice"",
+                   MAX(qty) FILTER (WHERE rn=1)::float8 AS ""CurrentQuantity"",MAX(supplier_count) FILTER (WHERE rn=1)::int AS ""CurrentSupplierCount"",
+                   MAX(ym) FILTER (WHERE rn=2) AS ""PreviousMonth"",MAX(price) FILTER (WHERE rn=2)::float8 AS ""PreviousPrice"",
+                   MAX(qty) FILTER (WHERE rn=2)::float8 AS ""PreviousQuantity"",MAX(supplier_count) FILTER (WHERE rn=2)::int AS ""PreviousSupplierCount"",
+                   CASE WHEN ABS(MAX(price) FILTER (WHERE rn=2))>0.000001
+                        THEN (MAX(price) FILTER (WHERE rn=1)-MAX(price) FILTER (WHERE rn=2))/ABS(MAX(price) FILTER (WHERE rn=2)) END::float8 AS ""ChangeRate"",
+                   ((MAX(price) FILTER (WHERE rn=1)-MAX(price) FILTER (WHERE rn=2))*MAX(qty) FILTER (WHERE rn=1))::float8 AS ""PriceImpact"",
+                   SUM(amount)::float8 AS ""Amount""
+            FROM ranked GROUP BY item_code,unit HAVING COUNT(*)>=2
+            ORDER BY ABS(CASE WHEN ABS(MAX(price) FILTER (WHERE rn=2))>0.000001
+                              THEN (MAX(price) FILTER (WHERE rn=1)-MAX(price) FILTER (WHERE rn=2))/ABS(MAX(price) FILTER (WHERE rn=2)) END) DESC NULLS LAST,
+                     ABS(SUM(amount)) DESC LIMIT 500;
+
+            {baseCte}, positive AS (
+                SELECT * FROM purchase_base
+                WHERE movement='验收' AND priced_qty>0 AND tax_exclusive_amount>0 AND item_code<>'' AND supplier_code<>''
+            ), supplier_item_month AS (
+                SELECT item_code,MAX(item_name) AS item_name,MAX(specification) AS specification,unit,supplier_code,MAX(supplier_name) AS supplier_name,ym,
+                       SUM(tax_exclusive_amount)::float8 AS amount,SUM(priced_qty)::float8 AS qty,
+                       (SUM(tax_exclusive_amount)/NULLIF(SUM(priced_qty),0))::float8 AS price
+                FROM positive GROUP BY item_code,unit,supplier_code,ym
+            ), ranked AS (
+                SELECT *,ROW_NUMBER() OVER (PARTITION BY item_code,unit,supplier_code ORDER BY ym DESC) AS rn
+                FROM supplier_item_month
+            )
+            SELECT item_code AS ""ItemCode"",MAX(item_name) AS ""ItemName"",MAX(specification) AS ""Specification"",unit AS ""Unit"",
+                   supplier_code AS ""SupplierCode"",MAX(supplier_name) AS ""SupplierName"",COUNT(*)::int AS ""ComparableMonths"",
+                   MAX(ym) FILTER (WHERE rn=1) AS ""CurrentMonth"",MAX(price) FILTER (WHERE rn=1)::float8 AS ""CurrentPrice"",
+                   MAX(qty) FILTER (WHERE rn=1)::float8 AS ""CurrentQuantity"",1 AS ""CurrentSupplierCount"",
+                   MAX(ym) FILTER (WHERE rn=2) AS ""PreviousMonth"",MAX(price) FILTER (WHERE rn=2)::float8 AS ""PreviousPrice"",
+                   MAX(qty) FILTER (WHERE rn=2)::float8 AS ""PreviousQuantity"",1 AS ""PreviousSupplierCount"",
+                   CASE WHEN ABS(MAX(price) FILTER (WHERE rn=2))>0.000001
+                        THEN (MAX(price) FILTER (WHERE rn=1)-MAX(price) FILTER (WHERE rn=2))/ABS(MAX(price) FILTER (WHERE rn=2)) END::float8 AS ""ChangeRate"",
+                   ((MAX(price) FILTER (WHERE rn=1)-MAX(price) FILTER (WHERE rn=2))*MAX(qty) FILTER (WHERE rn=1))::float8 AS ""PriceImpact"",
+                   SUM(amount)::float8 AS ""Amount""
+            FROM ranked GROUP BY item_code,unit,supplier_code HAVING COUNT(*)>=2
+            ORDER BY ABS(CASE WHEN ABS(MAX(price) FILTER (WHERE rn=2))>0.000001
+                              THEN (MAX(price) FILTER (WHERE rn=1)-MAX(price) FILTER (WHERE rn=2))/ABS(MAX(price) FILTER (WHERE rn=2)) END) DESC NULLS LAST,
+                     ABS(SUM(amount)) DESC LIMIT 500";
+
+        await using var db = Db();
+        using var grid = await db.QueryMultipleAsync(sql);
+        var summary = await grid.ReadSingleAsync<PurchaseAnalysisSummary>();
+        var monthly = (await grid.ReadAsync<PurchaseAnalysisMonth>()).ToList();
+        var suppliers = (await grid.ReadAsync<PurchaseSupplierRow>()).ToList();
+        var itemPriceChanges = (await grid.ReadAsync<PurchasePriceRow>()).ToList();
+        var supplierItemPriceChanges = (await grid.ReadAsync<PurchasePriceRow>()).ToList();
+        var topFiveAmount = suppliers.OrderByDescending(x => x.Amount).Take(5).Sum(x => x.Amount);
+
+        return Results.Ok(new
+        {
+            period,
+            scope = policy.Label,
+            calculation = "采购额统一取本币税前金额并让退货负数直接冲减；正向采购额只取验收且金额为正的记录。跨月未税加权价=正向本币税前金额÷正向计价/退货数量，按品号+单位比较最近两个有数据月份；同供应商视图进一步固定供应商，减少供应商组合变化干扰。开票覆盖率按正向采购额计算，不代表已经付款。",
+            dataSources = new[] { "fact_purchase_detail.验收/退货日/供应商编号/品号/单位", "fact_purchase_detail.计价/退货数量/本币税前金额/本币金额", "fact_purchase_detail.开票/暂不付款/交货仓库" },
+            summary = new
+            {
+                netAmount = summary.NetAmount,
+                taxInclusiveAmount = summary.TaxInclusiveAmount,
+                receiptAmount = summary.ReceiptAmount,
+                returnAmount = summary.ReturnAmount,
+                returnRate = summary.ReceiptAmount == 0 ? 0 : summary.ReturnAmount / summary.ReceiptAmount,
+                invoicedAmount = summary.InvoicedAmount,
+                invoiceCoverage = summary.ReceiptAmount == 0 ? 0 : summary.InvoicedAmount / summary.ReceiptAmount,
+                paymentHoldAmount = summary.PaymentHoldAmount,
+                netQuantity = summary.NetQuantity,
+                qualityQuantity = summary.QualityQuantity,
+                rowCount = summary.RowCount,
+                supplierCount = summary.SupplierCount,
+                itemCount = summary.ItemCount,
+                comparableItemCount = summary.ComparableItemCount,
+                topFiveConcentration = summary.NetAmount <= 0 ? 0 : topFiveAmount / summary.NetAmount
+            },
+            monthly = monthly.Select(x => new
+            {
+                ym = x.Ym,
+                netAmount = x.NetAmount,
+                receiptAmount = x.ReceiptAmount,
+                returnAmount = x.ReturnAmount,
+                invoicedAmount = x.InvoicedAmount,
+                invoiceCoverage = x.ReceiptAmount == 0 ? 0 : x.InvoicedAmount / x.ReceiptAmount,
+                supplierCount = x.SupplierCount,
+                itemCount = x.ItemCount,
+                momRate = x.MomRate
+            }),
+            suppliers = suppliers.Select(x => new
+            {
+                supplierCode = x.SupplierCode,
+                supplierName = x.SupplierName,
+                amount = x.Amount,
+                share = summary.NetAmount <= 0 ? 0 : x.Amount / summary.NetAmount,
+                receiptAmount = x.ReceiptAmount,
+                returnAmount = x.ReturnAmount,
+                returnRate = x.ReceiptAmount == 0 ? 0 : x.ReturnAmount / x.ReceiptAmount,
+                invoicedAmount = x.InvoicedAmount,
+                invoiceCoverage = x.ReceiptAmount == 0 ? 0 : x.InvoicedAmount / x.ReceiptAmount,
+                itemCount = x.ItemCount,
+                activeMonths = x.ActiveMonths,
+                rowCount = x.RowCount,
+                currentMonth = x.CurrentMonth,
+                currentAmount = x.CurrentAmount,
+                previousMonth = x.PreviousMonth,
+                previousAmount = x.PreviousAmount,
+                trendRate = Math.Abs(x.PreviousAmount) < 0.000001 ? (double?)null : (x.CurrentAmount - x.PreviousAmount) / Math.Abs(x.PreviousAmount)
+            }),
+            itemPriceChanges,
+            supplierItemPriceChanges
+        });
+    }
+    catch (Exception ex) { return Results.Problem(ex.ToString()); }
+});
+
+app.MapGet("/api/purchase-analysis/price-change-export", async (HttpContext ctx, string? period) =>
+{
+    period = NormPeriod(period);
+    var policy = DataScopeGuard.Current(ctx);
+    var siteAnd = policy.Kind == DataScopeKind.Site && !string.IsNullOrWhiteSpace(policy.Value)
+        ? $" AND COALESCE(p.\"交货仓库\",'') LIKE '{policy.Value.Replace("'", "''")}%'"
+        : "";
+    var purchaseFilter = Where(period, "验收/退货日").Replace("\"验收/退货日\"", "p.\"验收/退货日\"") + siteAnd;
+    await using var db = Db();
+    await db.OpenAsync(ctx.RequestAborted);
+    var fileName = $"purchase_price_changes_{DateTime.Now:yyyyMMdd_HHmmss}.csv";
+    ctx.Response.ContentType = "text/csv; charset=utf-8";
+    ctx.Response.Headers.ContentDisposition = $"attachment; filename=\"{fileName}\"";
+    ctx.Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+    await ctx.Response.Body.WriteAsync(Encoding.UTF8.GetPreamble(), ctx.RequestAborted);
+    using var reader = await db.BeginTextExportAsync($@"
+        COPY (
+            WITH monthly AS (
+                SELECT {YmExpr("验收/退货日").Replace("\"验收/退货日\"", "p.\"验收/退货日\"")} AS 月份,
+                       btrim(p.""品号"") AS 品号,
+                       MAX(NULLIF(btrim(p.""品名""),'')) AS 品名,
+                       MAX(NULLIF(btrim(p.""规格""),'')) AS 规格,
+                       COALESCE(NULLIF(btrim(p.""单位""),''),'未注明') AS 单位,
+                       btrim(p.""供应商编号"") AS 供应商编号,
+                       MAX(NULLIF(btrim(p.""供应商简称""),'')) AS 供应商简称,
+                       SUM(p.""本币税前金额"")::numeric AS 本币税前金额,
+                       SUM(p.""计价/退货数量"")::numeric AS 计价数量,
+                       SUM(p.""本币税前金额"")/NULLIF(SUM(p.""计价/退货数量""),0) AS 未税加权均价
+                FROM fact_purchase_detail p
+                WHERE {purchaseFilter}
+                  AND p.""异动别""='验收' AND p.""计价/退货数量"">0 AND p.""本币税前金额"">0
+                  AND COALESCE(btrim(p.""品号""),'')<>'' AND COALESCE(btrim(p.""供应商编号""),'')<>''
+                GROUP BY 1,btrim(p.""品号""),COALESCE(NULLIF(btrim(p.""单位""),''),'未注明'),btrim(p.""供应商编号"")
+            ), compared AS (
+                SELECT *,LAG(月份) OVER (PARTITION BY 品号,单位,供应商编号 ORDER BY 月份) AS 上期月份,
+                         LAG(未税加权均价) OVER (PARTITION BY 品号,单位,供应商编号 ORDER BY 月份) AS 上期未税加权均价
+                FROM monthly
+            )
+            SELECT 月份,上期月份,品号,品名,规格,单位,供应商编号,供应商简称,计价数量,本币税前金额,
+                   未税加权均价,上期未税加权均价,
+                   (未税加权均价/NULLIF(上期未税加权均价,0)-1) AS 价格环比,
+                   (未税加权均价-上期未税加权均价)*计价数量 AS 本期价格影响额
+            FROM compared WHERE 上期未税加权均价 IS NOT NULL
+            ORDER BY ABS(未税加权均价/NULLIF(上期未税加权均价,0)-1) DESC NULLS LAST,月份 DESC,品号,供应商编号
+        ) TO STDOUT WITH (FORMAT csv, HEADER true)", ctx.RequestAborted);
+    await using var writer = new StreamWriter(ctx.Response.Body, new UTF8Encoding(false), 81920, leaveOpen: true);
+    var buffer = new char[81920];
+    int read;
+    while ((read = await reader.ReadAsync(buffer.AsMemory(), ctx.RequestAborted)) > 0)
+        await writer.WriteAsync(buffer.AsMemory(0, read), ctx.RequestAborted);
+    await writer.FlushAsync(ctx.RequestAborted);
+});
+
 // ============ 大模型配置 ============
 app.MapGet("/api/llm", async (HttpContext ctx) =>
 {
@@ -7434,6 +7757,23 @@ record CashTrendRow(string Ym, double Income, double Payment, double Net);
 record CashBreakdownRow(string Name, double Income, double Payment, double Net, long RowCount);
 record CashItemRow(string Name, string Category, double Income, double Payment, double Net, long RowCount);
 record CashDetailRow(string Month, string Company, string Category, string Item, string Counterparty, string Summary, double Income, double Payment, double Net);
+record PurchaseAnalysisSummary(
+    double NetAmount, double TaxInclusiveAmount, double ReceiptAmount, double ReturnAmount,
+    double InvoicedAmount, double PaymentHoldAmount, double NetQuantity, double QualityQuantity,
+    long RowCount, int SupplierCount, int ItemCount, int ComparableItemCount);
+record PurchaseAnalysisMonth(
+    string Ym, double NetAmount, double ReceiptAmount, double ReturnAmount, double InvoicedAmount,
+    int SupplierCount, int ItemCount, double? MomRate);
+record PurchaseSupplierRow(
+    string SupplierCode, string SupplierName, double Amount, double ReceiptAmount, double ReturnAmount,
+    double InvoicedAmount, int ItemCount, int ActiveMonths, long RowCount,
+    string? CurrentMonth, double CurrentAmount, string? PreviousMonth, double PreviousAmount);
+record PurchasePriceRow(
+    string ItemCode, string ItemName, string Specification, string Unit,
+    string SupplierCode, string SupplierName, int ComparableMonths,
+    string CurrentMonth, double CurrentPrice, double CurrentQuantity, int CurrentSupplierCount,
+    string PreviousMonth, double PreviousPrice, double PreviousQuantity, int PreviousSupplierCount,
+    double? ChangeRate, double PriceImpact, double Amount);
 record CvpCostSplit(double FixedCost, double VariableExpense);
 record CvpSkuMetric(string Sku2, long Qty, double Rev, double VarCost, double Cm, double CmRatio);
 record CvpResult(

@@ -15,6 +15,7 @@ const DetailQuery = defineAsyncComponent(() => import('./views/DetailQuery.vue')
 const Inventory = defineAsyncComponent(() => import('./views/Inventory.vue'))
 const LlmConfig = defineAsyncComponent(() => import('./views/LlmConfig.vue'))
 const OutsourcingPayment = defineAsyncComponent(() => import('./views/OutsourcingPayment.vue'))
+const PurchaseAnalysis = defineAsyncComponent(() => import('./views/PurchaseAnalysis.vue'))
 const Production = defineAsyncComponent(() => import('./views/Production.vue'))
 const Overview = defineAsyncComponent(() => import('./views/OverviewMetrics.vue'))
 const SalesAnalysis = defineAsyncComponent(() => import('./views/SalesAnalysis.vue'))
@@ -104,6 +105,7 @@ const groups = [
       { key: 'sku-profitability', permission: 'overview', icon: '◇', name: 'SKU 盈利', comp: SkuProfitability, period: true },
       { key: 'prod', permission: 'prod', icon: '▣', name: '生产成本', comp: Production, period: true },
       { key: 'outsourcing-payment', permission: 'outsourcing', icon: '￥', name: '委外付款', comp: OutsourcingPayment, period: true },
+      { key: 'purchase-analysis', permission: 'outsourcing', icon: '购', name: '采购分析', comp: PurchaseAnalysis, period: true },
       { key: 'ai', permission: 'ai', icon: '✦', name: 'AI 分析', comp: Ai, period: true },
       { key: 'report', permission: 'ai', icon: '☰', name: '报告中心', comp: ReportCenter, period: true }
     ]
@@ -146,7 +148,7 @@ function scopeAllows(item) {
   if (companies.value.includes(scope)) {
     return ['overview', 'cashflow', 'cvp', 'sales-analysis', 'sku-profitability', 'budget-compose', 'budget-fill', 'budget-approve', 'ai', 'report'].includes(item.key)
   }
-  if (scope.endsWith('厂区')) return ['outsourcing-payment', 'ai', 'report'].includes(item.key)
+  if (scope.endsWith('厂区')) return ['outsourcing-payment', 'purchase-analysis', 'ai', 'report'].includes(item.key)
   return false
 }
 
@@ -626,7 +628,7 @@ function closeMobilePanelsOnDesktop() {
           </div>
         </nav>
 
-        <div class="foot foot-light">v0.8.2 · 已接 PG 5433</div>
+        <div class="foot foot-light">v0.9.0 · 已接 PG 5433</div>
       </aside>
 
       <div class="main main-light">

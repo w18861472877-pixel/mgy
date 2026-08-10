@@ -1,7 +1,7 @@
 # 财务经营分析系统 · AI 接手必读
 
 > 更新日期：2026-07-31
-> 项目版本：v0.8.2
+> 项目版本：v0.9.0
 > 项目根目录：`D:\mgy\财务经营分析系统`  
 > 用途：让新接手的 AI 在修改代码前，快速理解系统结构、业务数据、权限、安全边界、运行方式和高风险区域。
 
@@ -58,7 +58,7 @@ flowchart LR
 - 47 张普通表；
 - 2 个核心视图：`vw_sales_profit_base`、`vw_outsourcing_payment_base`。
 
-现有 `README.md` 中“46 张表”、AI Skill 中“24/25 张表”等数量已经滞后，不要用这些数量判断数据库是否完整。
+不要用文档中的固定表数量判断数据库是否完整；应以当前 schema 和迁移记录为准。
 
 ## 3. 启动方式和运行依赖
 
@@ -263,6 +263,7 @@ backend\appsettings.json
 | `fact_semi_finished_receipt` | 半成品生产入库及成本 |
 | `fact_semi_finished_cost` | 半成品/BOM 单位成本 |
 | `fact_outsourcing_receipt` | 委外验收、退货、报废、原单金额 |
+| `fact_purchase_detail` | 采购验收/退货、供应商、品号、数量、未税/含税金额、开票及交货仓库 |
 | `fact_payroll` | 薪资和出勤工时 |
 | `fact_labor_allocation` | 月度人工工时去向 |
 | `fact_raw_material_inventory` | 原材料进销存快照 |
@@ -325,7 +326,7 @@ backend\appsettings.json
 - 退货反向冲减；
 - 报废扣款取半成品单位成本。
 
-## 8. 18 个菜单模块
+## 8. 20 个菜单模块
 
 | 模块 | 前端文件 | 主要接口 | 权限码 | 核心数据 |
 |---|---|---|---|---|
@@ -336,6 +337,7 @@ backend\appsettings.json
 | SKU 盈利 | `SkuProfitability.vue` | `/api/sku-profitability` | `overview` | 销售统一底表 + 费用分摊 + 标准成本 |
 | 生产成本 | `Production.vue` | `/api/production` | `prod` | 入库、价格历史、薪资、工时、标准工时 |
 | 委外付款 | `OutsourcingPayment.vue` | `/api/outsourcing-payment` | `outsourcing` | 委外统一底表 |
+| 采购分析 | `PurchaseAnalysis.vue` | `/api/purchase-analysis` | `outsourcing` | 采购明细事实表 |
 | AI 分析 | `Ai.vue` | `/api/ai/*` | `ai` | Skills + 受限 SQL + 自动洞察 |
 | 报告中心 | `ReportCenter.vue` | `/api/reports` | `ai` | 当前用户的 `ai_report` |
 | 明细查询 | `DetailQuery.vue` | `/api/detail/*` | `detailview`；写入另需 `dataio` | 原始 fact/dim 表 |
@@ -481,7 +483,7 @@ YYYY-MM,YYYY-MM,...
 | `inv` | 库存 |
 | `cvp` | 本量利 |
 | `prod` | 生产成本 |
-| `outsourcing` | 委外付款 |
+| `outsourcing` | 委外付款、采购分析 |
 | `ai` | AI 分析、AI 报告 |
 | `detailview` | 明细查看和导出、成本预检 |
 | `dataio` | 明细导入、销售成本正式重算；系统自动补 `detailview` |
@@ -497,9 +499,9 @@ YYYY-MM,YYYY-MM,...
 | 范围 | 后端行为 |
 |---|---|
 | 全部厂区/全部事业部 | 不额外限制 |
-| 仅查看汇总 | 禁止明细、现金流、SKU、销售成本和 AI；前端只显示概览 |
-| 指定公司 | 强制概览、现金流、CVP、SKU、销售成本使用该公司；拒绝无法验证公司维度的库存、生产、委外和明细 |
-| 指定厂区 | 允许 AI 和委外付款；委外按仓库前缀；其他无法可靠按厂区隔离的接口拒绝 |
+| 仅查看汇总 | 禁止明细、现金流、SKU、销售成本、采购分析和 AI；前端只显示概览 |
+| 指定公司 | 强制概览、现金流、CVP、SKU、销售成本使用该公司；拒绝无法验证公司维度的库存、生产、委外、采购和明细 |
+| 指定厂区 | 允许 AI、委外付款和采购分析；委外按仓库名称、采购按交货仓库前缀；其他无法可靠按厂区隔离的接口拒绝 |
 | 未知范围 | 安全拒绝，并写审计记录 |
 
 重点：
@@ -895,7 +897,7 @@ npm run build
 
 - [`README.md`](README.md)：项目简介和启动概览
 - [`CHANGELOG.md`](CHANGELOG.md)：版本改动
-- [`系统数据取值逻辑说明.md`](系统数据取值逻辑说明.md)：18 个模块的字段取值和公式
+- [`系统数据取值逻辑说明.md`](系统数据取值逻辑说明.md)：20 个模块的字段取值和公式
 - [`tests/README.md`](tests/README.md)：测试模式和副作用
 - [`skills/README.md`](skills/README.md)：AI Skill 加载机制
 - [`skills/mfg-cost-data/SKILL.md`](skills/mfg-cost-data/SKILL.md)：AI 经营分析规则

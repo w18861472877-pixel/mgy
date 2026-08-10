@@ -72,6 +72,7 @@ public sealed class DataScopeGuard
                 if (path.StartsWithSegments("/api/detail")
                     || path.StartsWithSegments("/api/cashflow")
                     || path.StartsWithSegments("/api/sales-analysis")
+                    || path.StartsWithSegments("/api/purchase-analysis")
                     || path.StartsWithSegments("/api/sku-profitability")
                     || path.StartsWithSegments("/api/sales-cost")
                     || path.StartsWithSegments("/api/ai"))
@@ -117,6 +118,7 @@ public sealed class DataScopeGuard
                     || path == "/api/inventory2"
                     || path.StartsWithSegments("/api/production")
                     || path.StartsWithSegments("/api/outsourcing-payment")
+                    || path.StartsWithSegments("/api/purchase-analysis")
                     || path == "/api/budget"
                     || IsLegacyBudgetStatusEndpoint(path))
                 {
@@ -136,7 +138,8 @@ public sealed class DataScopeGuard
                     return;
                 }
 
-                if (path.StartsWithSegments("/api/outsourcing-payment"))
+                if (path.StartsWithSegments("/api/outsourcing-payment")
+                    || path.StartsWithSegments("/api/purchase-analysis"))
                 {
                     await next();
                     return;

@@ -6,7 +6,7 @@ defineProps({ period: { type: String, default: 'all' }, company: { type: String,
 const users = ref([])
 const ROLE = { '财务总监': 'b', '成本会计': 'b', '车间主管': 'o', '只读': 'm' }
 const ROLES = ['财务总监', '成本会计', '车间主管', '只读']
-const MODS = [['overview', '概览'], ['detailview', '明细查询（只读）'], ['dataio', '数据导入/成本重算'], ['inv', '库存'], ['cvp', '本量利'], ['prod', '生产成本'], ['outsourcing', '委外付款'], ['ai', 'AI提问/报告'], ['budget', '预算'], ['acct', '账号'], ['llm', '大模型']]
+const MODS = [['overview', '概览'], ['detailview', '明细查询（只读）'], ['dataio', '数据导入/成本重算'], ['inv', '库存'], ['cvp', '本量利'], ['prod', '生产成本'], ['outsourcing', '委外付款/采购分析'], ['ai', 'AI提问/报告'], ['budget', '预算'], ['acct', '账号'], ['llm', '大模型']]
 function has(u, k) { return u.modules === 'ALL' || (u.modules || '').split(',').includes(k) }
 function hasFullScope(u) { return (u.data_scope || u.dataScope || '').includes('全部厂区') && (u.data_scope || u.dataScope || '').includes('全部事业部') }
 

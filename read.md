@@ -261,7 +261,7 @@ backend\appsettings.json
 | `fact_standard_cost` | 按 SKU2 和生效期版本化的成品标准成本 |
 | `fact_finished_goods_receipt` | 成品生产入库及实际成本 |
 | `fact_semi_finished_receipt` | 半成品生产入库及成本 |
-| `fact_semi_finished_cost` | 半成品/BOM 单位成本 |
+| `fact_semi_finished_cost` | 按元件品号和生效期版本化的半成品/BOM 单位成本 |
 | `fact_outsourcing_receipt` | 委外验收、退货、报废、原单金额 |
 | `fact_purchase_detail` | 采购验收/退货、供应商、品号、数量、未税/含税金额、开票及交货仓库 |
 | `fact_payroll` | 薪资和出勤工时 |

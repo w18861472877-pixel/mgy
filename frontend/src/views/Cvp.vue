@@ -2,6 +2,7 @@
 import { computed, ref, onActivated, onMounted, onBeforeUnmount, onDeactivated, nextTick, watch } from 'vue'
 import * as echarts from 'echarts'
 import { getCvp, fmtMoney, fmtPct, fmtNum, moneyScale, moneyUnit } from '../api'
+import { themeColors } from '../themeColors'
 
 const props = defineProps({ period: { type: String, default: 'all' }, company: { type: String, default: 'all' }, warehouse: { type: String, default: 'all' }, unit: { type: String, default: 'wan' } })
 const d = ref(null); const error = ref('')
@@ -22,8 +23,9 @@ const hasBreakevenRevenue = (v = d.value) => v?.breakevenRev != null && v?.safet
 const hasBreakevenPoint = (v = d.value) => hasBreakevenRevenue(v) && v?.breakevenQty != null
 
 function render() {
-  if (!d.value) return
+  if (!d.value || !chartEl.value) return
   const v = d.value
+  const t = themeColors()
   const showBreakevenPoint = hasBreakevenPoint(v)
   const maxQty = Math.max(showBreakevenPoint ? v.breakevenQty * 1.8 : 0, v.qty * 1.5, 100)
   const points = [0, v.qty, maxQty]
@@ -31,30 +33,76 @@ function render() {
   const xs = [...new Set(points.map(x => Math.max(0, Math.round(x))))].sort((a, b) => a - b)
   chart = chart || echarts.init(chartEl.value)
   chart.setOption({
-    tooltip: { trigger: 'axis', valueFormatter: x => fmtNum(x, props.unit === 'yuan' ? 0 : 1) + unitLabel() },
-    legend: { bottom: 0, textStyle: { fontSize: 11 } }, grid: { left: 56, right: 20, top: 16, bottom: 44 },
-    xAxis: { type: 'category', data: xs, name: '销量(件)', nameLocation: 'middle', nameGap: 26, axisLabel: { fontSize: 11 } },
-    yAxis: { type: 'value', name: `金额(${unitLabel()})`, axisLabel: { formatter: x => fmtNum(x, 0) } },
+    tooltip: {
+      trigger: 'axis',
+      backgroundColor: t.surfaceRaised,
+      borderColor: t.borderStrong,
+      textStyle: { color: t.textBody },
+      valueFormatter: x => fmtNum(x, props.unit === 'yuan' ? 0 : 1) + unitLabel()
+    },
+    legend: { bottom: 4, textStyle: { fontSize: 11, color: t.textMuted } },
+    grid: { left: 12, right: 20, top: 38, bottom: 70, containLabel: true },
+    xAxis: {
+      type: 'category',
+      data: xs,
+      name: '销量(件)',
+      nameLocation: 'middle',
+      nameGap: 30,
+      nameTextStyle: { color: t.textMuted },
+      axisLine: { lineStyle: { color: t.borderStrong } },
+      axisTick: { lineStyle: { color: t.borderStrong } },
+      axisLabel: { fontSize: 11, color: t.textFaint, hideOverlap: true }
+    },
+    yAxis: {
+      type: 'value',
+      name: `金额(${unitLabel()})`,
+      nameTextStyle: { color: t.textMuted, padding: [0, 0, 0, 4] },
+      axisLabel: { color: t.textFaint, margin: 10, formatter: x => fmtNum(x, 0) },
+      axisLine: { show: true, lineStyle: { color: t.borderStrong } },
+      splitLine: { lineStyle: { color: t.border } }
+    },
     series: [
-      { name: '销售收入', type: 'line', symbol: 'none', lineStyle: { width: 3, color: '#2f6fed' }, itemStyle: { color: '#2f6fed' }, data: xs.map(x => chartValue(x * v.unitPrice)) },
-      { name: '总成本', type: 'line', symbol: 'none', lineStyle: { width: 3, color: '#dc2626' }, itemStyle: { color: '#dc2626' }, data: xs.map(x => chartValue(v.fixedCost + x * v.unitVar)) },
-      { name: '固定成本', type: 'line', symbol: 'none', lineStyle: { width: 2, type: 'dashed', color: '#9aa6bd' }, data: xs.map(() => chartValue(v.fixedCost)) },
-      ...(showBreakevenPoint ? [{ name: '保本点', type: 'scatter', symbolSize: 12, itemStyle: { color: '#e8843c' }, data: [[String(Math.round(v.breakevenQty)), chartValue(v.breakevenRev)]], markLine: { silent: true, lineStyle: { color: '#e8843c', type: 'dotted' }, data: [{ xAxis: String(Math.round(v.breakevenQty)) }] } }] : []),
+      { name: '销售收入', type: 'line', symbol: 'none', lineStyle: { width: 3, color: t.info }, itemStyle: { color: t.info }, data: xs.map(x => chartValue(x * v.unitPrice)) },
+      { name: '总成本', type: 'line', symbol: 'none', lineStyle: { width: 3, color: t.negative }, itemStyle: { color: t.negative }, data: xs.map(x => chartValue(v.fixedCost + x * v.unitVar)) },
+      { name: '固定成本', type: 'line', symbol: 'none', lineStyle: { width: 2, type: 'dashed', color: t.textMuted }, itemStyle: { color: t.textMuted }, data: xs.map(() => chartValue(v.fixedCost)) },
+      ...(showBreakevenPoint ? [{
+        name: '保本点',
+        type: 'scatter',
+        symbolSize: 12,
+        itemStyle: { color: t.attention },
+        data: [[String(Math.round(v.breakevenQty)), chartValue(v.breakevenRev)]],
+        markLine: {
+          silent: true,
+          lineStyle: { color: t.attention, type: 'dotted' },
+          label: {
+            color: t.textBody,
+            backgroundColor: t.surfaceRaised,
+            borderColor: t.border,
+            borderWidth: 1,
+            borderRadius: 4,
+            padding: [4, 6],
+            formatter: ({ value }) => `保本销量 ${fmtNum(value)} 件`
+          },
+          data: [{ xAxis: String(Math.round(v.breakevenQty)) }]
+        }
+      }] : []),
     ]
-  })
+  }, true)
 }
 function onResize() { chart && chart.resize() }
+function onThemeChange() { nextTick(render) }
 async function load() {
   try { d.value = await getCvp(props.period, props.company); await nextTick(); render() }
   catch (e) { error.value = '加载失败：' + (e?.response?.data?.detail || e.message) }
 }
-onMounted(() => { window.addEventListener('resize', onResize); load() })
+onMounted(() => { window.addEventListener('resize', onResize); window.addEventListener('theme-change', onThemeChange); load() })
 onActivated(() => {
   window.addEventListener('resize', onResize)
+  window.addEventListener('theme-change', onThemeChange)
   nextTick(onResize)
 })
-onDeactivated(() => window.removeEventListener('resize', onResize))
-onBeforeUnmount(() => { window.removeEventListener('resize', onResize); chart && chart.dispose() })
+onDeactivated(() => { window.removeEventListener('resize', onResize); window.removeEventListener('theme-change', onThemeChange) })
+onBeforeUnmount(() => { window.removeEventListener('resize', onResize); window.removeEventListener('theme-change', onThemeChange); chart && chart.dispose() })
 watch(() => [props.period, props.company], load)
 watch(() => props.unit, render)
 </script>
@@ -70,7 +118,7 @@ watch(() => props.unit, render)
     <div v-if="Number(d.salesQuality?.revenueInvalidRows || 0) || Number(d.salesQuality?.zeroRevenueRows || 0) || Number(d.salesQuality?.costInvalidRows || 0) || Number(d.salesQuality?.standardCostUnmatchedRows || 0)" class="err" style="margin-bottom:12px">
       销售盈利口径待核对：未定价 {{ fmtNum(d.salesQuality?.revenueInvalidRows || 0) }} 行，非零销量零收入 {{ fmtNum(d.salesQuality?.zeroRevenueRows || 0) }} 行，成本快照缺失 {{ fmtNum(d.salesQuality?.costInvalidRows || 0) }} 行，标准成本版本未匹配 {{ fmtNum(d.salesQuality?.standardCostUnmatchedRows || 0) }} 行。
     </div>
-    <div class="kpis">
+    <div class="kpis cvp-kpis">
       <div class="kpi"><div class="lab">营业收入</div><div class="val">{{ money(d.revenue) }}<small>{{ unitLabel() }}</small></div><div class="sub">当前筛选口径</div></div>
       <div class="kpi"><div class="lab">变动成本</div><div class="val">{{ money(d.varCost) }}<small>{{ unitLabel() }}</small></div><div class="sub">销售四项成本 + 变动费用</div></div>
       <div class="kpi"><div class="lab">边际贡献率</div><div class="val">{{ fmtPct(d.cmRatio) }}</div><div class="sub">(收入−变动成本)/收入</div></div>
@@ -82,7 +130,7 @@ watch(() => props.unit, render)
       <div class="kpi"><div class="lab">保本销量</div><div class="val">{{ d.breakevenQty == null ? '--' : fmtNum(d.breakevenQty) }}<small v-if="d.breakevenQty != null">件</small></div></div>
     </div>
     <div class="row c21">
-      <div class="card"><h3>CVP 本量利模型</h3><div class="hint">收入线 / 总成本线 / 固定成本线 · 交点为保本点</div><div class="chart lg" ref="chartEl"></div></div>
+      <div class="card cvp-model-card"><h3>CVP 本量利模型</h3><div class="hint">收入线 / 总成本线 / 固定成本线 · 交点为保本点</div><div class="chart lg cvp-chart" ref="chartEl"></div></div>
       <div class="card">
         <div class="cvp-sku-head">
           <div>
@@ -128,10 +176,18 @@ watch(() => props.unit, render)
 .cvp-title{margin-bottom:16px}
 .cvp-title h2{font-size:28px;line-height:1.1;margin-bottom:6px}
 .cvp-title p{font-size:13px;color:var(--mut)}
+.cvp-kpis{grid-template-columns:repeat(4,minmax(0,1fr))}
+.cvp-kpis .kpi{overflow:hidden}
+.cvp-kpis .val{display:flex;align-items:baseline;min-width:0;font-size:clamp(22px,2.15cqw,30px);font-variant-numeric:tabular-nums}
+.cvp-kpis .val small{flex:none}
+.cvp-model-card{overflow:hidden}
+.cvp-chart{height:360px}
 .cvp-sku-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:10px}
 .cvp-sku-head h3{margin-bottom:4px}
 .cvp-sku-filters{display:flex;align-items:flex-end;justify-content:flex-end;gap:8px;flex-wrap:wrap}
 .cvp-sku-filters label{display:flex;flex-direction:column;gap:4px;color:var(--mut);font-size:10px}
 .cvp-sku-filters .sel{min-width:104px}
-@container page-content (max-width:900px){.cvp-sku-head{flex-direction:column}.cvp-sku-filters{justify-content:flex-start}}
+@container page-content (max-width:1050px){.cvp-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container page-content (max-width:900px){.cvp-sku-head{flex-direction:column}.cvp-sku-filters{justify-content:flex-start}.cvp-chart{height:330px}}
+@container page-content (max-width:520px){.cvp-kpis{grid-template-columns:minmax(0,1fr)}}
 </style>

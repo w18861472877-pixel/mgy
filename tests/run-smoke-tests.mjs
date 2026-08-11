@@ -1499,10 +1499,12 @@ await integrationTest('数据导入', '销售收入按真实收入、成交单�
   const salesTemplate = await request('/detail/import-template?table=fact_sales')
   const priceTemplate = await request('/detail/import-template?table=dim_product_price')
   const costTemplate = await request('/detail/import-template?table=fact_standard_cost')
+  const semiCostTemplate = await request('/detail/import-template?table=fact_semi_finished_cost')
   assert(salesTemplate.response.ok && salesTemplate.text.includes('销售价格'), '销售明细导入模板不可用')
   assert(!salesTemplate.text.split(/\r?\n/, 1)[0].includes('直接材料'), '销售明细模板不应再要求手工维护四项成本')
   assert(priceTemplate.response.ok && priceTemplate.text.includes('生效日期'), '成品销售价格历史模板不可用')
   assert(costTemplate.response.ok && costTemplate.text.includes('成本版本') && costTemplate.text.includes('失效日期'), '标准成本历史模板不可用')
+  assert(semiCostTemplate.response.ok && semiCostTemplate.text.includes('生效日期') && semiCostTemplate.text.includes('失效日期'), '半成品成本历史模板不可用')
 
   const overlapColumns = ['SKU', '未税单价', '生效日期', '失效日期', '价格版本']
   const overlapCsv = [
@@ -1539,6 +1541,41 @@ await integrationTest('数据导入', '销售收入按真实收入、成交单�
   costOverlapForm.append('file', new Blob([costOverlapCsv], { type: 'text/csv;charset=utf-8' }), 'fact_standard_cost-overlap.csv')
   const costOverlap = await request('/detail/import', { method: 'POST', body: costOverlapForm })
   assert(costOverlap.response.status === 400 && costOverlap.body?.message?.includes('标准成本期间重叠'), '重叠的标准成本版本未被导入预检拦截')
+
+  const semiCostOverlapCsv = [
+    ['产品', '阶次', '元件品号', '品名', '材料成本', '人工成本', '委外成本', '制造费用', '管理费用', '合计', '总工时(h)', '生效日期', '失效日期'],
+    ['AUTO-SEMI-A', '.1', 'AUTO-SEMI-OVERLAP', '测试半成品', 1, 2, 3, 4, 5, 15, 0.25, '2098-01-01', ''],
+    ['AUTO-SEMI-A', '.1', 'AUTO-SEMI-OVERLAP', '测试半成品', 2, 2, 3, 4, 5, 16, 0.25, '2099-01-01', '']
+  ].map(row => row.map(csvCell).join(',')).join('\r\n')
+  const semiCostOverlapForm = new FormData()
+  semiCostOverlapForm.append('table', 'fact_semi_finished_cost')
+  semiCostOverlapForm.append('mode', 'append')
+  semiCostOverlapForm.append('confirm', 'false')
+  semiCostOverlapForm.append('file', new Blob([semiCostOverlapCsv], { type: 'text/csv;charset=utf-8' }), 'fact_semi_finished_cost-overlap.csv')
+  const semiCostOverlap = await request('/detail/import', { method: 'POST', body: semiCostOverlapForm })
+  assert(semiCostOverlap.response.status === 400 && semiCostOverlap.body?.message?.includes('半成品成本期间重叠'), '重叠的半成品成本版本未被导入预检拦截')
+})
+
+await test('前端关键流程', '半成品成本支持生效与失效日期版本', async () => {
+  const backendSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  const detailSource = readFileSync(new URL('../frontend/src/views/DetailQuery.vue', import.meta.url), 'utf8')
+  const migrationSource = readFileSync(new URL('../database/migrations/20260811_version_semi_finished_cost.sql', import.meta.url), 'utf8')
+  assert(migrationSource.includes('fact_semi_finished_cost')
+    && migrationSource.includes('"生效日期" date NOT NULL DEFAULT DATE \'1900-01-01\'')
+    && migrationSource.includes('"失效日期" date'), '半成品成本迁移缺少有效期字段或历史默认值')
+  assert(backendSource.includes('半成品成本BOM历史导入模板.csv')
+    && backendSource.includes('"fact_semi_finished_cost" => new HashSet<string>(["生效日期", "失效日期"]')
+    && backendSource.includes('半成品成本期间重叠'), '半成品成本模板、旧版兼容或期间重叠校验不完整')
+  assert(backendSource.includes('c.""生效日期""<=@businessDate')
+    && backendSource.includes('c.""生效日期""<=@agingBusinessDate')
+    && backendSource.includes('c.""生效日期""<=o.receipt_date'), '库存、库龄或委外报废未按业务日期匹配半成品成本')
+  assert(backendSource.match(/MAX\(c\.""生效日期""\) OVER \(/g)?.length >= 3
+    && backendSource.match(/FROM eligible_semi_cost/g)?.length >= 3,
+  '库存、库龄或未覆盖导出没有复用一次性半成品成本版本窗口')
+  assert(!backendSource.includes('WHERE btrim(x.""元件品号"")=btrim(c.""元件品号"")'),
+    '半成品有效成本仍按每一行执行相关全表扫描')
+  assert(detailSource.includes("selectedTable.value === 'fact_semi_finished_cost'")
+    && detailSource.includes('isSemiFinishedCost.value'), '明细查询未开放半成品成本历史模板')
 })
 
 await integrationTest('数据导入', '工时数据源表头允许附带小时单位', async () => {

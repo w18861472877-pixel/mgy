@@ -296,6 +296,17 @@ if (builder.Configuration.GetValue("Database:RunStartupMigrations", false))
             ON fact_standard_cost(""SKU2"",""生效日期"") WHERE COALESCE(TRIM(""SKU2""),'')<>''");
         await initDb.ExecuteAsync(@"CREATE INDEX IF NOT EXISTS idx_standard_cost_active
             ON fact_standard_cost(""SKU2"",""状态"",""生效日期"" DESC)");
+        // 半成品 BOM 成本同样按业务日期版本化；历史数据沿用初始化版本并长期有效。
+        await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_semi_finished_cost ADD COLUMN IF NOT EXISTS \"生效日期\" date NOT NULL DEFAULT DATE '1900-01-01'");
+        await initDb.ExecuteAsync("ALTER TABLE IF EXISTS fact_semi_finished_cost ADD COLUMN IF NOT EXISTS \"失效日期\" date");
+        await initDb.ExecuteAsync(@"DO $$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='fact_semi_finished_cost_date_ck') THEN
+                ALTER TABLE fact_semi_finished_cost ADD CONSTRAINT fact_semi_finished_cost_date_ck
+                    CHECK (""失效日期"" IS NULL OR ""失效日期"">""生效日期"");
+            END IF;
+        END $$");
+        await initDb.ExecuteAsync(@"CREATE INDEX IF NOT EXISTS idx_semi_finished_cost_effective
+            ON fact_semi_finished_cost(""元件品号"",""生效日期"" DESC)");
         // 库存标准成本映射：库存品号直接映射到成品 SKU2 或半成品元件品号。
         // 原材料不进入本表，继续使用来源表金额。
         await initDb.ExecuteAsync(@"CREATE TABLE IF NOT EXISTS dim_inventory_cost_mapping (
@@ -396,9 +407,6 @@ if (builder.Configuration.GetValue("Database:RunStartupMigrations", false))
                 FROM dim_outsourcing_price
                 WHERE COALESCE(NULLIF(btrim(""项目名称""),''),'')<>''
                 ORDER BY ""工艺编号"", to_date(""生效日期"",'YYYY-MM-DD') DESC
-            ), semi_cost AS (
-                SELECT ""元件品号"",MAX(""合计"")::float8 AS unit_cost
-                FROM fact_semi_finished_cost GROUP BY ""元件品号""
             ), matched AS (
                 SELECT o.*,
                        p.""项目名称"" AS matched_process_name,
@@ -449,7 +457,22 @@ if (builder.Configuration.GetValue("Database:RunStartupMigrations", false))
                       AND (COALESCE(btrim(cp.""品名""),'')='' OR btrim(cp.""品名"")=btrim(o.""品名""))
                 ) catalog ON true
                 LEFT JOIN process_names pn ON pn.""工艺编号""=o.""工艺""
-                LEFT JOIN semi_cost c ON c.""元件品号""=o.""品号""
+                LEFT JOIN LATERAL (
+                    SELECT CASE
+                             WHEN COUNT(DISTINCT round(c.""合计""::numeric,6)) FILTER (WHERE c.""合计"" IS NOT NULL)<=1
+                             THEN MAX(c.""合计"")::float8 ELSE NULL END AS unit_cost
+                    FROM fact_semi_finished_cost c
+                    WHERE btrim(c.""元件品号"")=btrim(o.""品号"")
+                      AND o.receipt_date IS NOT NULL
+                      AND c.""生效日期""<=o.receipt_date
+                      AND (c.""失效日期"" IS NULL OR o.receipt_date<c.""失效日期"")
+                      AND c.""生效日期""=(
+                          SELECT MAX(x.""生效日期"")
+                          FROM fact_semi_finished_cost x
+                          WHERE btrim(x.""元件品号"")=btrim(o.""品号"")
+                            AND x.""生效日期""<=o.receipt_date
+                            AND (x.""失效日期"" IS NULL OR o.receipt_date<x.""失效日期""))
+                ) c ON true
             ), normalized AS (
                 SELECT matched.*,
                        COALESCE(NULLIF(btrim(matched_pricing_method),''),'按重量') AS pricing_method,
@@ -1277,6 +1300,7 @@ static List<string>? ResolveCsvImportColumns(string table, IReadOnlyList<string>
         "fact_labor_allocation" => new HashSet<string>(["用工性质", "SKU/工单/样品项目", "备注", "来源单据", "录入人", "更新时间"], StringComparer.Ordinal),
         "fact_sales" => new HashSet<string>(["原单价", "折扣", "销售单价", "销售价格", "直接材料", "委外加工", "机加人工", "包装人工", "收入来源", "价格版本", "价格匹配状态", "成本版本", "成本匹配状态"], StringComparer.Ordinal),
         "fact_standard_cost" => new HashSet<string>(["人工", "单位成本", "生效日期", "失效日期", "成本版本", "状态", "备注"], StringComparer.Ordinal),
+        "fact_semi_finished_cost" => new HashSet<string>(["生效日期", "失效日期"], StringComparer.Ordinal),
         "dim_product_price" => new HashSet<string>(["SKU2", "公司", "失效日期", "价格版本", "状态", "备注"], StringComparer.Ordinal),
         "dim_outsourcing_price" => new HashSet<string>(["品名", "计价方式", "失效日期", "价格版本", "状态", "备注"], StringComparer.Ordinal),
         "dim_outsourcing_weight" => new HashSet<string>(["品号", "状态", "备注"], StringComparer.Ordinal),
@@ -2117,6 +2141,26 @@ static async Task ValidateImportedTableAsync(NpgsqlConnection db, NpgsqlTransact
                 + $"{overlap.SecondEffectiveFrom:yyyy-MM-dd}~{overlap.SecondEffectiveTo?.ToString("yyyy-MM-dd") ?? "长期"} 重叠");
         return;
     }
+    if (string.Equals(table, "fact_semi_finished_cost", StringComparison.OrdinalIgnoreCase))
+    {
+        var semiCostOverlap = await db.QueryFirstOrDefaultAsync<StandardCostOverlapRow>(new CommandDefinition(@"
+            SELECT p.""元件品号"" AS Sku2,
+                   p.""生效日期"" AS FirstEffectiveFrom, p.""失效日期"" AS FirstEffectiveTo,
+                   x.""生效日期"" AS SecondEffectiveFrom, x.""失效日期"" AS SecondEffectiveTo
+            FROM fact_semi_finished_cost p
+            JOIN fact_semi_finished_cost x
+              ON x.ctid > p.ctid
+             AND btrim(x.""元件品号"")=btrim(p.""元件品号"")
+             AND x.""生效日期""<>p.""生效日期""
+             AND daterange(x.""生效日期"",x.""失效日期"",'[)') && daterange(p.""生效日期"",p.""失效日期"",'[)')
+            LIMIT 1", transaction: tx, cancellationToken: cancellationToken));
+        if (semiCostOverlap != null)
+            throw new InvalidDataException(
+                $"半成品成本期间重叠：{semiCostOverlap.Sku2} 的 "
+                + $"{semiCostOverlap.FirstEffectiveFrom:yyyy-MM-dd}~{semiCostOverlap.FirstEffectiveTo?.ToString("yyyy-MM-dd") ?? "长期"} 与 "
+                + $"{semiCostOverlap.SecondEffectiveFrom:yyyy-MM-dd}~{semiCostOverlap.SecondEffectiveTo?.ToString("yyyy-MM-dd") ?? "长期"} 重叠");
+        return;
+    }
     if (!string.Equals(table, "fact_standard_cost", StringComparison.OrdinalIgnoreCase)) return;
     var costOverlap = await db.QueryFirstOrDefaultAsync<StandardCostOverlapRow>(new CommandDefinition(@"
         SELECT p.""SKU2"" AS Sku2,
@@ -2197,6 +2241,8 @@ static async Task<InventoryCostMappingQualitySummary> GetInventoryCostMappingQua
                  SELECT 1 FROM fact_semi_finished_cost c
                  WHERE btrim(c.""元件品号"")=m.cost_code
                    AND c.""合计"" IS NOT NULL
+                   AND c.""生效日期""<=m.effective_date
+                   AND (c.""失效日期"" IS NULL OR c.""失效日期"">m.effective_date)
              ))::bigint AS ""SemiCostMissing"",
             (SELECT COUNT(*) FROM finished_required r WHERE NOT EXISTS (
                  SELECT 1 FROM active_mapping m
@@ -2518,6 +2564,7 @@ app.MapGet("/api/detail/import-template", (HttpContext ctx, string table, string
     var isInventoryCostMapping = string.Equals(table, "dim_inventory_cost_mapping", StringComparison.OrdinalIgnoreCase);
     var isProductPrice = string.Equals(table, "dim_product_price", StringComparison.OrdinalIgnoreCase);
     var isStandardCost = string.Equals(table, "fact_standard_cost", StringComparison.OrdinalIgnoreCase);
+    var isSemiFinishedCost = string.Equals(table, "fact_semi_finished_cost", StringComparison.OrdinalIgnoreCase);
     var isOutsourcingPrice = string.Equals(table, "dim_outsourcing_price", StringComparison.OrdinalIgnoreCase);
     var isOutsourcingWeight = string.Equals(table, "dim_outsourcing_weight", StringComparison.OrdinalIgnoreCase);
     var isPurchase = string.Equals(table, "fact_purchase_detail", StringComparison.OrdinalIgnoreCase);
@@ -2544,7 +2591,7 @@ app.MapGet("/api/detail/import-template", (HttpContext ctx, string table, string
         return Results.File(mappingTemplatePath,
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", mappingTemplateName);
     }
-    if (isSales || isProduct || isProductPrice || isStandardCost || isOutsourcingPrice || isOutsourcingWeight || isPurchase)
+    if (isSales || isProduct || isProductPrice || isStandardCost || isSemiFinishedCost || isOutsourcingPrice || isOutsourcingWeight || isPurchase)
     {
         var columns = isSales
             ? new[] { "产品类别", "订单时间", "SKU", "SKU2", "原单价", "折扣", "销售单价", "数量", "销售价格", "公司" }
@@ -2564,6 +2611,8 @@ app.MapGet("/api/detail/import-template", (HttpContext ctx, string table, string
                 ? new[] { "SKU", "SKU2", "公司", "未税单价", "生效日期", "失效日期", "价格版本", "状态", "备注" }
             : isStandardCost
                 ? new[] { "SKU2", "直接材料", "委外加工", "机加人工", "包装人工", "人工", "单位成本", "生效日期", "失效日期", "成本版本", "状态", "备注" }
+            : isSemiFinishedCost
+                ? new[] { "产品", "阶次", "元件品号", "品名", "材料成本", "人工成本", "委外成本", "制造费用", "管理费用", "合计", "总工时(h)", "生效日期", "失效日期" }
             : isOutsourcingPrice
                 ? new[] { "工艺编号", "项目名称", "委外供应商", "品名", "计价方式", "单位", "单价", "生效日期", "失效日期" }
                 : new[] { "品号", "品名", "重量", "单位" };
@@ -2572,6 +2621,7 @@ app.MapGet("/api/detail/import-template", (HttpContext ctx, string table, string
             : isProduct ? "成品SKU主数据导入模板.csv"
             : isProductPrice ? "成品销售价格历史导入模板.csv"
             : isStandardCost ? "标准成本历史导入模板.csv"
+            : isSemiFinishedCost ? "半成品成本BOM历史导入模板.csv"
             : isOutsourcingPrice ? "委外工艺单价导入模板.csv"
             : "委外子件重量导入模板.csv";
         var content = "\uFEFF" + string.Join(',', columns.Select(CsvCell)) + "\r\n";
@@ -3540,15 +3590,27 @@ app.MapGet("/api/inventory2", async (string? period, string? wh) =>
                             ORDER BY c.""SKU2"", c.""生效日期"" DESC
                         )"
                     : @"
-                        effective_cost AS (
+                        eligible_semi_cost AS (
                             SELECT
                                 btrim(c.""元件品号"") cost_code,
-                                CASE WHEN COUNT(DISTINCT round(c.""合计""::numeric,6)) FILTER (WHERE c.""合计"" IS NOT NULL)<=1
-                                     THEN MAX(c.""合计"")::numeric ELSE NULL END unit_cost,
-                                COUNT(DISTINCT round(c.""合计""::numeric,6)) FILTER (WHERE c.""合计"" IS NOT NULL)>1 ambiguous
+                                c.""合计"",
+                                c.""生效日期"",
+                                MAX(c.""生效日期"") OVER (
+                                    PARTITION BY btrim(c.""元件品号"")) latest_effective_date
                             FROM fact_semi_finished_cost c
                             WHERE COALESCE(btrim(c.""元件品号""),'')<>''
-                            GROUP BY btrim(c.""元件品号"")
+                              AND c.""生效日期""<=@businessDate
+                              AND (c.""失效日期"" IS NULL OR @businessDate<c.""失效日期"")
+                        ),
+                        effective_cost AS (
+                            SELECT
+                                cost_code,
+                                CASE WHEN COUNT(DISTINCT round(""合计""::numeric,6)) FILTER (WHERE ""合计"" IS NOT NULL)<=1
+                                     THEN MAX(""合计"")::numeric ELSE NULL END unit_cost,
+                                COUNT(DISTINCT round(""合计""::numeric,6)) FILTER (WHERE ""合计"" IS NOT NULL)>1 ambiguous
+                            FROM eligible_semi_cost
+                            WHERE ""生效日期""=latest_effective_date
+                            GROUP BY cost_code
                         )";
 
                 return await db.QuerySingleAsync<InventoryCostAggregate>($@"
@@ -3749,15 +3811,27 @@ app.MapGet("/api/inventory2", async (string? period, string? wh) =>
                   AND (c.""失效日期"" IS NULL OR @agingBusinessDate<c.""失效日期"")
                 ORDER BY c.""SKU2"",c.""生效日期"" DESC
             ),
-            effective_semi_cost AS (
+            eligible_semi_cost AS (
                 SELECT
                     btrim(c.""元件品号"") cost_code,
-                    CASE WHEN COUNT(DISTINCT round(c.""合计""::numeric,6)) FILTER (WHERE c.""合计"" IS NOT NULL)<=1
-                         THEN MAX(c.""合计"")::numeric ELSE NULL END unit_cost,
-                    COUNT(DISTINCT round(c.""合计""::numeric,6)) FILTER (WHERE c.""合计"" IS NOT NULL)>1 ambiguous
+                    c.""合计"",
+                    c.""生效日期"",
+                    MAX(c.""生效日期"") OVER (
+                        PARTITION BY btrim(c.""元件品号"")) latest_effective_date
                 FROM fact_semi_finished_cost c
                 WHERE COALESCE(btrim(c.""元件品号""),'')<>''
-                GROUP BY btrim(c.""元件品号"")
+                  AND c.""生效日期""<=@agingBusinessDate
+                  AND (c.""失效日期"" IS NULL OR @agingBusinessDate<c.""失效日期"")
+            ),
+            effective_semi_cost AS (
+                SELECT
+                    cost_code,
+                    CASE WHEN COUNT(DISTINCT round(""合计""::numeric,6)) FILTER (WHERE ""合计"" IS NOT NULL)<=1
+                         THEN MAX(""合计"")::numeric ELSE NULL END unit_cost,
+                    COUNT(DISTINCT round(""合计""::numeric,6)) FILTER (WHERE ""合计"" IS NOT NULL)>1 ambiguous
+                FROM eligible_semi_cost
+                WHERE ""生效日期""=latest_effective_date
+                GROUP BY cost_code
             ),
             priced AS (
                 SELECT b.*, m.cost_code,
@@ -4047,19 +4121,31 @@ app.MapGet("/api/inventory/uncovered-export", async (HttpContext ctx, string? pe
                   AND (c.""失效日期"" IS NULL OR DATE '{businessDate}'<c.""失效日期"")
                 ORDER BY c.""SKU2"",c.""生效日期"" DESC
             ),
-            effective_semi_cost AS (
+            eligible_semi_cost AS (
                 SELECT
                     btrim(c.""元件品号"") cost_code,
-                    CASE WHEN COUNT(DISTINCT round(c.""合计""::numeric,6)) FILTER (WHERE c.""合计"" IS NOT NULL)<=1
-                         THEN MAX(c.""合计"")::numeric ELSE NULL END unit_cost,
-                    COUNT(DISTINCT round(c.""合计""::numeric,6)) FILTER (WHERE c.""合计"" IS NOT NULL)>1 ambiguous,
-                    array_to_string(
-                        array_agg(DISTINCT round(c.""合计""::numeric,6) ORDER BY round(c.""合计""::numeric,6))
-                            FILTER (WHERE c.""合计"" IS NOT NULL),
-                        ' / ') candidate_costs
+                    c.""合计"",
+                    c.""生效日期"",
+                    MAX(c.""生效日期"") OVER (
+                        PARTITION BY btrim(c.""元件品号"")) latest_effective_date
                 FROM fact_semi_finished_cost c
                 WHERE COALESCE(btrim(c.""元件品号""),'')<>''
-                GROUP BY btrim(c.""元件品号"")
+                  AND c.""生效日期""<=DATE '{businessDate}'
+                  AND (c.""失效日期"" IS NULL OR DATE '{businessDate}'<c.""失效日期"")
+            ),
+            effective_semi_cost AS (
+                SELECT
+                    cost_code,
+                    CASE WHEN COUNT(DISTINCT round(""合计""::numeric,6)) FILTER (WHERE ""合计"" IS NOT NULL)<=1
+                         THEN MAX(""合计"")::numeric ELSE NULL END unit_cost,
+                    COUNT(DISTINCT round(""合计""::numeric,6)) FILTER (WHERE ""合计"" IS NOT NULL)>1 ambiguous,
+                    array_to_string(
+                        array_agg(DISTINCT round(""合计""::numeric,6) ORDER BY round(""合计""::numeric,6))
+                            FILTER (WHERE ""合计"" IS NOT NULL),
+                        ' / ') candidate_costs
+                FROM eligible_semi_cost
+                WHERE ""生效日期""=latest_effective_date
+                GROUP BY cost_code
             ),
             classified AS (
                 SELECT

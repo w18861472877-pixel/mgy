@@ -298,6 +298,19 @@ public static class DataQualityEndpoints
                 WHERE x.ctid<>p.ctid AND x.""SKU2""=p.""SKU2""
                   AND COALESCE(x.""状态"",'启用')='启用'
                   AND daterange(x.""生效日期"",x.""失效日期"",'[)') && daterange(p.""生效日期"",p.""失效日期"",'[)')) LIMIT 10"));
+        rules.Add(new QualityRule("semi_finished_cost_overlap", "fact_semi_finished_cost", "半成品成本BOM", "reference", "error", "半成品成本生效期间重叠",
+            "同一元件品号的不同成本版本存在重叠生效期间，库存和委外报废成本可能采用错误版本。", "调整生效/失效日期，确保不同版本的有效期间不重叠。",
+            @"SELECT COUNT(*)::bigint FROM fact_semi_finished_cost p WHERE EXISTS (
+                SELECT 1 FROM fact_semi_finished_cost x
+                WHERE x.ctid<>p.ctid AND btrim(x.""元件品号"")=btrim(p.""元件品号"")
+                  AND x.""生效日期""<>p.""生效日期""
+                  AND daterange(x.""生效日期"",x.""失效日期"",'[)') && daterange(p.""生效日期"",p.""失效日期"",'[)'))",
+            @"SELECT p.""产品"",p.""阶次"",p.""元件品号"",p.""品名"",p.""合计"",p.""生效日期"",p.""失效日期""
+              FROM fact_semi_finished_cost p WHERE EXISTS (
+                SELECT 1 FROM fact_semi_finished_cost x
+                WHERE x.ctid<>p.ctid AND btrim(x.""元件品号"")=btrim(p.""元件品号"")
+                  AND x.""生效日期""<>p.""生效日期""
+                  AND daterange(x.""生效日期"",x.""失效日期"",'[)') && daterange(p.""生效日期"",p.""失效日期"",'[)')) LIMIT 10"));
         rules.Add(WhereRule("sales_price_baseline_missing", "vw_sales_profit_base", "销售盈利统一底表", "reference", "warning", "销售记录缺少价格基准",
             "销售收入可以计算，但没有匹配到销售日期有效价格，无法完整分析调价和折扣影响。", "维护成品销售价格历史；已有实际收入保持不变。",
             @"""收入基准价格"" IS NULL",
@@ -351,14 +364,18 @@ public static class DataQualityEndpoints
                 AND NOT EXISTS (
                     SELECT 1 FROM fact_semi_finished_cost c
                     WHERE btrim(c.""元件品号"")=btrim(m.""标准成本编码"")
-                      AND c.""合计"" IS NOT NULL)",
+                      AND c.""合计"" IS NOT NULL
+                      AND c.""生效日期""<=m.""生效日期""
+                      AND (c.""失效日期"" IS NULL OR c.""失效日期"">m.""生效日期""))",
             @"SELECT m.""库存品号"",m.""库存品名"",m.""标准成本编码"",m.""生效日期""
               FROM dim_inventory_cost_mapping m
               WHERE COALESCE(btrim(m.""状态""),'启用')='启用' AND m.""库存类别""='半成品'
                 AND NOT EXISTS (
                     SELECT 1 FROM fact_semi_finished_cost c
                     WHERE btrim(c.""元件品号"")=btrim(m.""标准成本编码"")
-                      AND c.""合计"" IS NOT NULL)
+                      AND c.""合计"" IS NOT NULL
+                      AND c.""生效日期""<=m.""生效日期""
+                      AND (c.""失效日期"" IS NULL OR c.""失效日期"">m.""生效日期""))
               ORDER BY m.""标准成本编码"",m.""库存品号"" LIMIT 10"));
         rules.Add(new QualityRule("inventory_mapping_product_sku2_missing", "dim_inventory_cost_mapping", "库存标准成本映射", "reference", "warning",
             "成品映射编码未进入成品 SKU2 维度",

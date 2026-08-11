@@ -53,10 +53,11 @@ const isProduct = computed(() => selectedTable.value === 'dim_product')
 const isInventoryCostMapping = computed(() => selectedTable.value === 'dim_inventory_cost_mapping')
 const isProductPrice = computed(() => selectedTable.value === 'dim_product_price')
 const isStandardCost = computed(() => selectedTable.value === 'fact_standard_cost')
+const isSemiFinishedCost = computed(() => selectedTable.value === 'fact_semi_finished_cost')
 const isOutsourcingPrice = computed(() => selectedTable.value === 'dim_outsourcing_price')
 const isOutsourcingWeight = computed(() => selectedTable.value === 'dim_outsourcing_weight')
 const supportsXlsxImport = computed(() => isLaborAllocation.value || isInventoryCostMapping.value)
-const hasImportTemplate = computed(() => isLaborAllocation.value || isPayroll.value || isSales.value || isProduct.value || isInventoryCostMapping.value || isProductPrice.value || isStandardCost.value || isOutsourcingPrice.value || isOutsourcingWeight.value)
+const hasImportTemplate = computed(() => isLaborAllocation.value || isPayroll.value || isSales.value || isProduct.value || isInventoryCostMapping.value || isProductPrice.value || isStandardCost.value || isSemiFinishedCost.value || isOutsourcingPrice.value || isOutsourcingWeight.value)
 const salesCostCompany = computed(() => props.company || 'all')
 const canManageData = computed(() => {
   const modules = props.user?.modules || ''

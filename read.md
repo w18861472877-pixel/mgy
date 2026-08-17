@@ -22,14 +22,14 @@
 这是下一次继续开发时必须先看的状态，不要只依据 Git HEAD 判断腾讯云实际版本。
 
 - 腾讯云地址：`49.234.53.40`；应用目录：`/opt/finance-system`。
-- 当前线上后端 DLL SHA-256：`01e02f2dc750ee659ffe4ce547386a8f22c01e5c68ba78b71e671dcb4422858b`。
+- 当前线上后端 DLL SHA-256：`4ca8dde6babac82d3e1540395c60346f2070249e27e01d26582ae3488cd7044e`（2026-08-17 backend-only 部署）。上一版 `01e02f2dc750ee659ffe4ce547386a8f22c01e5c68ba78b71e671dcb4422858b`。
 - 当前线上前端 `index.html` SHA-256：`02a7724d7b139f1dc780b69a7facd19c1b9f8e24266e8b2bb49e74e2970694b7`；v0.9.1 后端为仅后端部署，前端未变。
-- 最新部署记录：[`csv-trailing-empty-20260817-v2/deployment-manifest.txt`](../.deploy/finance-cloud/csv-trailing-empty-20260817-v2/deployment-manifest.txt)。
-- 云端备份：`/var/backups/finance-system/csv-trailing-empty-20260817-v2/backend.tar.gz`。
-- 云端快速回滚目录：`/opt/finance-system/backend.pre-csv-trailing-empty-20260817-v2`；回滚脚本同时保存在该备份目录。
+- 最新部署记录：[`sku-match-normalize-20260817-v1/deployment-manifest.txt`](../.deploy/finance-cloud/sku-match-normalize-20260817-v1/deployment-manifest.txt)（上一版 [`csv-trailing-empty-20260817-v2`](../.deploy/finance-cloud/csv-trailing-empty-20260817-v2/deployment-manifest.txt)）。
+- 云端备份：`/var/backups/finance-system/sku-match-normalize-20260817-v1/backend.tar.gz`。
+- 云端快速回滚目录：`/opt/finance-system/backend.pre-sku-match-normalize-20260817-v1`；回滚脚本 `rollback.sh` 在该部署目录。
 - 线上已支持 WPS/Excel 保存 CSV 时产生的末尾空白列：只有空表头且被丢弃列的所有单元格都为空时才自动清理；存在实际内容仍拒绝导入。
 - `dim_standard_hours` 线上预检确认：末尾空白第 5 列会自动归一为 4 列，`csvNormalized=true`；预检事务回滚后表行数未变化。
-- 部署后性能基线：销售分析 `2026-07` 约 `0.338s`，SKU 盈利 `2026-07` 约 `0.463s`，启动错误为 0。
+- 本次部署后性能基线：销售分析 `2026-07` 约 `0.346s`，SKU 盈利 `2026-07` 约 `0.463s`，启动错误为 0。
 
 v0.9.1 关于 SKU/价格匹配的处理方式已定稿并纠偏：
 

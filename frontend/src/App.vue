@@ -78,6 +78,7 @@ const storedTheme = localStorage.getItem('uiTheme')
 const themeMode = ref(storedTheme === 'light' ? 'light' : 'dark')
 const ready = ref(false)
 const drill = ref(null)
+const moduleDataVersions = ref({})
 
 const themeLabel = computed(() => themeMode.value === 'dark' ? '护眼亮色' : '深色模式')
 
@@ -383,6 +384,15 @@ function selectItem(item) {
   mobileFiltersOpen.value = false
 }
 
+function invalidateCachedDataViews() {
+  const next = { ...moduleDataVersions.value }
+  for (const item of allItems.value) {
+    if (item.key === active.value) continue
+    next[item.key] = (next[item.key] || 0) + 1
+  }
+  moduleDataVersions.value = next
+}
+
 function navigateFromInsight(target) {
   const item = allItems.value.find((candidate) => candidate.key === target?.module)
   if (!item) return
@@ -636,7 +646,7 @@ function closeMobilePanelsOnDesktop() {
         <keep-alive :max="32">
           <component
             :is="cur.comp"
-            :key="cur.key"
+            :key="`${cur.key}:${moduleDataVersions[cur.key] || 0}`"
             v-if="ready"
             :period="period"
             :company="company"
@@ -646,6 +656,7 @@ function closeMobilePanelsOnDesktop() {
             :drill="drill"
             v-bind="cur.props || {}"
             @navigate="navigateFromInsight"
+            @data-changed="invalidateCachedDataViews"
           />
         </keep-alive>
         <div v-if="!ready" class="loading">正在初始化...</div>

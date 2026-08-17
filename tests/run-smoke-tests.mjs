@@ -785,6 +785,32 @@ await test('前端关键流程', '库存月份单选且切片请求防止旧结�
     '库存请求没有传递取消信号')
   assert(backendSource.includes('app.MapGet("/api/inventory/periods"'),
     '后端缺少库存专用期间接口')
+  assert(backendSource.includes('SELECT {YmExpr("日期")} ym FROM fact_raw_material_inventory')
+    && backendSource.includes('WHERE {YmExpr("日期")}=@ym AND {warehousePredicate}')
+    && !backendSource.includes('substring(""日期"",1,7)'),
+  '库存期间解析仍不兼容 2026-7-31 这类未补零月份，或库存明细筛选未同步兼容')
+})
+
+await test('前端关键流程', '数据导入后失效分析页缓存并规范化 SKU 匹配键', async () => {
+  const appSource = readFileSync(new URL('../frontend/src/App.vue', import.meta.url), 'utf8')
+  const detailSource = readFileSync(new URL('../frontend/src/views/DetailQuery.vue', import.meta.url), 'utf8')
+  const purchaseSource = readFileSync(new URL('../frontend/src/views/PurchaseAnalysis.vue', import.meta.url), 'utf8')
+  const backendSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  const qualitySource = readFileSync(new URL('../backend/DataQualityEndpoints.cs', import.meta.url), 'utf8')
+
+  assert(appSource.includes('const moduleDataVersions = ref({})')
+    && appSource.includes(':key="`${cur.key}:${moduleDataVersions[cur.key] || 0}`"')
+    && appSource.includes('@data-changed="invalidateCachedDataViews"'),
+  '导入成功后仍会复用分析页 KeepAlive 旧数据')
+  assert(detailSource.includes("emit('data-changed', { table: result.table, action: 'import' })")
+    && detailSource.includes("action: 'sales-cost-recalculation'")
+    && purchaseSource.includes("action: 'import'"),
+  '明细导入、采购导入或销售成本重算没有通知其他分析页刷新')
+  assert(backendSource.includes('WHERE upper(btrim(p.""SKU2""))=upper(btrim(s.""SKU2""))')
+    && backendSource.includes('SET ""订单时间""=btrim(""订单时间"")')
+    && backendSource.includes('SET ""SKU""=btrim(""SKU"")')
+    && qualitySource.includes('upper(btrim(p.""SKU2""))=upper(btrim(s.""SKU2""))'),
+  'SKU 盈利或数据质量页仍会把仅有首尾空格差异的编码判成未匹配')
 })
 
 await test('前端关键流程', '明细只读与数据写入权限按账号独立配置', async () => {
@@ -1599,6 +1625,37 @@ await integrationTest('数据导入', '工时数据源表头允许附带小时�
     assert(validation.response.ok, `${item.table} 单位表头校验失败 HTTP ${validation.response.status}: ${validation.body?.message || ''}`)
     assert(validation.body.requiresConfirmation && validation.body.importedRows === 1, `${item.table} 单位表头模拟导入行数不正确`)
   }
+})
+
+await integrationTest('数据导入', 'WPS 保存产生的末尾空白列可安全清理', async () => {
+  const csv = [
+    '元件品号,工序,单位工时,品名,',
+    'TEST-HOURS-TRAILING,自动化测试,0.25,测试件,'
+  ].join('\r\n')
+  const form = new FormData()
+  form.append('table', 'dim_standard_hours')
+  form.append('mode', 'append')
+  form.append('confirm', 'false')
+  form.append('file', new Blob([csv], { type: 'text/csv;charset=utf-8' }), 'dim_standard_hours-wps.csv')
+  const validation = await request('/detail/import', { method: 'POST', body: form })
+  assert(validation.response.ok, `末尾空白列未被兼容 HTTP ${validation.response.status}: ${validation.body?.message || ''}`)
+  assert(validation.body.requiresConfirmation && validation.body.importedRows === 1,
+    '清理末尾空白列后的模拟导入行数不正确')
+  assert(validation.body.csvNormalized === true && validation.body.columns === 4,
+    '末尾空白列没有被标记为已规范化，或实际导入列数不正确')
+
+  const unsafeCsv = [
+    '元件品号,工序,单位工时,品名,',
+    'TEST-HOURS-TRAILING,自动化测试,0.25,测试件,不应丢弃'
+  ].join('\r\n')
+  const unsafeForm = new FormData()
+  unsafeForm.append('table', 'dim_standard_hours')
+  unsafeForm.append('mode', 'append')
+  unsafeForm.append('confirm', 'false')
+  unsafeForm.append('file', new Blob([unsafeCsv], { type: 'text/csv;charset=utf-8' }), 'dim_standard_hours-extra-data.csv')
+  const rejected = await request('/detail/import', { method: 'POST', body: unsafeForm })
+  assert(rejected.response.status === 400 && rejected.body?.message?.includes('文件表头和目标表字段不一致'),
+    '附加列含实际数据时不应被静默删除')
 })
 
 await integrationTest('数据导入', '人工工时分摊表支持系统 XLSX 模板和 CSV 安全校验', async () => {

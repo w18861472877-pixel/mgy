@@ -1436,6 +1436,29 @@ static IEnumerable<List<string>> ParseCsvRecords(string text)
         yield return row;
     }
 }
+static string NormalizeTrailingEmptyCsvColumns(string csvText, out bool normalized)
+{
+    normalized = false;
+    if (string.IsNullOrWhiteSpace(csvText)) return csvText;
+    var firstLineEnd = csvText.IndexOfAny(['\r', '\n']);
+    var headerLine = firstLineEnd >= 0 ? csvText[..firstLineEnd] : csvText;
+    var header = ParseCsvLine(headerLine);
+    var retainedColumns = header.Count;
+    while (retainedColumns > 0 && string.IsNullOrWhiteSpace(header[retainedColumns - 1]))
+        retainedColumns--;
+    if (retainedColumns == 0 || retainedColumns == header.Count) return csvText;
+
+    var records = ParseCsvRecords(csvText).ToList();
+    var discardedCellsContainData = records.Skip(1)
+        .Any(row => row.Skip(retainedColumns).Any(cell => !string.IsNullOrWhiteSpace(cell)));
+    if (discardedCellsContainData) return csvText;
+
+    var output = new StringBuilder();
+    foreach (var row in records)
+        output.AppendLine(string.Join(',', row.Take(retainedColumns).Select(CsvCell)));
+    normalized = true;
+    return output.ToString();
+}
 static IReadOnlyList<string> DimProductImportColumns() =>
 [
     "SKU", "SKU2", "品号", "中文名", "产品类别"
@@ -1703,7 +1726,7 @@ static string SkuPriceImpactCte(string salesFilter) => $@"
         WHERE {salesFilter}
     ), sales_priced AS (
         SELECT
-            COALESCE(NULLIF(b.""SKU2"",''),NULLIF(b.""SKU"",''),'未编码') AS sku,
+            COALESCE(NULLIF(upper(btrim(b.""SKU2"")),''),NULLIF(upper(btrim(b.""SKU"")),''),'未编码') AS sku,
             b.""订单时间"" AS order_time,
             b.sale_date,
             b.ym,
@@ -1727,18 +1750,18 @@ static string SkuPriceImpactCte(string salesFilter) => $@"
             SELECT p.""SKU"",p.""公司"",p.""未税单价""::float8 AS unit_price,
                    p.""生效日期"" AS effective_from,COALESCE(p.""价格版本"",'') AS price_version
             FROM dim_product_price p
-            WHERE (p.""SKU""=b.""SKU"" OR (
+            WHERE (upper(btrim(p.""SKU""))=upper(btrim(b.""SKU"")) OR (
                       b.""收入价格匹配层级""='SKU2'
-                      AND COALESCE(NULLIF(b.""SKU2"",''),'')<>''
-                      AND p.""SKU2""=b.""SKU2""
+                      AND COALESCE(NULLIF(btrim(b.""SKU2""),''),'')<>''
+                      AND upper(btrim(p.""SKU2""))=upper(btrim(b.""SKU2""))
                       AND (COALESCE(NULLIF(b.""收入价格版本"",''),'')='' OR p.""价格版本""=b.""收入价格版本"")))
-              AND p.""公司"" IN (b.""公司"",'全部','all')
+              AND btrim(p.""公司"") IN (btrim(b.""公司""),'全部','all')
               AND COALESCE(p.""状态"",'启用')='启用'
               AND b.sale_date IS NOT NULL
               AND p.""生效日期""<=b.sale_date
               AND (p.""失效日期"" IS NULL OR b.sale_date<p.""失效日期"")
-            ORDER BY CASE WHEN p.""SKU""=b.""SKU"" THEN 0 ELSE 1 END,
-                     CASE WHEN p.""公司""=b.""公司"" THEN 0 ELSE 1 END,
+            ORDER BY CASE WHEN upper(btrim(p.""SKU""))=upper(btrim(b.""SKU"")) THEN 0 ELSE 1 END,
+                     CASE WHEN btrim(p.""公司"")=btrim(b.""公司"") THEN 0 ELSE 1 END,
                      p.""生效日期"" DESC
             LIMIT 1
         ) cp ON true
@@ -1746,7 +1769,7 @@ static string SkuPriceImpactCte(string salesFilter) => $@"
             SELECT p.""未税单价""::float8 AS unit_price,
                    p.""生效日期"" AS effective_from,COALESCE(p.""价格版本"",'') AS price_version
             FROM dim_product_price p
-            WHERE p.""SKU""=cp.""SKU"" AND p.""公司""=cp.""公司""
+            WHERE upper(btrim(p.""SKU""))=upper(btrim(cp.""SKU"")) AND btrim(p.""公司"")=btrim(cp.""公司"")
               AND COALESCE(p.""状态"",'启用')='启用'
               AND p.""生效日期""<cp.effective_from
             ORDER BY p.""生效日期"" DESC
@@ -1773,7 +1796,7 @@ static string SalesCostMatchCte(string salesFilter) => $@"
                    COALESCE(c.""包装人工"",0) AS packaging,
                    COALESCE(c.""成本版本"",'') AS cost_version
             FROM fact_standard_cost c
-            WHERE c.""SKU2""=s.""SKU2""
+            WHERE upper(btrim(c.""SKU2""))=upper(btrim(s.""SKU2""))
               AND COALESCE(c.""状态"",'启用')='启用'
               AND s.sale_date IS NOT NULL
               AND c.""生效日期""<=s.sale_date
@@ -2019,6 +2042,34 @@ static async Task<SalesPricingNormalization> NormalizeSalesCsvForImportAsync(
 static async Task ValidateImportedTableAsync(NpgsqlConnection db, NpgsqlTransaction tx, string table,
     CancellationToken cancellationToken)
 {
+    if (string.Equals(table, "dim_product", StringComparison.OrdinalIgnoreCase))
+    {
+        await db.ExecuteAsync(new CommandDefinition(@"
+            UPDATE dim_product
+            SET ""SKU""=btrim(""SKU""),
+                ""SKU2""=btrim(""SKU2""),
+                ""品号""=btrim(""品号"")
+            WHERE ""SKU"" IS DISTINCT FROM btrim(""SKU"")
+               OR ""SKU2"" IS DISTINCT FROM btrim(""SKU2"")
+               OR ""品号"" IS DISTINCT FROM btrim(""品号"")",
+            transaction: tx, cancellationToken: cancellationToken));
+        return;
+    }
+    if (string.Equals(table, "fact_sales", StringComparison.OrdinalIgnoreCase))
+    {
+        await db.ExecuteAsync(new CommandDefinition(@"
+            UPDATE fact_sales
+            SET ""订单时间""=btrim(""订单时间""),
+                ""SKU""=btrim(""SKU""),
+                ""SKU2""=btrim(""SKU2""),
+                ""公司""=btrim(""公司"")
+            WHERE ""订单时间"" IS DISTINCT FROM btrim(""订单时间"")
+               OR ""SKU"" IS DISTINCT FROM btrim(""SKU"")
+               OR ""SKU2"" IS DISTINCT FROM btrim(""SKU2"")
+               OR ""公司"" IS DISTINCT FROM btrim(""公司"")",
+            transaction: tx, cancellationToken: cancellationToken));
+        return;
+    }
     if (string.Equals(table, "fact_purchase_detail", StringComparison.OrdinalIgnoreCase))
     {
         await db.ExecuteAsync(new CommandDefinition(@"
@@ -2123,6 +2174,13 @@ static async Task ValidateImportedTableAsync(NpgsqlConnection db, NpgsqlTransact
     }
     if (string.Equals(table, "dim_product_price", StringComparison.OrdinalIgnoreCase))
     {
+        await db.ExecuteAsync(new CommandDefinition(@"
+            UPDATE dim_product_price
+            SET ""SKU""=btrim(""SKU""),
+                ""SKU2""=btrim(""SKU2""),
+                ""公司""=COALESCE(NULLIF(btrim(""公司""),''),'全部'),
+                ""状态""=COALESCE(NULLIF(btrim(""状态""),''),'启用')",
+            transaction: tx, cancellationToken: cancellationToken));
         var overlap = await db.QueryFirstOrDefaultAsync<ProductPriceOverlapRow>(new CommandDefinition(@"
         SELECT p.""SKU"" AS Sku, p.""公司"" AS Company,
                p.""生效日期"" AS FirstEffectiveFrom, p.""失效日期"" AS FirstEffectiveTo,
@@ -2162,6 +2220,12 @@ static async Task ValidateImportedTableAsync(NpgsqlConnection db, NpgsqlTransact
         return;
     }
     if (!string.Equals(table, "fact_standard_cost", StringComparison.OrdinalIgnoreCase)) return;
+    await db.ExecuteAsync(new CommandDefinition(@"
+        UPDATE fact_standard_cost
+        SET ""SKU2""=btrim(""SKU2""),
+            ""成本版本""=btrim(""成本版本""),
+            ""状态""=COALESCE(NULLIF(btrim(""状态""),''),'启用')",
+        transaction: tx, cancellationToken: cancellationToken));
     var costOverlap = await db.QueryFirstOrDefaultAsync<StandardCostOverlapRow>(new CommandDefinition(@"
         SELECT p.""SKU2"" AS Sku2,
                p.""生效日期"" AS FirstEffectiveFrom, p.""失效日期"" AS FirstEffectiveTo,
@@ -2721,8 +2785,16 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
                 ? ConvertInventoryCostMappingCsvToCsv(decodedText)
                 : decodedText;
         var csvNormalized = false;
+        if (isCsv)
+        {
+            csvText = NormalizeTrailingEmptyCsvColumns(csvText, out var trailingColumnsNormalized);
+            csvNormalized |= trailingColumnsNormalized;
+        }
         if (isCsv && string.Equals(table, "dim_product", StringComparison.OrdinalIgnoreCase))
-            csvText = NormalizeDimProductCsvForImport(csvText, out csvNormalized);
+        {
+            csvText = NormalizeDimProductCsvForImport(csvText, out var dimProductNormalized);
+            csvNormalized |= dimProductNormalized;
+        }
         if (isCsv && string.Equals(table, "dim_outsourcing_price", StringComparison.OrdinalIgnoreCase))
         {
             csvText = NormalizeOutsourcingPriceCsvForImport(csvText, out var outsourcingPriceNormalized);
@@ -3412,15 +3484,15 @@ app.MapGet("/api/cashflow", async (string? period, string? company) =>
 app.MapGet("/api/inventory/periods", async () =>
 {
     using var db = Db();
-    return Results.Ok(await db.QueryAsync<string>(@"
+    return Results.Ok(await db.QueryAsync<string>($@"
         SELECT DISTINCT ym FROM (
-            SELECT substring(""日期"",1,7) ym FROM fact_raw_material_inventory WHERE ""日期"" IS NOT NULL
+            SELECT {YmExpr("日期")} ym FROM fact_raw_material_inventory WHERE ""日期"" IS NOT NULL
             UNION
-            SELECT substring(""日期"",1,7) ym FROM fact_semi_finished_inventory WHERE ""日期"" IS NOT NULL
+            SELECT {YmExpr("日期")} ym FROM fact_semi_finished_inventory WHERE ""日期"" IS NOT NULL
             UNION
-            SELECT substring(""日期"",1,7) ym FROM fact_finished_goods_inventory WHERE ""日期"" IS NOT NULL
+            SELECT {YmExpr("日期")} ym FROM fact_finished_goods_inventory WHERE ""日期"" IS NOT NULL
         ) t
-        WHERE ym ~ '^\d{4}-\d{2}$'
+        WHERE ym ~ '^\d{{4}}-\d{{2}}$'
         ORDER BY ym DESC"));
 });
 app.MapGet("/api/inventory/warehouses", async () =>
@@ -3513,15 +3585,15 @@ app.MapGet("/api/inventory2", async (string? period, string? wh) =>
                 agingDetails = Array.Empty<object>(),
                 staleTop = Array.Empty<object>()
             });
-        var invPeriods = (await db.QueryAsync<string>(@"
+        var invPeriods = (await db.QueryAsync<string>($@"
             SELECT DISTINCT ym FROM (
-                SELECT substring(""日期"",1,7) ym FROM fact_raw_material_inventory WHERE ""日期"" IS NOT NULL
+                SELECT {YmExpr("日期")} ym FROM fact_raw_material_inventory WHERE ""日期"" IS NOT NULL
                 UNION
-                SELECT substring(""日期"",1,7) ym FROM fact_semi_finished_inventory WHERE ""日期"" IS NOT NULL
+                SELECT {YmExpr("日期")} ym FROM fact_semi_finished_inventory WHERE ""日期"" IS NOT NULL
                 UNION
-                SELECT substring(""日期"",1,7) ym FROM fact_finished_goods_inventory WHERE ""日期"" IS NOT NULL
+                SELECT {YmExpr("日期")} ym FROM fact_finished_goods_inventory WHERE ""日期"" IS NOT NULL
             ) t
-            WHERE ym ~ '^\d{4}-\d{2}$'
+            WHERE ym ~ '^\d{{4}}-\d{{2}}$'
             ORDER BY ym")).ToList();
         if (invPeriods.Count == 0)
             return Results.Ok(new { total = 0d, stale = 0d, staleRatio = 0d, byType = Array.Empty<object>(), aging = Array.Empty<object>(), staleTop = Array.Empty<object>() });
@@ -3566,7 +3638,7 @@ app.MapGet("/api/inventory2", async (string? period, string? wh) =>
                         0::bigint MissingCostRows,
                         0::bigint AmbiguousCostRows
                     FROM fact_raw_material_inventory
-                    WHERE substring(""日期"",1,7)=@ym AND {warehousePredicate}",
+                    WHERE {YmExpr("日期")}=@ym AND {warehousePredicate}",
                     new { ym, wh = w });
             }
 
@@ -3624,7 +3696,7 @@ app.MapGet("/api/inventory2", async (string? period, string? wh) =>
                             COALESCE(""期末库存额"",0)::numeric source_closing,
                             COALESCE(""{outboundAmountColumn}"",0)::numeric source_outbound
                         FROM {table}
-                        WHERE substring(""日期"",1,7)=@ym AND {warehousePredicate}
+                        WHERE {YmExpr("日期")}=@ym AND {warehousePredicate}
                     ),
                     effective_mapping AS (
                         SELECT DISTINCT ON (x.""库存品号"")
@@ -4041,15 +4113,15 @@ app.MapGet("/api/inventory/uncovered-export", async (HttpContext ctx, string? pe
 
     await using var db = Db();
     await db.OpenAsync(ctx.RequestAborted);
-    var availablePeriods = (await db.QueryAsync<string>(new CommandDefinition(@"
+    var availablePeriods = (await db.QueryAsync<string>(new CommandDefinition($@"
         SELECT DISTINCT ym FROM (
-            SELECT substring(""日期"",1,7) ym FROM fact_raw_material_inventory WHERE ""日期"" IS NOT NULL
+            SELECT {YmExpr("日期")} ym FROM fact_raw_material_inventory WHERE ""日期"" IS NOT NULL
             UNION
-            SELECT substring(""日期"",1,7) ym FROM fact_semi_finished_inventory WHERE ""日期"" IS NOT NULL
+            SELECT {YmExpr("日期")} ym FROM fact_semi_finished_inventory WHERE ""日期"" IS NOT NULL
             UNION
-            SELECT substring(""日期"",1,7) ym FROM fact_finished_goods_inventory WHERE ""日期"" IS NOT NULL
+            SELECT {YmExpr("日期")} ym FROM fact_finished_goods_inventory WHERE ""日期"" IS NOT NULL
         ) t
-        WHERE ym ~ '^\d{4}-\d{2}$'
+        WHERE ym ~ '^\d{{4}}-\d{{2}}$'
         ORDER BY ym", cancellationToken: ctx.RequestAborted))).ToList();
     var anchor = ResolveAvailablePeriod(availablePeriods, requestedPeriod);
     if (string.IsNullOrWhiteSpace(anchor))
@@ -4083,7 +4155,7 @@ app.MapGet("/api/inventory/uncovered-export", async (HttpContext ctx, string? pe
                     COALESCE(""期末库存量"",0)::numeric closing_qty,
                     COALESCE(""期末库存额"",0)::numeric source_amount
                 FROM fact_semi_finished_inventory
-                WHERE substring(""日期"",1,7)='{anchor}' AND {warehousePredicate}
+                WHERE {YmExpr("日期")}='{anchor}' AND {warehousePredicate}
                 UNION ALL
                 SELECT
                     '成品'::text,
@@ -4093,7 +4165,7 @@ app.MapGet("/api/inventory/uncovered-export", async (HttpContext ctx, string? pe
                     COALESCE(""期末库存量"",0)::numeric,
                     COALESCE(""期末库存额"",0)::numeric
                 FROM fact_finished_goods_inventory
-                WHERE substring(""日期"",1,7)='{anchor}' AND {warehousePredicate}
+                WHERE {YmExpr("日期")}='{anchor}' AND {warehousePredicate}
             ),
             effective_mapping AS (
                 SELECT DISTINCT ON (x.""库存类别"",x.""库存品号"")
@@ -4315,11 +4387,11 @@ app.MapGet("/api/sales-analysis", async (string? period, string? company) =>
             {priceCte},
             product AS (
                 SELECT
-                    ""SKU2"",
+                    upper(btrim(""SKU2"")) AS ""SKU2"",
                     MAX(NULLIF(NULLIF(btrim(""中文名""),''),'#REF!')) AS product_name,
                     MAX(NULLIF(NULLIF(btrim(""产品类别""),''),'#REF!')) AS product_category
                 FROM dim_product
-                GROUP BY ""SKU2""
+                GROUP BY upper(btrim(""SKU2""))
             ), sku_sales AS (
                 SELECT
                     sku,
@@ -4517,7 +4589,7 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
               AND NOT EXISTS (
                   SELECT 1
                   FROM dim_product p
-                  WHERE p.""SKU2""=s.""SKU2"")");
+                  WHERE upper(btrim(p.""SKU2""))=upper(btrim(s.""SKU2"")))");
 
         var priceSalesWhere = sw.Replace("\"订单时间\"", "s.\"订单时间\"")
             + sc.Replace("\"公司\"", "s.\"公司\"");
@@ -4576,14 +4648,14 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
         var baseRows = (await db.QueryAsync<SkuProfitBase>($@"
             WITH product AS (
                 SELECT
-                    ""SKU2"",
+                    upper(btrim(""SKU2"")) AS ""SKU2"",
                     MAX(NULLIF(NULLIF(TRIM(""中文名""),''),'#REF!')) AS product_name,
                     MAX(NULLIF(NULLIF(TRIM(""产品类别""),''),'#REF!')) AS product_category
                 FROM dim_product
-                GROUP BY ""SKU2""
+                GROUP BY upper(btrim(""SKU2""))
             ), sales AS (
                 SELECT
-                    COALESCE(NULLIF(""SKU2"",''), NULLIF(""SKU"",''), '未编码') AS sku,
+                    COALESCE(NULLIF(upper(btrim(""SKU2"")),''), NULLIF(upper(btrim(""SKU"")),''), '未编码') AS sku,
                     MAX(NULLIF(NULLIF(TRIM(""产品类别""),''),'#REF!')) AS category,
                     SUM(COALESCE(""数量"",0))::float8 AS qty,
                     SUM(COALESCE(""有效销售收入"",0))::float8 AS revenue,
@@ -4602,14 +4674,14 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
                 LEFT JOIN LATERAL (
                     SELECT (COALESCE(c.""直接材料"",0)+COALESCE(c.""委外加工"",0)+COALESCE(c.""机加人工"",0)+COALESCE(c.""包装人工"",0)) AS standard_unit_cost
                     FROM fact_standard_cost c
-                    WHERE c.""SKU2""=fs.""SKU2""
+                    WHERE upper(btrim(c.""SKU2""))=upper(btrim(fs.""SKU2""))
                       AND COALESCE(c.""状态"",'启用')='启用'
                       AND c.""生效日期""<={SalesOrderDateSql("fs")}
                       AND (c.""失效日期"" IS NULL OR {SalesOrderDateSql("fs")}<c.""失效日期"")
                     ORDER BY c.""生效日期"" DESC LIMIT 1
                 ) std ON true
                 WHERE {sw}{sc}
-                GROUP BY COALESCE(NULLIF(""SKU2"",''), NULLIF(""SKU"",''), '未编码')
+                GROUP BY COALESCE(NULLIF(upper(btrim(""SKU2"")),''), NULLIF(upper(btrim(""SKU"")),''), '未编码')
             )
             SELECT
                 s.sku AS Sku,
@@ -4959,7 +5031,7 @@ app.MapGet("/api/sku-profitability/unmatched-product-export", async (HttpContext
               AND NOT EXISTS (
                   SELECT 1
                   FROM dim_product p
-                  WHERE p.""SKU2""=s.""SKU2"")
+                  WHERE upper(btrim(p.""SKU2""))=upper(btrim(s.""SKU2"")))
             ORDER BY s.""订单时间"", s.""SKU2"", s.""SKU""
         ) TO STDOUT WITH (FORMAT csv, HEADER true)", ctx.RequestAborted);
     await using var writer = new StreamWriter(ctx.Response.Body, new UTF8Encoding(false), 81920, leaveOpen: true);

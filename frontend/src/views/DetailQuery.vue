@@ -8,6 +8,7 @@ const props = defineProps({
   warehouse: { type: String, default: 'all' },
   user: { type: Object, default: () => ({}) }
 })
+const emit = defineEmits(['data-changed'])
 
 const tables = ref([])
 const selectedTable = ref('')
@@ -201,6 +202,7 @@ async function importCsv() {
       page.value = 1
       await loadTables()
       await loadPreview()
+      emit('data-changed', { table: result.table, action: 'import' })
     }
   } catch (e) {
     const data = e?.response?.data
@@ -284,6 +286,7 @@ async function executeSalesCostRecalculation() {
     await previewSalesCostRecalculation()
     salesCostResult.value = result
     await loadPreview()
+    emit('data-changed', { table: 'fact_sales', action: 'sales-cost-recalculation' })
   } catch (e) {
     salesCostError.value = e?.response?.data?.message || e?.response?.data?.detail || e.message
   } finally {

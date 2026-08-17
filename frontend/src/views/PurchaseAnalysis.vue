@@ -18,6 +18,7 @@ const props = defineProps({
   unit: { type: String, default: 'wan' },
   user: { type: Object, default: () => ({}) }
 })
+const emit = defineEmits(['data-changed'])
 
 const data = ref(null)
 const loading = ref(false)
@@ -220,6 +221,7 @@ async function runImport() {
       importFile.value = null
       if (importInput.value) importInput.value.value = ''
       await load()
+      emit('data-changed', { table: 'fact_purchase_detail', action: 'import' })
     }
   } catch (e) {
     importError.value = e?.response?.data?.detail || e?.response?.data?.message || e.message || '导入失败'

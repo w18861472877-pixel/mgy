@@ -1,7 +1,7 @@
 # 财务经营分析系统 · AI 接手必读
 
-> 更新日期：2026-07-31
-> 项目版本：v0.9.0
+> 更新日期：2026-08-17
+> 项目版本：v0.9.1
 > 项目根目录：`D:\mgy\财务经营分析系统`  
 > 用途：让新接手的 AI 在修改代码前，快速理解系统结构、业务数据、权限、安全边界、运行方式和高风险区域。
 
@@ -16,6 +16,33 @@
 5. 涉及数据库字段时，以当前实库 `information_schema`、视图定义和后端查询为准，不凭字段名猜含义。
 6. 涉及写入、导入、重算、备份或恢复演练时，先确认事务、备份、权限和数据范围。
 7. 修改后至少执行后端构建、前端构建和默认只读测试；有副作用的集成测试只能在隔离测试库显式执行。
+
+### 0.1 2026-08-17 当前接手快照
+
+这是下一次继续开发时必须先看的状态，不要只依据 Git HEAD 判断腾讯云实际版本。
+
+- 腾讯云地址：`49.234.53.40`；应用目录：`/opt/finance-system`。
+- 当前线上后端 DLL SHA-256：`01e02f2dc750ee659ffe4ce547386a8f22c01e5c68ba78b71e671dcb4422858b`。
+- 当前线上前端 `index.html` SHA-256：`02a7724d7b139f1dc780b69a7facd19c1b9f8e24266e8b2bb49e74e2970694b7`；本次没有修改前端。
+- 最新部署记录：[`csv-trailing-empty-20260817-v2/deployment-manifest.txt`](../.deploy/finance-cloud/csv-trailing-empty-20260817-v2/deployment-manifest.txt)。
+- 云端备份：`/var/backups/finance-system/csv-trailing-empty-20260817-v2/backend.tar.gz`。
+- 云端快速回滚目录：`/opt/finance-system/backend.pre-csv-trailing-empty-20260817-v2`；回滚脚本同时保存在该备份目录。
+- 线上已支持 WPS/Excel 保存 CSV 时产生的末尾空白列：只有空表头且被丢弃列的所有单元格都为空时才自动清理；存在实际内容仍拒绝导入。
+- `dim_standard_hours` 线上预检确认：末尾空白第 5 列会自动归一为 4 列，`csvNormalized=true`；预检事务回滚后表行数未变化。
+- 部署后性能基线：销售分析 `2026-07` 约 `0.338s`，SKU 盈利 `2026-07` 约 `0.463s`，启动错误为 0。
+
+当前主工作区有用户尚未提交的修改，至少包括：
+
+```text
+backend/DataQualityEndpoints.cs
+backend/Program.cs
+frontend/src/App.vue
+frontend/src/views/DetailQuery.vue
+frontend/src/views/PurchaseAnalysis.vue
+tests/run-smoke-tests.mjs
+```
+
+其中包含 2026-08-15 已从腾讯云回滚的 SKU/价格匹配规范化改动。那一版把 `upper(btrim(...))` 放进相关子查询和价格匹配连接，绕过已有索引，曾把接口拖慢到 20–83 秒。后续部署禁止直接发布当前脏工作区全量产物；必须从已知线上基线隔离构建，只叠加本次明确需要的补丁，并设置当前 DLL 指纹校验、自动回滚和性能阈值。
 
 ## 1. 系统一句话说明
 
@@ -182,7 +209,7 @@ backend\appsettings.json
 
 | 路径 | 作用 | 接手提示 |
 |---|---|---|
-| `backend/Program.cs` | 主入口、启动迁移、绝大多数分析接口、导入、认证、模型、AI | 约 6,300 行，当前仍是单体文件；修改要缩小范围 |
+| `backend/Program.cs` | 主入口、启动迁移、绝大多数分析接口、导入、认证、模型、AI | 约 8,000 行，当前仍是单体文件；修改要缩小范围 |
 | `backend/AppState.cs` | 连接串、Skill、利润表配置、LLM 兜底、只读 SQL 检查 | AI/预算共享状态 |
 | `backend/SecurityGuard.cs` | 服务端会话、模块权限、CSRF、密码哈希、AI 限流 | 新接口必须考虑这里 |
 | `backend/DataScopeGuard.cs` | 全部/汇总/公司/场地数据范围 | 新接口必须明确能否可靠切片 |
@@ -492,7 +519,7 @@ YYYY-MM,YYYY-MM,...
 | `llm` | 模型菜单；实际管理还要求 admin |
 | `ALL` | 全部模块 |
 
-导入和正式销售成本重算还要求角色为管理员或“成本会计”。
+导入和正式销售成本重算还要求角色为管理员或“成本会计”。模块中间件先于接口角色判断执行，因此“成本会计”角色本身不等于拥有 `dataio`；部署预检要使用管理员/财务总监，或明确同时具备 `dataio` 的成本会计账号。
 
 ### 11.3 数据范围
 
@@ -604,6 +631,16 @@ Skill 缺失或正文为空时，AI 接口应返回不可用，不允许在没�
 9. 每表最多保留最近 10 个导入前快照。
 
 销售导入会自动匹配价格和标准成本。缺有效标准成本时整批拒绝，不能让零成本销售进入利润分析。
+
+CSV 往返兼容规则：
+
+- 系统导出本身按真实字段数生成标准 CSV，不主动追加空列；
+- WPS/Excel 若使用或格式化过最后一个空白列，重新保存时可能把整列写成每行末尾的逗号；
+- `NormalizeTrailingEmptyCsvColumns` 在表头校验和表级规范化之前执行；
+- 仅当末尾表头为空、且所有被丢弃单元格都为空白时才删除这些列；
+- 任一附加单元格存在内容时保持原文件并返回表头不一致，禁止静默丢数据；
+- `dim_standard_hours` 的有效字段为 `元件品号、工序、单位工时、品名`，`单位工时(h)` 和全角括号写法也会映射到 `单位工时`；
+- 自动清理后预检响应返回 `csvNormalized=true`，正式导入仍必须经过二次确认、快照和业务校验。
 
 ### 13.2 销售成本重算
 
@@ -719,6 +756,19 @@ BudgetEndpoints.SeedManufacturingTemplates(state)
 - 不把无关修改混进同一补丁；
 - 新增迁移前检查是否已有同日未跟踪迁移。
 
+### 15.9 关联列现场规范化可能让索引失效
+
+2026-08-15 的线上事故已经证明：在销售价格、标准成本、SKU 盈利的相关子查询连接条件中直接使用 `upper(btrim(列))`，会使现有普通索引失效，接口从亚秒/约 2 秒退化到 20–83 秒。
+
+后续如果必须实现忽略大小写或首尾空格匹配，应优先：
+
+1. 导入时清洗并保存规范化值；
+2. 或新增经过验证的表达式索引/持久化规范化列；
+3. 用生产量级数据执行 `EXPLAIN (ANALYZE, BUFFERS)`；
+4. 部署脚本对销售分析和 SKU 盈利设置响应时间阈值，超限自动回滚。
+
+禁止再次把函数包裹后的列直接放进高频相关连接并全量部署。
+
 ## 16. 常见修改任务的完整清单
 
 ### 16.1 新增一个分析指标
@@ -772,6 +822,14 @@ BudgetEndpoints.SeedManufacturingTemplates(state)
 - 导入前快照；
 - 数据质量规则；
 - 集成测试。
+
+CSV 导入至少覆盖以下回归用例：
+
+- 标准列数的原始导出文件可直接预检；
+- 经 WPS 保存、每行末尾多一个空白列的文件可自动清理；
+- 附加列存在实际内容时必须拒绝；
+- 带逗号、双引号、单元格换行和 GB18030 编码的文件不被破坏；
+- 预检后目标表行数保持不变，正式导入仍需要确认。
 
 ### 16.5 修改 AI
 
@@ -906,3 +964,4 @@ npm run build
 - [`skills/mfg-cost-data/pnl.json`](skills/mfg-cost-data/pnl.json)：预算利润表配置
 - [`skills/slide-design/SKILL.md`](skills/slide-design/SKILL.md)：AI 研报设计规则
 - [`tools/start_finance_system.ps1`](tools/start_finance_system.ps1)：真实启动流程
+- [`csv-trailing-empty-20260817-v2/deployment-manifest.txt`](../.deploy/finance-cloud/csv-trailing-empty-20260817-v2/deployment-manifest.txt)：当前腾讯云后端部署、验证和回滚记录

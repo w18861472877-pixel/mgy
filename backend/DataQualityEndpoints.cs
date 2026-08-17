@@ -270,8 +270,8 @@ public static class DataQualityEndpoints
         // 跨表关联完整性
         rules.Add(new QualityRule("sales_product_missing", "fact_sales", "销售明细", "reference", "warning", "销售 SKU 缺少产品主数据",
             "销售 SKU2 无法匹配成品维度，产品名称和类别可能缺失。", "在成品维度补充对应 SKU2。",
-            @"SELECT COUNT(*)::bigint FROM fact_sales s WHERE COALESCE(TRIM(s.""SKU2""),'')<>'' AND NOT EXISTS(SELECT 1 FROM dim_product p WHERE p.""SKU2""=s.""SKU2"")",
-            @"SELECT s.""订单时间"",s.""SKU"",s.""SKU2"",s.""产品类别"" FROM fact_sales s WHERE COALESCE(TRIM(s.""SKU2""),'')<>'' AND NOT EXISTS(SELECT 1 FROM dim_product p WHERE p.""SKU2""=s.""SKU2"") LIMIT 10"));
+            @"SELECT COUNT(*)::bigint FROM fact_sales s WHERE COALESCE(TRIM(s.""SKU2""),'')<>'' AND NOT EXISTS(SELECT 1 FROM dim_product p WHERE upper(btrim(p.""SKU2""))=upper(btrim(s.""SKU2"")))",
+            @"SELECT s.""订单时间"",s.""SKU"",s.""SKU2"",s.""产品类别"" FROM fact_sales s WHERE COALESCE(TRIM(s.""SKU2""),'')<>'' AND NOT EXISTS(SELECT 1 FROM dim_product p WHERE upper(btrim(p.""SKU2""))=upper(btrim(s.""SKU2""))) LIMIT 10"));
         rules.Add(new QualityRule("product_price_overlap", "dim_product_price", "成品销售价格历史", "reference", "error", "销售价格生效期间重叠",
             "同一成品SKU和公司存在重叠的启用价格期间，自动定价可能采用错误版本。", "调整生效/失效日期，确保任意日期只有一条启用价格。",
             @"SELECT COUNT(*)::bigint FROM dim_product_price p WHERE COALESCE(p.""状态"",'启用')='启用' AND EXISTS (

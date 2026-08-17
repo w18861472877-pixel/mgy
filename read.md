@@ -23,7 +23,7 @@
 
 - 腾讯云地址：`49.234.53.40`；应用目录：`/opt/finance-system`。
 - 当前线上后端 DLL SHA-256：`01e02f2dc750ee659ffe4ce547386a8f22c01e5c68ba78b71e671dcb4422858b`。
-- 当前线上前端 `index.html` SHA-256：`02a7724d7b139f1dc780b69a7facd19c1b9f8e24266e8b2bb49e74e2970694b7`；本次没有修改前端。
+- 当前线上前端 `index.html` SHA-256：`02a7724d7b139f1dc780b69a7facd19c1b9f8e24266e8b2bb49e74e2970694b7`；v0.9.1 后端为仅后端部署，前端未变。
 - 最新部署记录：[`csv-trailing-empty-20260817-v2/deployment-manifest.txt`](../.deploy/finance-cloud/csv-trailing-empty-20260817-v2/deployment-manifest.txt)。
 - 云端备份：`/var/backups/finance-system/csv-trailing-empty-20260817-v2/backend.tar.gz`。
 - 云端快速回滚目录：`/opt/finance-system/backend.pre-csv-trailing-empty-20260817-v2`；回滚脚本同时保存在该备份目录。
@@ -31,18 +31,12 @@
 - `dim_standard_hours` 线上预检确认：末尾空白第 5 列会自动归一为 4 列，`csvNormalized=true`；预检事务回滚后表行数未变化。
 - 部署后性能基线：销售分析 `2026-07` 约 `0.338s`，SKU 盈利 `2026-07` 约 `0.463s`，启动错误为 0。
 
-当前主工作区有用户尚未提交的修改，至少包括：
+v0.9.1 关于 SKU/价格匹配的处理方式已定稿并纠偏：
 
-```text
-backend/DataQualityEndpoints.cs
-backend/Program.cs
-frontend/src/App.vue
-frontend/src/views/DetailQuery.vue
-frontend/src/views/PurchaseAnalysis.vue
-tests/run-smoke-tests.mjs
-```
-
-其中包含 2026-08-15 已从腾讯云回滚的 SKU/价格匹配规范化改动。那一版把 `upper(btrim(...))` 放进相关子查询和价格匹配连接，绕过已有索引，曾把接口拖慢到 20–83 秒。后续部署禁止直接发布当前脏工作区全量产物；必须从已知线上基线隔离构建，只叠加本次明确需要的补丁，并设置当前 DLL 指纹校验、自动回滚和性能阈值。
+- 关联键的首尾空格统一在**导入时** `btrim` 规范化入库（`ValidateImportedTableAsync` 对 `dim_product`、`fact_sales`、`dim_product_price`、`fact_standard_cost` 执行），查询侧恢复**索引友好的等值匹配**。
+- 绝不再把关联列包进 `upper(btrim(...))`：2026-08-17 在腾讯云生产库实测 `EXPLAIN (ANALYZE, BUFFERS)`——等值匹配走索引约 `33ms`，而 `upper(btrim())` 退化成 Seq Scan，价格匹配 `35s`、标准成本匹配 `4.2s`，与 08-15 的 20–83 秒事故同源。此改动已从工作区移除。
+- 前端"导入后失效其他分析页缓存"增强已随 v0.9.1 提交，但本地/云端均无 Node，暂未构建部署；下次有 Node 环境时再补前端。
+- 部署纪律不变：从已知线上基线隔离构建、只叠加本次补丁、部署脚本内置当前 DLL 指纹校验、自动备份、失败自动回滚与销售/SKU 响应时间阈值。
 
 ## 1. 系统一句话说明
 

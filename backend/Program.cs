@@ -1726,7 +1726,7 @@ static string SkuPriceImpactCte(string salesFilter) => $@"
         WHERE {salesFilter}
     ), sales_priced AS (
         SELECT
-            COALESCE(NULLIF(upper(btrim(b.""SKU2"")),''),NULLIF(upper(btrim(b.""SKU"")),''),'未编码') AS sku,
+            COALESCE(NULLIF(b.""SKU2"",''),NULLIF(b.""SKU"",''),'未编码') AS sku,
             b.""订单时间"" AS order_time,
             b.sale_date,
             b.ym,
@@ -1750,18 +1750,18 @@ static string SkuPriceImpactCte(string salesFilter) => $@"
             SELECT p.""SKU"",p.""公司"",p.""未税单价""::float8 AS unit_price,
                    p.""生效日期"" AS effective_from,COALESCE(p.""价格版本"",'') AS price_version
             FROM dim_product_price p
-            WHERE (upper(btrim(p.""SKU""))=upper(btrim(b.""SKU"")) OR (
+            WHERE (p.""SKU""=b.""SKU"" OR (
                       b.""收入价格匹配层级""='SKU2'
-                      AND COALESCE(NULLIF(btrim(b.""SKU2""),''),'')<>''
-                      AND upper(btrim(p.""SKU2""))=upper(btrim(b.""SKU2""))
+                      AND COALESCE(NULLIF(b.""SKU2"",''),'')<>''
+                      AND p.""SKU2""=b.""SKU2""
                       AND (COALESCE(NULLIF(b.""收入价格版本"",''),'')='' OR p.""价格版本""=b.""收入价格版本"")))
-              AND btrim(p.""公司"") IN (btrim(b.""公司""),'全部','all')
+              AND p.""公司"" IN (b.""公司"",'全部','all')
               AND COALESCE(p.""状态"",'启用')='启用'
               AND b.sale_date IS NOT NULL
               AND p.""生效日期""<=b.sale_date
               AND (p.""失效日期"" IS NULL OR b.sale_date<p.""失效日期"")
-            ORDER BY CASE WHEN upper(btrim(p.""SKU""))=upper(btrim(b.""SKU"")) THEN 0 ELSE 1 END,
-                     CASE WHEN btrim(p.""公司"")=btrim(b.""公司"") THEN 0 ELSE 1 END,
+            ORDER BY CASE WHEN p.""SKU""=b.""SKU"" THEN 0 ELSE 1 END,
+                     CASE WHEN p.""公司""=b.""公司"" THEN 0 ELSE 1 END,
                      p.""生效日期"" DESC
             LIMIT 1
         ) cp ON true
@@ -1769,7 +1769,7 @@ static string SkuPriceImpactCte(string salesFilter) => $@"
             SELECT p.""未税单价""::float8 AS unit_price,
                    p.""生效日期"" AS effective_from,COALESCE(p.""价格版本"",'') AS price_version
             FROM dim_product_price p
-            WHERE upper(btrim(p.""SKU""))=upper(btrim(cp.""SKU"")) AND btrim(p.""公司"")=btrim(cp.""公司"")
+            WHERE p.""SKU""=cp.""SKU"" AND p.""公司""=cp.""公司""
               AND COALESCE(p.""状态"",'启用')='启用'
               AND p.""生效日期""<cp.effective_from
             ORDER BY p.""生效日期"" DESC
@@ -1796,7 +1796,7 @@ static string SalesCostMatchCte(string salesFilter) => $@"
                    COALESCE(c.""包装人工"",0) AS packaging,
                    COALESCE(c.""成本版本"",'') AS cost_version
             FROM fact_standard_cost c
-            WHERE upper(btrim(c.""SKU2""))=upper(btrim(s.""SKU2""))
+            WHERE c.""SKU2""=s.""SKU2""
               AND COALESCE(c.""状态"",'启用')='启用'
               AND s.sale_date IS NOT NULL
               AND c.""生效日期""<=s.sale_date
@@ -4387,11 +4387,11 @@ app.MapGet("/api/sales-analysis", async (string? period, string? company) =>
             {priceCte},
             product AS (
                 SELECT
-                    upper(btrim(""SKU2"")) AS ""SKU2"",
+                    ""SKU2"",
                     MAX(NULLIF(NULLIF(btrim(""中文名""),''),'#REF!')) AS product_name,
                     MAX(NULLIF(NULLIF(btrim(""产品类别""),''),'#REF!')) AS product_category
                 FROM dim_product
-                GROUP BY upper(btrim(""SKU2""))
+                GROUP BY ""SKU2""
             ), sku_sales AS (
                 SELECT
                     sku,
@@ -4589,7 +4589,7 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
               AND NOT EXISTS (
                   SELECT 1
                   FROM dim_product p
-                  WHERE upper(btrim(p.""SKU2""))=upper(btrim(s.""SKU2"")))");
+                  WHERE p.""SKU2""=s.""SKU2"")");
 
         var priceSalesWhere = sw.Replace("\"订单时间\"", "s.\"订单时间\"")
             + sc.Replace("\"公司\"", "s.\"公司\"");
@@ -4648,14 +4648,14 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
         var baseRows = (await db.QueryAsync<SkuProfitBase>($@"
             WITH product AS (
                 SELECT
-                    upper(btrim(""SKU2"")) AS ""SKU2"",
+                    ""SKU2"",
                     MAX(NULLIF(NULLIF(TRIM(""中文名""),''),'#REF!')) AS product_name,
                     MAX(NULLIF(NULLIF(TRIM(""产品类别""),''),'#REF!')) AS product_category
                 FROM dim_product
-                GROUP BY upper(btrim(""SKU2""))
+                GROUP BY ""SKU2""
             ), sales AS (
                 SELECT
-                    COALESCE(NULLIF(upper(btrim(""SKU2"")),''), NULLIF(upper(btrim(""SKU"")),''), '未编码') AS sku,
+                    COALESCE(NULLIF(""SKU2"",''), NULLIF(""SKU"",''), '未编码') AS sku,
                     MAX(NULLIF(NULLIF(TRIM(""产品类别""),''),'#REF!')) AS category,
                     SUM(COALESCE(""数量"",0))::float8 AS qty,
                     SUM(COALESCE(""有效销售收入"",0))::float8 AS revenue,
@@ -4674,14 +4674,14 @@ app.MapGet("/api/sku-profitability", async (string? period, string? company) =>
                 LEFT JOIN LATERAL (
                     SELECT (COALESCE(c.""直接材料"",0)+COALESCE(c.""委外加工"",0)+COALESCE(c.""机加人工"",0)+COALESCE(c.""包装人工"",0)) AS standard_unit_cost
                     FROM fact_standard_cost c
-                    WHERE upper(btrim(c.""SKU2""))=upper(btrim(fs.""SKU2""))
+                    WHERE c.""SKU2""=fs.""SKU2""
                       AND COALESCE(c.""状态"",'启用')='启用'
                       AND c.""生效日期""<={SalesOrderDateSql("fs")}
                       AND (c.""失效日期"" IS NULL OR {SalesOrderDateSql("fs")}<c.""失效日期"")
                     ORDER BY c.""生效日期"" DESC LIMIT 1
                 ) std ON true
                 WHERE {sw}{sc}
-                GROUP BY COALESCE(NULLIF(upper(btrim(""SKU2"")),''), NULLIF(upper(btrim(""SKU"")),''), '未编码')
+                GROUP BY COALESCE(NULLIF(""SKU2"",''), NULLIF(""SKU"",''), '未编码')
             )
             SELECT
                 s.sku AS Sku,
@@ -5031,7 +5031,7 @@ app.MapGet("/api/sku-profitability/unmatched-product-export", async (HttpContext
               AND NOT EXISTS (
                   SELECT 1
                   FROM dim_product p
-                  WHERE upper(btrim(p.""SKU2""))=upper(btrim(s.""SKU2"")))
+                  WHERE p.""SKU2""=s.""SKU2"")
             ORDER BY s.""订单时间"", s.""SKU2"", s.""SKU""
         ) TO STDOUT WITH (FORMAT csv, HEADER true)", ctx.RequestAborted);
     await using var writer = new StreamWriter(ctx.Response.Body, new UTF8Encoding(false), 81920, leaveOpen: true);

@@ -806,11 +806,15 @@ await test('前端关键流程', '数据导入后失效分析页缓存并规范�
     && detailSource.includes("action: 'sales-cost-recalculation'")
     && purchaseSource.includes("action: 'import'"),
   '明细导入、采购导入或销售成本重算没有通知其他分析页刷新')
-  assert(backendSource.includes('WHERE upper(btrim(p.""SKU2""))=upper(btrim(s.""SKU2""))')
-    && backendSource.includes('SET ""订单时间""=btrim(""订单时间"")')
+  assert(backendSource.includes('SET ""订单时间""=btrim(""订单时间"")')
     && backendSource.includes('SET ""SKU""=btrim(""SKU"")')
-    && qualitySource.includes('upper(btrim(p.""SKU2""))=upper(btrim(s.""SKU2""))'),
-  'SKU 盈利或数据质量页仍会把仅有首尾空格差异的编码判成未匹配')
+    && backendSource.includes('SET ""SKU2""=btrim(""SKU2"")'),
+  '导入时未对 SKU/SKU2/订单时间做首尾空格规范化，匹配键可能残留空格')
+  assert(!backendSource.includes('upper(btrim(p.""SKU""))')
+    && !backendSource.includes('upper(btrim(p.""SKU2""))')
+    && !backendSource.includes('upper(btrim(c.""SKU2""))')
+    && !qualitySource.includes('upper(btrim(p.""SKU2""))'),
+  '关联匹配查询把列包进 upper(btrim())，会绕过索引导致销售/SKU 盈利接口性能回归')
 })
 
 await test('前端关键流程', '明细只读与数据写入权限按账号独立配置', async () => {

@@ -3,6 +3,7 @@ import { ref, nextTick, computed, onActivated, onBeforeUnmount, onMounted, watch
 import { aiStream, aiDesign, saveReport, getConversations, getConversation, delConversation, getAiInsights } from '../api'
 import { renderMd } from '../md'
 import SlideDeck from './SlideDeck.vue'
+import { splitSlideHtml } from '../slideHtml'
 
 defineOptions({ name: 'Ai' }) // 供 keep-alive include 匹配，切换页面保活
 
@@ -136,27 +137,78 @@ const deckErr = ref('')
 const deckTitle = ref('')
 const deckComplete = ref(false)
 const deckProgress = ref('')
+const deckReview = ref([])
+const deckFallbackBatches = ref([])
 const storedDeckMode = localStorage.getItem('ai_deck_mode')
 const deckMode = ref(['ultra', 'economy', 'creative'].includes(storedDeckMode) ? storedDeckMode : 'ultra')
 const deckSourceIdentity = ref('')
+const deckController = ref(null)
+const deckStopping = ref(false)
+const deckStopped = ref(false)
 watch(deckMode, value => localStorage.setItem('ai_deck_mode', value))
-async function design(forceRestart = false) {
+
+function markDeckStopped() {
+  deckStopped.value = true
+  deckComplete.value = false
+  deckBusy.value = false
+  deckStopping.value = false
+  const pages = splitSlideHtml(deckHtml.value).length
+  deckProgress.value = pages
+    ? `已停止 · 已完成 ${pages} 页${deckMode.value === 'economy' ? ' · 可点「继续生成」' : ''}`
+    : '已停止 · 尚未生成页面'
+  deckErr.value = ''
+}
+
+function stopDesign() {
+  if (!deckBusy.value) return
+  markDeckStopped()
+  deckController.value?.abort()
+}
+
+function openDeck() {
   const m = canvasMsg.value
-  if (!m || !m.text || deckBusy.value) return
+  if (!m?.text) return
+  if (deckBusy.value || deckHtml.value) {
+    deckOpen.value = true
+    return
+  }
+  design(false)
+}
+
+function closeDeck() {
+  deckOpen.value = false
+}
+
+async function design(forceRestart = false, retryBatches = null) {
+  const m = canvasMsg.value
+  if (!m || !m.text) return
+  if (deckBusy.value && !forceRestart && !(Array.isArray(retryBatches) && retryBatches.length)) {
+    deckOpen.value = true
+    return
+  }
+  const isRetry = Array.isArray(retryBatches) && retryBatches.length > 0
   const sourceIdentity = `${m.question || ''}\u0000${m.text}`
-  const clientResumeHtml = deckMode.value === 'economy'
-    && !forceRestart
-    && deckSourceIdentity.value === sourceIdentity
-      ? deckHtml.value
-      : ''
+  const clientResumeHtml = isRetry
+    ? deckHtml.value
+    : deckMode.value === 'economy'
+      && !forceRestart
+      && deckSourceIdentity.value === sourceIdentity
+        ? deckHtml.value
+        : ''
   deckSourceIdentity.value = sourceIdentity
   deckOpen.value = true
   deckBusy.value = true
+  deckStopping.value = false
+  deckStopped.value = false
+  deckController.value?.abort()
+  deckController.value = new AbortController()
   deckHtml.value = ''
   deckErr.value = ''
   deckModel.value = ''
   deckComplete.value = false
-  deckProgress.value = '正在拆分原始分析并建立完整性计划'
+  deckReview.value = []
+  if (!isRetry) deckFallbackBatches.value = []
+  deckProgress.value = isRetry ? '正在用设计模型重做固定模板页' : '正在拆分原始分析并建立完整性计划'
   deckTitle.value = m.question || 'AI 分析结论'
   try {
     await aiDesign({
@@ -165,7 +217,8 @@ async function design(forceRestart = false) {
       currentHtml: clientResumeHtml,
       mode: deckMode.value,
       economy: deckMode.value === 'economy',
-      forceRestart
+      forceRestart,
+      retryBatches: isRetry ? retryBatches : undefined
     }, {
       onMeta: (meta) => { deckModel.value = meta.model || '' },
       onPlan: (plan) => {
@@ -182,15 +235,24 @@ async function design(forceRestart = false) {
         deckProgress.value = resume.message || `已恢复前 ${resume.completedBatches || 0} 批`
       },
       onProgress: (progress) => {
-        deckProgress.value = progress.message || `正在设计第 ${progress.batch || 0}/${progress.total || 0} 批`
+        const base = progress.message || `正在设计第 ${progress.batch || 0}/${progress.total || 0} 批`
+        deckProgress.value = progress.detail ? `${base} · ${progress.detail}` : base
       },
       onBatchDone: (batch) => {
         deckProgress.value = `已完成第 ${batch.batch || 0}/${batch.total || 0} 批，当前 ${batch.totalPages || 0} 页${batch.fallbackUsed ? ' · 固定模板已补齐原始数据' : ''}${batch.checkpointSaved ? ' · 断点已保存' : ''}`
+        for (const n of batch.reviewNumbers || []) if (!deckReview.value.includes(n)) deckReview.value.push(n)
       },
       onError: (msg) => { deckErr.value = msg },
       onDelta: (d) => { deckHtml.value += (deckHtml.value ? '\n' : '') + d },
       onDone: (result) => {
+        if (result.stopped) {
+          if (!deckStopped.value) markDeckStopped()
+          return
+        }
+        deckStopped.value = false
         deckComplete.value = result.complete === true
+        for (const n of result.reviewNumbers || []) if (!deckReview.value.includes(n)) deckReview.value.push(n)
+        deckFallbackBatches.value = Array.isArray(result.fallbackBatchIndexes) ? result.fallbackBatchIndexes : []
         deckProgress.value = deckComplete.value
           ? result.mode === 'ultra' || result.zeroDesignTokens
             ? `固定 SAP 16:9 模板生成完成：${result.pages || 0} 页 · 0 设计 Token`
@@ -199,11 +261,19 @@ async function design(forceRestart = false) {
             : `完整性校验通过：${result.sourceUnits || 0} 个来源单元，${result.pages || 0} 页${result.fallbackBatches ? ` · ${result.fallbackBatches} 批由固定模板补齐` : ''}`
           : '报告未通过完整性校验'
       }
-    })
+    }, { signal: deckController.value.signal })
   } catch (e) {
-    deckComplete.value = false
-    deckErr.value = '设计失败：' + (e?.message || e)
-  } finally { deckBusy.value = false }
+    if (deckController.value?.signal.aborted || e?.name === 'AbortError') {
+      if (!deckStopped.value) markDeckStopped()
+    } else {
+      deckComplete.value = false
+      deckErr.value = '设计失败：' + (e?.message || e)
+    }
+  } finally {
+    if (!deckStopped.value) deckBusy.value = false
+    deckStopping.value = false
+    deckController.value = null
+  }
 }
 async function restartDesign() {
   if (deckMode.value === 'ultra') {
@@ -215,6 +285,12 @@ async function restartDesign() {
     : '确定重新设计？创意模式会重新调用设计模型并消耗 Token。'
   if (!confirm(warning)) return
   await design(true)
+}
+async function retryFallback() {
+  const batches = deckFallbackBatches.value.slice()
+  if (!batches.length || deckBusy.value) return
+  if (!confirm(`将用设计模型重做 ${batches.length} 页固定模板补齐页，会消耗设计 Token。继续？`)) return
+  await design(false, batches)
 }
 async function saveDeck(html) {
   if (!deckComplete.value || deckErr.value) {
@@ -259,6 +335,7 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   streamController?.abort()
+  deckController.value?.abort()
   window.removeEventListener('finance-ai-conversations-changed', syncExternalConversation)
 })
 watch(() => [props.period, props.company], loadInsights)
@@ -334,7 +411,9 @@ watch(() => [props.period, props.company], loadInsights)
               <option value="creative">创意 · Kimi 自由排版</option>
             </select>
           </label>
-          <button class="btn p sm" :disabled="deckBusy" @click="design(false)">🎨 设计研报</button>
+          <button class="btn p sm" :disabled="!canvasMsg" @click="openDeck">
+            {{ deckBusy ? '🎨 查看设计中…' : deckHtml ? '🎨 查看研报' : '🎨 设计研报' }}
+          </button>
           <button class="btn o sm" @click="copyCanvas">{{ canvasCopied ? '✓ 已复制' : '复制' }}</button>
           <button class="btn t sm" :disabled="canvasMsg.collected" @click="collect(canvasMsg)">{{ canvasMsg.collected ? '✓ 已采集' : '采集到报告中心' }}</button>
         </div>
@@ -344,7 +423,12 @@ watch(() => [props.period, props.company], loadInsights)
           <div><b>自动异常 Top 10</b><span>固定口径实时扫描 · 点击结论查看对应明细</span></div>
           <button class="btn o sm" :disabled="insightLoading" @click="loadInsights">{{ insightLoading ? '扫描中…' : '重新扫描' }}</button>
         </div>
-        <div v-if="insightError" class="insight-error">{{ insightError }}</div>
+        <div v-if="insightError" class="insight-error">
+          {{ insightError }}
+          <small v-if="insightError.includes('AI 请求正在运行')">
+            每个账号最多同时 2 个 AI 任务。请到对应位置点「■ 停止」：中间对话发送钮、研报设计窗口右上角「■ 停止设计」、右下角熊猫助手。都已停止仍提示时，刷新页面或运行「重启.bat」。
+          </small>
+        </div>
         <template v-else>
           <div v-if="visibleInsightReport?.scanStatus !== 'complete'" class="insight-scope-note"
             :class="{ unsupported: visibleInsightReport?.scanStatus === 'unsupported' }">
@@ -387,9 +471,12 @@ watch(() => [props.period, props.company], loadInsights)
     </section>
 
     <!-- B 角色：研报幻灯片查看器 -->
-    <SlideDeck v-if="deckOpen" :html="deckHtml" :busy="deckBusy" :complete="deckComplete" :progress="deckProgress"
-      :model="deckModel" :title="deckTitle" :error="deckErr" :mode="deckMode"
-      @close="deckOpen = false" @save="saveDeck" @regenerate="design(false)" @restart="restartDesign" />
+    <SlideDeck v-if="deckOpen" :html="deckHtml" :busy="deckBusy" :stopping="deckStopping" :stopped="deckStopped"
+      :complete="deckComplete" :progress="deckProgress"
+      :model="deckModel" :title="deckTitle" :error="deckErr" :mode="deckMode" :review="deckReview"
+      :fallback-batches="deckFallbackBatches"
+      @close="closeDeck" @save="saveDeck" @regenerate="design(false)" @restart="restartDesign"
+      @retry-fallback="retryFallback" @stop="stopDesign" />
   </div>
 </template>
 
@@ -466,7 +553,9 @@ watch(() => [props.period, props.company], loadInsights)
 .insight-proof { display: grid; grid-template-columns: 46px 1fr; gap: 5px; font-size: 8.5px; line-height: 1.45; margin-top: 3px; }
 .insight-proof span { color: var(--text-muted); font-weight: 700; }.insight-proof em { color: var(--text-muted); font-style: normal; word-break: break-word; }
 .insight-jump { text-align: right; color: var(--accent-finance); font-size: 9px; font-weight: 700; margin-top: 5px; }
-.insight-empty,.insight-error { text-align: center; padding: 14px; font-size: 10px; color: var(--text-muted); }.insight-error { color: var(--state-negative); }
+.insight-empty,.insight-error { text-align: center; padding: 14px; font-size: 10px; color: var(--text-muted); }
+.insight-error { color: var(--state-negative); }
+.insight-error small { display: block; margin-top: 8px; color: var(--text-muted); font-size: 10px; line-height: 1.6; text-align: left; }
 
 /* 公共：思考 / 子代理 / 工具 / 光标 */
 .think { border: 1px solid var(--state-info); background: var(--state-info-soft); border-radius: 8px; margin-bottom: 8px; overflow: hidden; }

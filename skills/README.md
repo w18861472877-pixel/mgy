@@ -15,6 +15,7 @@
 - `mfg-cost-data/SKILL.md`：经营分析方法、公式、SQL 纪律和输出规范。
 - `mfg-cost-data/reference/`：表与字段级数据字典，按需披露。
 - `mfg-cost-data/pnl.json`：管理利润表/预算页面的确定性配置。
-- `slide-design/SKILL.md`：研报幻灯片设计规范。
+- `slide-design/SKILL.md`：研报幻灯片设计规范（含对比度铁律、图表标签色、禁止 absolute 手摆布局）。
+- `slide-design/references/sap-fico-visual-system.md`：SAP FICO 视觉 token 与校验清单。
 
-修改 `SKILL.md` 或参考文档后，下一次 AI 请求立即读取新内容，无需重新编译或重启。权限校验、只读 SQL 限制、密钥保护和页面确定性计算仍由代码负责。
+修改 `SKILL.md` 或参考文档后，下一次 AI 请求立即读取新内容，无需重新编译或重启。权限校验、只读 SQL 限制、密钥保护、对比度/布局校验与自动重试仍由代码负责，不在 Skill 中重复实现细节。

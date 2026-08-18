@@ -1,6 +1,6 @@
 # 财务经营分析系统 · AI 接手必读
 
-> 更新日期：2026-08-17
+> 更新日期：2026-08-18
 > 项目版本：v0.9.1
 > 项目根目录：`D:\mgy\财务经营分析系统`  
 > 用途：让新接手的 AI 在修改代码前，快速理解系统结构、业务数据、权限、安全边界、运行方式和高风险区域。
@@ -17,19 +17,23 @@
 6. 涉及写入、导入、重算、备份或恢复演练时，先确认事务、备份、权限和数据范围。
 7. 修改后至少执行后端构建、前端构建和默认只读测试；有副作用的集成测试只能在隔离测试库显式执行。
 
-### 0.1 2026-08-17 当前接手快照
+### 0.1 2026-08-18 当前接手快照
 
 这是下一次继续开发时必须先看的状态，不要只依据 Git HEAD 判断腾讯云实际版本。
 
+- **云端部署的目录结构、构建/部署/回滚流程、指纹校验，见专档 [`云端部署说明.md`](云端部署说明.md)**（要部署云服务器时先读它，不要每次重新探索）。
 - 腾讯云地址：`49.234.53.40`；应用目录：`/opt/finance-system`。
-- 当前线上后端 DLL SHA-256：`4ca8dde6babac82d3e1540395c60346f2070249e27e01d26582ae3488cd7044e`（2026-08-17 backend-only 部署）。上一版 `01e02f2dc750ee659ffe4ce547386a8f22c01e5c68ba78b71e671dcb4422858b`。
-- 当前线上前端 `index.html` SHA-256：`02a7724d7b139f1dc780b69a7facd19c1b9f8e24266e8b2bb49e74e2970694b7`；v0.9.1 后端为仅后端部署，前端未变。
-- 最新部署记录：[`sku-match-normalize-20260817-v1/deployment-manifest.txt`](../.deploy/finance-cloud/sku-match-normalize-20260817-v1/deployment-manifest.txt)（上一版 [`csv-trailing-empty-20260817-v2`](../.deploy/finance-cloud/csv-trailing-empty-20260817-v2/deployment-manifest.txt)）。
-- 云端备份：`/var/backups/finance-system/sku-match-normalize-20260817-v1/backend.tar.gz`。
-- 云端快速回滚目录：`/opt/finance-system/backend.pre-sku-match-normalize-20260817-v1`；回滚脚本 `rollback.sh` 在该部署目录。
+- SSH 密钥（Windows）：`D:\mgy\.deploy\finance-cloud\id_ed25519`；`scp`/`ssh` 必须带 `-i` 该密钥，否则命令会挂起等密码。
+- 当前线上后端 DLL SHA-256：`f2a7991be045e8a8a0d065c38983384e43947669be2983f8942b1e5ca9e2680c`（2026-08-18 `deck-design-ux-20260818-v1`：研报设计 UX/对比度/停止设计/并发槽位释放）。上一版 `caea9cb695db818406c4550f28535da08ff0db60423c3a463aa9fb746e58e588`。
+- 当前线上前端 `index.html` SHA-256：`9d0fc69f3fa3c16fb8d692cf2b69efcb5381e94ff2d8afbddeaea86776edc810`（同次部署，含全屏演示/停止设计/对比度前端修复）。上一版 `02a7724d7b139f1dc780b69a7facd19c1b9f8e24266e8b2bb49e74e2970694b7`。
+- 当前线上 `mfg-cost-data/SKILL.md` SHA-256：`87dab3dc26c24a28d88be87d566ae609bd086419e0b3e4a5373ceb407544cb5a`（2026-08-18 热更新：统一销售底表 `vw_sales_profit_base`、`dim_product_price`、标准售价差额与 SKU 价格影响；**不编译、不重启**）。配套字典：`reference/dimensions.md` `23cd31b2…`、`reference/facts.md` `be2e7ee9…`。
+- 当前线上 `slide-design/SKILL.md` SHA-256：`6bbb771d421e43521ee9cf0ef2dca682b685387fb78f1f8da11ffc9acc835486`（2026-08-18 热更新：铁律 4 对比度、图表标签色、禁止 absolute；**不编译、不重启**）。本地工作区应与之一致。
+- 最新部署记录：[`deck-design-ux-20260818-v1/deployment-manifest.txt`](../.deploy/finance-cloud/deck-design-ux-20260818-v1/deployment-manifest.txt)（上一版 [`erp-cost-variance-20260817-v1`](../.deploy/finance-cloud/erp-cost-variance-20260817-v1/deployment-manifest.txt)）。
+- 云端备份：`/var/backups/finance-system/deck-design-ux-20260818-v1/backend.tar.gz`；前端备份 `/var/backups/finance-system/deck-design-ux-20260818-v1-frontend/frontend.tar.gz`。
+- 云端快速回滚：后端 `/opt/finance-system/backend.pre-deck-design-ux-20260818-v1`；前端 `/opt/finance-system/frontend.pre-deck-design-ux-20260818-v1`；回滚脚本在 `/tmp/finance-deck-design-ux-20260818-v1/`。
 - 线上已支持 WPS/Excel 保存 CSV 时产生的末尾空白列：只有空表头且被丢弃列的所有单元格都为空时才自动清理；存在实际内容仍拒绝导入。
 - `dim_standard_hours` 线上预检确认：末尾空白第 5 列会自动归一为 4 列，`csvNormalized=true`；预检事务回滚后表行数未变化。
-- 本次部署后性能基线：销售分析 `2026-07` 约 `0.346s`，SKU 盈利 `2026-07` 约 `0.463s`，启动错误为 0。
+- 本次部署后性能基线：销售分析 `2026-07` 约 `0.361s`，SKU 盈利 `2026-07` 约 `0.473s`，启动错误为 0。
 
 v0.9.1 关于 SKU/价格匹配的处理方式已定稿并纠偏：
 
@@ -208,7 +212,9 @@ backend\appsettings.json
 | `backend/SecurityGuard.cs` | 服务端会话、模块权限、CSRF、密码哈希、AI 限流 | 新接口必须考虑这里 |
 | `backend/DataScopeGuard.cs` | 全部/汇总/公司/场地数据范围 | 新接口必须明确能否可靠切片 |
 | `backend/AiScopedDataTools.cs` | AI SQL 临时视图、降权角色、超时、结果截断 | 不得放宽成任意 SQL |
-| `backend/AiAbuseGuard.cs` | AI 日额度、风险评分、HMAC 审计 | 不得记录原始敏感 Prompt |
+| `backend/AiAbuseGuard.cs` | AI 日额度、风险评分、HMAC 审计、并发槽位 | 客户端断连时须立即释放占用槽位；不得记录原始敏感 Prompt |
+| `backend/DesignDeckCompleteness.cs` | 研报分批、完整性/对比度/布局校验、对比度修复、批提示词 | 改设计规则时同步 Skill 与 `BuildBatchPrompt` |
+| `backend/UltraEconomyDeckRenderer.cs` | 极省/节省模式固定模板 fallback | 与 `DesignDeckCompleteness` 共用分批单元 |
 | `backend/AiInsights.cs` | 自动异常 Top10 | 部分口径尚未完全复用页面统一视图 |
 | `backend/BudgetEndpoints*.cs` | 新预算引擎、聚合、工作流、种子模板 | 有启动时清理内置预算的高风险行为 |
 | `backend/DataQualityEndpoints.cs` | 数据质量规则和评分 | 管理员接口，全库扫描 |
@@ -216,7 +222,10 @@ backend\appsettings.json
 | `backend/DatabaseBackup.cs` | 一致性备份、保留策略、恢复演练 | 调用外部 `pg_dump/pg_restore` |
 | `backend/ModelKeyProtector.cs` | 模型 Key 静态加密 | 依赖持久化密钥环 |
 | `frontend/src/App.vue` | 登录后壳、菜单、权限、全局期间/公司/仓库筛选 | 没有 Vue Router |
-| `frontend/src/api.js` | 所有 API 封装、CSRF、SSE、格式化 | 新接口通常要在这里接入 |
+| `frontend/src/api.js` | 所有 API 封装、CSRF、SSE、格式化 | 新接口通常要在这里接入；SSE 须支持 AbortSignal |
+| `frontend/src/slideHtml.js` | 研报 HTML 清洗、拆页、对比度修复、布局稳定 | 预览/报告中心/SlideDeck 必须共用，勿分叉 |
+| `frontend/src/views/SlideDeck.vue` | AI 研报全屏演示、翻页、停止设计 | 由 `Ai.vue` 打开；遮罩点击不关闭 |
+| `frontend/src/views/Ai.vue` | AI 分析页、设计研报入口、AbortController | `openDeck` 可重开已生成 deck；`stopDesign` 中断 SSE |
 | `frontend/src/views/` | 各页面 | 当前经营概览是 `OverviewMetrics.vue` |
 | `frontend/src/components/PandaAssistant.vue` | 全局熊猫 AI 助手 | 与 AI 历史会话联动 |
 | `database/migrations/` | SQL 迁移记录/部署脚本 | 没有自动迁移框架逐文件执行 |
@@ -248,7 +257,7 @@ backend\appsettings.json
 | AI 当前会被怎样提示 | `skills/mfg-cost-data/SKILL.md` |
 | AI 字段字典 | `skills/mfg-cost-data/reference/*.md` |
 | 预算管理利润表配置 | `skills/mfg-cost-data/pnl.json` |
-| 研报设计约束 | `skills/slide-design/SKILL.md` |
+| 研报设计约束 | `skills/slide-design/SKILL.md`（视觉 token 见 `references/sap-fico-visual-system.md`） |
 | 历史改动 | `CHANGELOG.md`、`database/migrations/*.sql` |
 | 当前部署和启动 | `tools/start_finance_system.ps1`、`appsettings.json` |
 
@@ -608,6 +617,50 @@ Skill 缺失或正文为空时，AI 接口应返回不可用，不允许在没�
 - 长会话通过滚动摘要控制上下文，消息原记录保留并用 `evicted` 标记；
 - 设计模型不直接访问数据库，只消费 A 的分析结果和当前报告 HTML。
 
+### 12.5 研报设计流水线（2026-08-18）
+
+接口：`POST /api/ai/design`（SSE 流式）。设计模型角色 `designer`，Skill 文件默认 `skills/slide-design/SKILL.md`（配置项 `Design:SkillFile`）。
+
+**模式**
+
+| mode | 行为 |
+|---|---|
+| 默认（创意） | 完整 Skill 作 system prompt；按来源单元分批调用 LLM |
+| `economy` | 只注入 Skill 中 `<!-- ECONOMY_CORE_START -->`…`END` 段，Token 更省 |
+| `ultra` | 跳过 LLM，直接用 `UltraEconomyDeckRenderer` 固定 SAP 模板 |
+| `refine` | 微调已有 HTML（可指定单页） |
+
+**分批与校验（`DesignDeckCompleteness.cs`）**
+
+1. `BuildUnits`：把 A 的分析 Markdown 拆成带来源编号 `Uxx` 的单元。
+2. `BuildBatches`：按字符预算合并为若干批；每批独立生成 `<section class="slide">`。
+3. `BuildBatchPrompt`：每批附完整性硬约束；其中第 8、9 条为对比度与布局（须与 Skill 铁律 4 一致）。
+4. `ValidateBatch`：检查来源覆盖、数字完整性、截断等。
+5. **对比度**：`ExtractCompleteSlides` 后对每页执行 `FixSectionContrast`（浅底误用白字/浅绿字改深字）。
+6. **布局重试**（仅创意模式）：`GetLayoutContrastRetryFeedback` 检测 `position:absolute` 或残留浅底浅字；失败则整批重做并附反馈。
+7. **Fallback**：批仍失败时，`UltraEconomyDeckRenderer.RenderBatchFallback` 用固定模板兜底，保证可投影。
+8. **断点续传**：进度写入 `ai_design_draft`；已通过批次直接拼接，不重复生成。
+
+**规则分工（改设计问题时先看这里）**
+
+| 层级 | 位置 | 职责 |
+|---|---|---|
+| 模型规范 | `skills/slide-design/SKILL.md` | 铁律 1–4、版式、图表、调色板；改排版规则**优先改 Skill** |
+| 运行时硬约束 | `BuildBatchPrompt` 第 8–9 条 | 与 Skill 措辞保持一致，批级提醒 |
+| 程序兜底 | `FixSectionContrast`、`GetLayoutContrastRetryFeedback` | 修已生成 HTML、触发重试；**不要**在 Skill 里重复实现细节 |
+| 前端展示 | `slideHtml.js` → `fixSlideContrastElement` | 预览/导出时再修一遍对比度；与后端规则对齐 |
+
+**前端 UX（`Ai.vue` + `SlideDeck.vue`）**
+
+- 设计进行中可用「停止设计」：`AbortController` 中断 SSE；后端 `RequestAborted` 时 `AiAbuseGuard` 立即释放 AI 并发槽位。
+- 设计完成后可「打开幻灯片」；关闭 overlay 后按钮仍可用（`openDeck` 重开）。
+- 「⛶ 全屏演示」：`SlideDeck` 对 `.deck-stage` 调浏览器 Fullscreen API。
+- 点击遮罩**不会**关闭 deck，避免误关后无法重开。
+
+**只改 Skill 时的部署**：`scp -i D:\mgy\.deploy\finance-cloud\id_ed25519` 覆盖 `/opt/finance-system/skills/slide-design/`，无需编译重启（见 [`云端部署说明.md`](云端部署说明.md) §4.1）。
+
+**改 `.cs` 或前端时的部署**：走完整构建包 `deck-design-ux-20260818-v1` 同类流程；manifest 见 `.deploy/finance-cloud/<tag>/deployment-manifest.txt`。
+
 ## 13. 高风险写操作
 
 ### 13.1 明细导入
@@ -939,7 +992,7 @@ npm run build
 [ ] 我读过系统数据取值逻辑说明
 [ ] 我确认了模块权限和数据范围
 [ ] 我确认写操作是否有事务、备份和二次确认
-[ ] 我确认是否需要同步 AI Skill、字段字典和 pnl.json
+[ ] 我确认是否需要同步 AI Skill、字段字典和 pnl.json（研报设计另查 slide-design Skill 与 BuildBatchPrompt 是否一致）
 [ ] 我没有输出数据库密码、模型 Key、Token 或密钥文件
 [ ] 我运行了后端构建、前端构建和默认只读测试
 [ ] 我检查了受影响页面和后端错误日志
@@ -956,6 +1009,8 @@ npm run build
 - [`skills/mfg-cost-data/reference/facts.md`](skills/mfg-cost-data/reference/facts.md)：事实表字段
 - [`skills/mfg-cost-data/reference/dimensions.md`](skills/mfg-cost-data/reference/dimensions.md)：维度表字段
 - [`skills/mfg-cost-data/pnl.json`](skills/mfg-cost-data/pnl.json)：预算利润表配置
-- [`skills/slide-design/SKILL.md`](skills/slide-design/SKILL.md)：AI 研报设计规则
+- [`skills/slide-design/SKILL.md`](skills/slide-design/SKILL.md)：AI 研报设计规则（含铁律 4 对比度）
+- [`skills/slide-design/references/sap-fico-visual-system.md`](skills/slide-design/references/sap-fico-visual-system.md)：SAP FICO 视觉 token 与校验清单
+- [`deck-design-ux-20260818-v1/deployment-manifest.txt`](../.deploy/finance-cloud/deck-design-ux-20260818-v1/deployment-manifest.txt)：当前腾讯云前后端部署、验证和回滚记录
+- [`云端部署说明.md`](云端部署说明.md)：SSH 密钥、Skill 热更新、完整部署流程
 - [`tools/start_finance_system.ps1`](tools/start_finance_system.ps1)：真实启动流程
-- [`csv-trailing-empty-20260817-v2/deployment-manifest.txt`](../.deploy/finance-cloud/csv-trailing-empty-20260817-v2/deployment-manifest.txt)：当前腾讯云后端部署、验证和回滚记录

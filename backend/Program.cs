@@ -7024,8 +7024,9 @@ app.MapPost("/api/ai/design", async (HttpContext httpCtx, DesignDto d) =>
         using var stream = await response.Content.ReadAsStreamAsync(ct);
         using var reader = new StreamReader(stream);
         string? line;
-        while ((line = await reader.ReadLineAsync()) != null)
+        while ((line = await reader.ReadLineAsync(ct)) != null)
         {
+            ct.ThrowIfCancellationRequested();
             if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
             var data = line[5..].Trim();
             if (data.Length == 0) continue;
@@ -7149,7 +7150,30 @@ app.MapPost("/api/ai/design", async (HttpContext httpCtx, DesignDto d) =>
                 batch.Units,
                 result.FinishReason,
                 allUnits);
-            if (validation.IsValid) return (html, validation, false);
+            if (validation.IsValid)
+            {
+                var layoutFeedback = DesignDeckCompleteness.GetLayoutContrastRetryFeedback(html, economyMode);
+                if (layoutFeedback != null && attempt < attemptLimit)
+                {
+                    lastValidation = validation;
+                    retryFeedback = layoutFeedback;
+                    await Send(new
+                    {
+                        progress = new
+                        {
+                            batch = batch.Index,
+                            total = batchCount,
+                            attempt,
+                            retrying = true,
+                            fallback = false,
+                            message = "本批排版优化中（自动重试）",
+                            detail = layoutFeedback
+                        }
+                    });
+                    continue;
+                }
+                return (html, validation, false);
+            }
             lastValidation = validation;
             retryFeedback = validation.Message;
             var willRetryModel = attempt < attemptLimit;
@@ -7163,8 +7187,8 @@ app.MapPost("/api/ai/design", async (HttpContext httpCtx, DesignDto d) =>
                     retrying = willRetryModel,
                     fallback = !willRetryModel,
                     message = willRetryModel
-                        ? "本批完整性校验未通过，正在自动重试"
-                        : "本批完整性校验未通过，正在用固定模板补齐原始数据",
+                        ? "本批排版优化中（自动重试）"
+                        : "本批改用固定模板补齐原始数据",
                     detail = validation.Message
                 }
             });
@@ -7224,6 +7248,7 @@ app.MapPost("/api/ai/design", async (HttpContext httpCtx, DesignDto d) =>
 
     var checkpointBatches = 0;
     var plannedBatches = 0;
+    var persistedHtmlSnapshot = "";
     try
     {
         if (refine)
@@ -7264,6 +7289,85 @@ app.MapPost("/api/ai/design", async (HttpContext httpCtx, DesignDto d) =>
             .ToLowerInvariant();
         var checkpointHtml = "";
         var programFallbackBatches = new HashSet<int>();
+
+        var retryBatchSet = (d.RetryBatches ?? Array.Empty<int>())
+            .Where(index => index >= 1 && index <= batches.Count)
+            .Distinct()
+            .OrderBy(index => index)
+            .ToArray();
+        if (retryBatchSet.Length > 0 && !string.IsNullOrWhiteSpace(d.CurrentHtml))
+        {
+            var baseHtml = DesignDeckCompleteness.ExtractCompleteSlides(d.CurrentHtml);
+            await Send(new
+            {
+                plan = new
+                {
+                    mode = designMode,
+                    economyMode,
+                    batches = batches.Count,
+                    sourceUnits = units.Count,
+                    retryBatches = retryBatchSet
+                }
+            });
+
+            var replacements = new Dictionary<int, string>();
+            var retryReviewNumbers = new List<string>();
+            foreach (var index in retryBatchSet)
+            {
+                var batch = batches[index - 1];
+                await Send(new
+                {
+                    progress = new
+                    {
+                        batch = index,
+                        total = batches.Count,
+                        message = $"正在用设计模型重做第 {index}/{batches.Count} 批"
+                    }
+                });
+                var regenerated = await GenerateValidatedBatch(
+                    units,
+                    batch,
+                    batches.Count,
+                    forceProgramFallback: false);
+                replacements[index] = regenerated.Html;
+                foreach (var number in regenerated.Validation.MissingNumbers
+                    .Concat(regenerated.Validation.UnexpectedNumbers))
+                    if (!retryReviewNumbers.Contains(number)) retryReviewNumbers.Add(number);
+            }
+
+            var mergedHtml = DesignDeckCompleteness.ReplaceBatches(baseHtml, batches, replacements);
+            var mergedFallbackIndexes =
+                DesignDeckCompleteness.FindFixedFallbackBatchIndexes(mergedHtml, batches);
+            var mergedPages = DesignDeckCompleteness.CountCompleteSlides(mergedHtml);
+            if (economyMode)
+                await SaveDesignCheckpoint(
+                    sourceHash,
+                    mergedHtml,
+                    batches.Count,
+                    batches.Count,
+                    units.Count,
+                    mergedPages,
+                    "complete");
+
+            await Send(new { delta = mergedHtml });
+            await Send(new
+            {
+                done = true,
+                complete = true,
+                pages = mergedPages,
+                sourceUnits = units.Count,
+                batches = batches.Count,
+                mode = designMode,
+                economyMode,
+                resumedBatches = 0,
+                fallbackBatches = mergedFallbackIndexes.Count,
+                fallbackBatchIndexes = mergedFallbackIndexes,
+                reviewNumbers = retryReviewNumbers.Take(30).ToArray(),
+                reviewNumberCount = retryReviewNumbers.Count,
+                cached = false
+            });
+            return;
+        }
 
         if (d.ForceRestart == true)
         {
@@ -7426,7 +7530,9 @@ app.MapPost("/api/ai/design", async (HttpContext httpCtx, DesignDto d) =>
 
         var totalPages = cachedPages;
         var fallbackBatches = 0;
+        var reviewNumbers = new List<string>();
         var persistedHtml = new StringBuilder(checkpointHtml);
+        persistedHtmlSnapshot = checkpointHtml;
         foreach (var batch in batches.Skip(resumedBatches))
         {
             await Send(new
@@ -7445,10 +7551,14 @@ app.MapPost("/api/ai/design", async (HttpContext httpCtx, DesignDto d) =>
                 batches.Count,
                 forceProgramFallback: programFallbackBatches.Contains(batch.Index));
             if (generated.FallbackUsed) fallbackBatches++;
+            foreach (var number in generated.Validation.MissingNumbers
+                .Concat(generated.Validation.UnexpectedNumbers))
+                if (!reviewNumbers.Contains(number)) reviewNumbers.Add(number);
             totalPages += generated.Validation.SectionCount;
             if (persistedHtml.Length > 0) persistedHtml.AppendLine();
             persistedHtml.Append(generated.Html);
             checkpointBatches = batch.Index;
+            persistedHtmlSnapshot = persistedHtml.ToString();
             if (economyMode)
             {
                 await SaveDesignCheckpoint(
@@ -7469,13 +7579,20 @@ app.MapPost("/api/ai/design", async (HttpContext httpCtx, DesignDto d) =>
                     total = batches.Count,
                     pages = generated.Validation.SectionCount,
                     totalPages,
-                    reviewNumbers = generated.Validation.UnexpectedNumbers.Take(10).ToArray(),
+                    reviewNumbers = generated.Validation.MissingNumbers
+                        .Concat(generated.Validation.UnexpectedNumbers)
+                        .Distinct()
+                        .Take(10)
+                        .ToArray(),
                     checkpointSaved = economyMode,
                     fallbackUsed = generated.FallbackUsed
                 }
             });
         }
 
+        var fallbackBatchIndexes = DesignDeckCompleteness
+            .FindFixedFallbackBatchIndexes(persistedHtml.ToString(), batches)
+            .ToArray();
         await Send(new
         {
             done = true,
@@ -7487,10 +7604,33 @@ app.MapPost("/api/ai/design", async (HttpContext httpCtx, DesignDto d) =>
             economyMode,
             resumedBatches,
             fallbackBatches,
+            fallbackBatchIndexes,
+            reviewNumbers = reviewNumbers.Take(30).ToArray(),
+            reviewNumberCount = reviewNumbers.Count,
             cached = resumedBatches == batches.Count
         });
     }
-    catch (OperationCanceledException) { }
+    catch (OperationCanceledException)
+    {
+        try
+        {
+            var stoppedPages = DesignDeckCompleteness.CountCompleteSlides(
+                string.IsNullOrWhiteSpace(persistedHtmlSnapshot) ? null : persistedHtmlSnapshot);
+            await Send(new
+            {
+                done = true,
+                complete = false,
+                stopped = true,
+                pages = stoppedPages,
+                mode = designMode,
+                economyMode,
+                resumable = economyMode && checkpointBatches > 0,
+                completedBatches = checkpointBatches,
+                batches = plannedBatches
+            });
+        }
+        catch { }
+    }
     catch (Exception ex)
     {
         try
@@ -7951,7 +8091,8 @@ record DesignDto(
     string? CurrentHtml,
     bool? Economy,
     bool? ForceRestart,
-    string? Mode);
+    string? Mode,
+    int[]? RetryBatches);
 record DesignDraftRow(
     string Content,
     int CompletedBatches,

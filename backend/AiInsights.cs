@@ -175,11 +175,11 @@ public sealed class AiInsightService
         {
             var production = await db.QueryAsync<ProductionVarianceRow>(new CommandDefinition($@"
             SELECT r.""SKU2"" AS Sku,
-                   COALESCE(SUM(r.""材料成本""+r.""人工成本""+r.""加工费用""),0)::float8 AS Actual,
-                   COALESCE(SUM(r.""生产入库""*c.""单位成本""),0)::float8 AS Standard
+                   COALESCE(SUM(r.""材料成本""+r.""加工费用""),0)::float8 AS Actual,
+                   COALESCE(SUM(r.""生产入库""*(COALESCE(c.""直接材料"",0)+COALESCE(c.""委外加工"",0))),0)::float8 AS Standard
             FROM fact_finished_goods_receipt r
             JOIN LATERAL (
-                SELECT c.""单位成本""
+                SELECT c.""直接材料"", c.""委外加工""
                 FROM fact_standard_cost c
                 WHERE r.""SKU2""=c.""SKU2""
                   AND COALESCE(c.""状态"",'启用')='启用'
@@ -197,17 +197,17 @@ public sealed class AiInsightService
             ) c ON true
             WHERE {PeriodFilter("日期", "r")}
             GROUP BY r.""SKU2""
-            HAVING COALESCE(SUM(r.""生产入库""*c.""单位成本""),0) > 0
-            ORDER BY (COALESCE(SUM(r.""材料成本""+r.""人工成本""+r.""加工费用""),0)-COALESCE(SUM(r.""生产入库""*c.""单位成本""),0)) DESC
+            HAVING COALESCE(SUM(r.""生产入库""*(COALESCE(c.""直接材料"",0)+COALESCE(c.""委外加工"",0))),0) > 0
+            ORDER BY (COALESCE(SUM(r.""材料成本""+r.""加工费用""),0)-COALESCE(SUM(r.""生产入库""*(COALESCE(c.""直接材料"",0)+COALESCE(c.""委外加工"",0))),0)) DESC
             LIMIT 5", args, cancellationToken: cancellationToken));
             foreach (var row in production.Where(x => Margin(x.Actual - x.Standard, x.Standard) > .02).Take(4))
             {
                 var variance = row.Actual - row.Standard;
                 var rate = Margin(variance, row.Standard);
                 candidates.Add(Build("production", "生产成本", rate >= .1 ? "high" : "medium", 65 + Math.Min(20, rate * 100),
-                    $"{row.Sku} 实际主成本超过标准", $"SKU {row.Sku} 实际主成本比标准高 {Wan(variance)}，超支率 {Pct(rate)}。",
-                    $"+{Wan(variance)} / {Pct(rate)}", ["fact_finished_goods_receipt.SKU2/生产入库/材料成本/人工成本/加工费用", "fact_standard_cost.SKU2/单位成本"],
-                    "成本差异 = 实际材料+人工+加工费用 - 生产入库数量×标准单位成本；差异率 = 成本差异 ÷ 标准成本",
+                    $"{row.Sku} 材料+委外成本超过标准", $"SKU {row.Sku} 材料+委外实际成本比标准高 {Wan(variance)}，超支率 {Pct(rate)}。人工与制造费用因 ERP 工时不准，不纳入 SKU 级成本差异，请改看机加效率与期间人工。",
+                    $"+{Wan(variance)} / {Pct(rate)}", ["fact_finished_goods_receipt.SKU2/生产入库/材料成本/加工费用", "fact_standard_cost.SKU2/直接材料/委外加工"],
+                    "可比成本差异 = 实际(材料成本+加工费用) - 生产入库数量×(标准直接材料+委外加工)；差异率 = 差异 ÷ 标准。ERP 入库表人工/制造费用按错误工时分摊，不纳入 SKU 级差异",
                     "prod", "查看生产成本明细", new Dictionary<string, string> { ["sku"] = row.Sku }));
             }
         }

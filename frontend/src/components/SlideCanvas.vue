@@ -87,6 +87,14 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
 .slide-canvas :deep(.slide.closing) {
   justify-content: center;
 }
+.slide-canvas :deep(.slide:not(.closing)) {
+  color: var(--text);
+}
+.slide-canvas :deep(.slide:not(.closing) h1),
+.slide-canvas :deep(.slide:not(.closing) h2),
+.slide-canvas :deep(.slide:not(.closing) h3) {
+  color: var(--ink);
+}
 .slide-canvas :deep([data-slide-region="header"]) {
   flex: 0 0 auto;
   position: relative;
@@ -97,11 +105,9 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
   min-height: 0;
   overflow: hidden;
 }
-.slide-canvas :deep([data-chart-region]) {
-  min-height: 0;
-  overflow: hidden;
-  position: relative;
-  isolation: isolate;
+.slide-canvas :deep(svg text),
+.slide-canvas :deep(svg tspan) {
+  fill: var(--ink);
 }
 .slide-canvas :deep(*) {
   box-sizing: border-box;

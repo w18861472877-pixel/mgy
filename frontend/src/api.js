@@ -206,6 +206,31 @@ export async function aiStream(question, period, company, convId, { sourcePage, 
   }
 }
 
+function readSseChunk(reader, signal) {
+  if (!signal) return reader.read()
+  if (signal.aborted) {
+    reader.cancel().catch(() => {})
+    return Promise.reject(new DOMException('Aborted', 'AbortError'))
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reader.cancel().catch(() => {})
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    reader.read().then(
+      (chunk) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(chunk)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      }
+    )
+  })
+}
+
 // 设计(B)角色分批流式：每批完整性校验通过后才追加 HTML；只有服务端明确 complete=true 才允许保存。
 export async function aiDesign(payload, {
   onMeta,
@@ -234,7 +259,7 @@ export async function aiDesign(payload, {
   const dec = new TextDecoder()
   let buf = ''
   for (;;) {
-    const { value, done } = await reader.read()
+    const { value, done } = await readSseChunk(reader, signal)
     if (done) break
     buf += dec.decode(value, { stream: true })
     let idx

@@ -10,7 +10,7 @@ internal sealed record UltraDeckResult(
 
 internal static class UltraEconomyDeckRenderer
 {
-    public const string Version = "sap-fixed-16x9-v3";
+    public const string Version = "sap-fixed-16x9-v4";
 
     private const string Accent = "#0E5A50";
     private const string AccentDark = "#0A3F38";
@@ -177,27 +177,53 @@ internal static class UltraEconomyDeckRenderer
         for (var index = 0; index < lines.Length;)
         {
             var line = lines[index];
-            if (IsMarkdownHeading(line)
-                || IsMarkdownDivider(line)
+            if (IsMarkdownHeading(line))
+            {
+                var headingText = CleanMarkdown(line);
+                if (headingText.Length > 0)
+                    narrative.Add(headingText);
+                index++;
+                continue;
+            }
+
+            if (IsMarkdownDivider(line)
                 || line.Trim().StartsWith("```", StringComparison.Ordinal))
             {
                 index++;
                 continue;
             }
 
-            if (index + 1 < lines.Length
-                && IsTableRow(line)
-                && IsTableSeparator(lines[index + 1]))
+            if (IsTableRow(line))
             {
-                FlushNarrative();
-                var table = new List<string> { line, lines[index + 1] };
-                index += 2;
-                while (index < lines.Length && IsTableRow(lines[index]))
+                if (index + 1 < lines.Length && IsTableSeparator(lines[index + 1]))
                 {
-                    table.Add(lines[index]);
+                    FlushNarrative();
+                    var table = new List<string> { line, lines[index + 1] };
+                    index += 2;
+                    while (index < lines.Length && IsTableRow(lines[index]))
+                    {
+                        table.Add(lines[index]);
+                        index++;
+                    }
+                    blocks.Add(new ContentBlock(true, table));
+                    continue;
+                }
+
+                var inlineTable = new List<string>();
+                while (index < lines.Length
+                       && IsTableRow(lines[index])
+                       && !IsTableSeparator(lines[index]))
+                {
+                    inlineTable.Add(lines[index]);
                     index++;
                 }
-                blocks.Add(new ContentBlock(true, table));
+                if (inlineTable.Count >= 2)
+                {
+                    FlushNarrative();
+                    blocks.Add(new ContentBlock(true, inlineTable));
+                    continue;
+                }
+                narrative.AddRange(inlineTable);
                 continue;
             }
 
@@ -461,7 +487,7 @@ internal static class UltraEconomyDeckRenderer
     }
 
     private static string RenderClosingBody(string title) =>
-        $"<div style=\"max-width:70%;font-size:1.45cqw;line-height:1.7;color:{Muted};\">" +
+        $"<div style=\"max-width:70%;font-size:1.45cqw;line-height:1.7;color:#D8E9E4;\">" +
         $"{WebUtility.HtmlEncode(title)}<br>全部来源数据、表格行与关键数字已按固定模板完成分页，可继续保存并导出可编辑 PPT。</div>";
 
     private static string RenderSlide(

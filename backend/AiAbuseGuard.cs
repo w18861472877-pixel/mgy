@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 using Dapper;
 using Npgsql;
 
@@ -60,6 +61,14 @@ public sealed class AiAbuseGuard
             var userId = SecurityGuard.GetUserId(context.User);
             var activeRequests = _activeRequests.AddOrUpdate(userId, 1, (_, current) => current + 1);
             var concurrencyExceeded = activeRequests > _perUserConcurrency;
+            var slotReleased = 0;
+            void ReleaseSlot()
+            {
+                if (Interlocked.CompareExchange(ref slotReleased, 1, 0) != 0) return;
+                _activeRequests.AddOrUpdate(userId, 0, (_, current) => Math.Max(0, current - 1));
+            }
+
+            using var abortRegistration = context.RequestAborted.Register(ReleaseSlot);
             try
             {
                 var inputChars = (int)Math.Min(int.MaxValue,
@@ -110,7 +119,7 @@ public sealed class AiAbuseGuard
             }
             finally
             {
-                _activeRequests.AddOrUpdate(userId, 0, (_, current) => Math.Max(0, current - 1));
+                ReleaseSlot();
             }
         });
         return app;

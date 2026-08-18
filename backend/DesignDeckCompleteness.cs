@@ -151,6 +151,8 @@ internal static class DesignDeckCompleteness
         prompt.AppendLine("5. 页码按整套报告连续语义组织；不要在页面里声称这是独立报告或重复报告总标题。");
         prompt.AppendLine("6. HTML 保持紧凑：能由父元素继承的字体和颜色不要在每个单元格重复；只写实现版式所需的元素和内联样式，禁止用冗长代码消耗输出额度。");
         prompt.AppendLine("7. A 原文里的数字必须原样保留。只有同一张原始表内可复核的合计、均值、差额或占比可以新增，且必须标注“测算/合计”并保持足够精度；禁止引入外部假设或不可复核的新数字。");
+        prompt.AppendLine("8. 可读性硬约束：浅色背景（如 #FBFAF6、#E6F0EC）上的标题、正文、数字必须用深色（#202723 或 #0E5A50）；只有深色背景页（如 #0A3F38）才可用浅色字（#fff、#D8E9E4）。禁止白字/浅字配浅底。");
+        prompt.AppendLine("9. 图表与标签：数据标签、百分比、柱顶/段内文字在暖白底上只能用 #202723 或 #5E6B64，禁止 #fff/#9FC4BB/--faint。并排元素用 grid/flex，禁止 position:absolute 手摆布局。");
         if (!string.IsNullOrWhiteSpace(retryFeedback))
         {
             prompt.AppendLine();
@@ -205,11 +207,7 @@ internal static class DesignDeckCompleteness
         var completed = 0;
         foreach (var batch in batches)
         {
-            if (batch.Units.All(unit =>
-                Regex.IsMatch(
-                    completeHtml,
-                    $@"\b{Regex.Escape(unit.Id)}\b",
-                    RegexOptions.IgnoreCase)))
+            if (batch.Units.All(unit => ContainsUnitId(completeHtml, unit.Id)))
             {
                 completed++;
                 continue;
@@ -230,7 +228,75 @@ internal static class DesignDeckCompleteness
     {
         var cleaned = Regex.Replace(raw ?? "", @"```(?:html)?|```", "", RegexOptions.IgnoreCase);
         var sections = SectionRegex.Matches(cleaned);
-        return string.Join("\n", sections.Select(match => match.Value.Trim()));
+        return string.Join("\n", sections.Select(match => FixSectionContrast(match.Value.Trim())));
+    }
+
+    private static readonly Regex LightTextOnSlideRegex = new(
+        @"color\s*:\s*(?:#fff(?:fff)?|white|#f[4-9a-f]{5}|#e[6-9a-f]f[0-9a-f]ec|#d[89a-f]e[89a-f]e[89a-f]|#b[89a-f]d[89a-f]d[0-9a-f]|rgba?\(\s*255\s*,\s*255\s*,\s*255(?:\s*,\s*[\d.]+)?\s*\))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex FaintTextOnSlideRegex = new(
+        @"color\s*:\s*(?:#9[fF][cC][bB][bB]|#9[Ff][Cc][4-9a-f][bB][bB]|var\(--faint\))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex LightSvgFillRegex = new(
+        @"fill\s*=\s*[""'](?:#fff(?:fff)?|white|#9[fF][cC][bB][bB]|#f[4-9a-f]{5})[""']",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex RiskyAbsoluteLayoutRegex = new(
+        @"position\s*:\s*absolute",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex DarkSlideBackgroundRegex = new(
+        @"background(?:-color)?\s*:\s*#(?:0[aA3fF][0-9a-fA-F]{4}|0[0-5][0-9a-fA-F]{5})",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    public static string FixSectionContrast(string section)
+    {
+        if (string.IsNullOrWhiteSpace(section) || IsDarkSlideSection(section))
+            return section;
+        var fixedSection = LightTextOnSlideRegex.Replace(section, "color:#202723");
+        fixedSection = FaintTextOnSlideRegex.Replace(fixedSection, "color:#5E6B64");
+        fixedSection = LightSvgFillRegex.Replace(fixedSection, "fill=\"#202723\"");
+        return fixedSection;
+    }
+
+    public static bool HasRiskyLayoutOrContrast(string html)
+    {
+        if (string.IsNullOrWhiteSpace(html)) return false;
+        foreach (Match match in SectionRegex.Matches(html))
+        {
+            var section = match.Value;
+            if (IsDarkSlideSection(section)) continue;
+            if (LightTextOnSlideRegex.IsMatch(section)
+                || FaintTextOnSlideRegex.IsMatch(section)
+                || LightSvgFillRegex.IsMatch(section)
+                || RiskyAbsoluteLayoutRegex.IsMatch(section))
+                return true;
+        }
+        return false;
+    }
+
+    public static string? GetLayoutContrastRetryFeedback(string html, bool economyMode)
+    {
+        if (economyMode || string.IsNullOrWhiteSpace(html)) return null;
+        if (!HasRiskyLayoutOrContrast(html)) return null;
+        if (RiskyAbsoluteLayoutRegex.IsMatch(html))
+            return "检测到 position:absolute 手摆布局，易重叠错位；请改用 grid/flex，并把主体放进 data-slide-region=\"body\"。";
+        return "检测到暖白底上的浅字/浅 fill 配色；标签与数据请改用 #202723 或 #5E6B64，禁止 #fff/#9FC4BB。";
+    }
+
+    private static bool IsDarkSlideSection(string section)
+    {
+        var openEnd = section.IndexOf('>', StringComparison.Ordinal);
+        if (openEnd <= 0) return false;
+        var openTag = section[..(openEnd + 1)];
+        if (!DarkSlideBackgroundRegex.IsMatch(openTag))
+            return false;
+        return section.Contains("class=\"slide closing\"", StringComparison.OrdinalIgnoreCase)
+            || section.Contains("class='slide closing'", StringComparison.OrdinalIgnoreCase)
+            || openTag.Contains("background:#0A3F38", StringComparison.OrdinalIgnoreCase)
+            || openTag.Contains("background:#0a3f38", StringComparison.OrdinalIgnoreCase);
     }
 
     public static IReadOnlyList<int> FindOutdatedFixedFallbackBatchIndexes(
@@ -254,6 +320,82 @@ internal static class DesignDeckCompleteness
                 batch.Units.Any(unit => ContainsSourceId(section, unit.Id))))
             .Select(batch => batch.Index)
             .ToArray();
+    }
+
+    public static IReadOnlyList<int> FindFixedFallbackBatchIndexes(
+        string? html,
+        IReadOnlyList<DesignBatch> batches)
+    {
+        var fallbackSections = SectionRegex
+            .Matches(html ?? "")
+            .Select(match => match.Value)
+            .Where(IsFixedFallbackSection)
+            .ToArray();
+        if (fallbackSections.Length == 0) return Array.Empty<int>();
+
+        return batches
+            .Where(batch => fallbackSections.Any(section =>
+                batch.Units.Any(unit => ContainsSourceId(section, unit.Id))))
+            .Select(batch => batch.Index)
+            .ToArray();
+    }
+
+    // 用重新生成的批次替换现有研报中的对应页面，其余批次的页面原样保留，
+    // 并严格按批次顺序重新拼接，避免“重做兜底页”后出现页序错乱或风格混排。
+    public static string ReplaceBatches(
+        string? currentHtml,
+        IReadOnlyList<DesignBatch> batches,
+        IReadOnlyDictionary<int, string> replacements)
+    {
+        var unitBatch = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var batch in batches)
+            foreach (var unit in batch.Units)
+                unitBatch[unit.Id] = batch.Index;
+
+        var sections = SectionRegex
+            .Matches(currentHtml ?? "")
+            .Select(match => match.Value.Trim())
+            .Where(section => section.Length > 0)
+            .ToArray();
+
+        var originalByBatch = new Dictionary<int, List<string>>();
+        var lastBatch = batches.Count > 0 ? batches[0].Index : 1;
+        foreach (var section in sections)
+        {
+            var batchIndex = SectionBatchIndex(section, unitBatch) ?? lastBatch;
+            lastBatch = batchIndex;
+            if (!originalByBatch.TryGetValue(batchIndex, out var list))
+                originalByBatch[batchIndex] = list = new List<string>();
+            list.Add(section);
+        }
+
+        var output = new List<string>();
+        foreach (var batch in batches)
+        {
+            if (replacements.TryGetValue(batch.Index, out var replacement))
+            {
+                var replacementSections = ExtractCompleteSlides(replacement);
+                if (replacementSections.Length > 0) output.Add(replacementSections);
+            }
+            else if (originalByBatch.TryGetValue(batch.Index, out var originals))
+            {
+                output.AddRange(originals);
+            }
+        }
+        return string.Join("\n", output);
+    }
+
+    private static int? SectionBatchIndex(
+        string section,
+        IReadOnlyDictionary<string, int> unitBatch)
+    {
+        int? min = null;
+        foreach (var (unitId, batchIndex) in unitBatch)
+        {
+            if (!ContainsUnitId(section, unitId)) continue;
+            min = min == null ? batchIndex : Math.Min(min.Value, batchIndex);
+        }
+        return min;
     }
 
     public static string KeepBatchesBefore(
@@ -287,7 +429,7 @@ internal static class DesignDeckCompleteness
         var openCount = SectionOpenRegex.Matches(html).Count;
         var closeCount = SectionCloseRegex.Matches(html).Count;
         var missingIds = units
-            .Where(unit => !Regex.IsMatch(html, $@"\b{Regex.Escape(unit.Id)}\b", RegexOptions.IgnoreCase))
+            .Where(unit => !ContainsUnitId(html, unit.Id))
             .Select(unit => unit.Id)
             .ToArray();
 
@@ -298,8 +440,7 @@ internal static class DesignDeckCompleteness
             .Distinct(StringComparer.Ordinal)
             .ToArray();
         var missingNumbers = expectedNumbers
-            .Where(number => !outputNumbers.Contains(number)
-                && !IsCoveredByRoundedEquivalent(number, outputNumbers))
+            .Where(number => !IsNumberPresentInOutput(number, outputNumbers))
             .ToArray();
         var validationUnits = allowedUnits ?? units;
         var allowedNumbers = validationUnits
@@ -319,18 +460,25 @@ internal static class DesignDeckCompleteness
         var truncated = normalizedFinish.Contains("length", StringComparison.Ordinal)
             || normalizedFinish.Contains("max_token", StringComparison.Ordinal);
         var structural = sections.Count > 0 && openCount == closeCount && sections.Count == openCount;
-        var valid = structural
-            && !truncated
-            && missingIds.Length == 0
-            && missingNumbers.Length == 0;
 
-        var problems = new List<string>();
-        if (!structural) problems.Add("HTML 页结构不完整");
-        if (truncated) problems.Add($"模型输出达到长度限制（{normalizedFinish}）");
-        if (missingIds.Length > 0) problems.Add("缺少来源编号：" + string.Join(",", missingIds));
-        if (missingNumbers.Length > 0) problems.Add("缺少重要数字：" + string.Join(",", missingNumbers.Take(20)));
+        // 只有会真正破坏研报的问题才阻断：HTML 结构损坏、输出被截断、整段来源缺失。
+        // 数字差异（格式化、单位换算、四舍五入、派生测算）不再阻断，改为“待核对”提示，
+        // 避免因模型合理改写数字而反复重试或整批回退到固定模板导致风格割裂。
+        var blocking = new List<string>();
+        if (!structural) blocking.Add("HTML 页结构不完整");
+        if (truncated) blocking.Add($"模型输出达到长度限制（{normalizedFinish}）");
+        if (missingIds.Length > 0) blocking.Add("缺少来源编号：" + string.Join(",", missingIds));
+
+        var advisory = new List<string>();
+        if (missingNumbers.Length > 0)
+            advisory.Add("待核对数字（可能为格式或单位差异）：" + string.Join(",", missingNumbers.Take(20)));
         if (unexpectedNumbers.Length > 0)
-            problems.Add("需人工复核的派生数字：" + string.Join(",", unexpectedNumbers.Take(20)));
+            advisory.Add("需人工复核的派生数字：" + string.Join(",", unexpectedNumbers.Take(20)));
+
+        var valid = blocking.Count == 0;
+        var message = !valid
+            ? string.Join("；", blocking)
+            : advisory.Count == 0 ? "ok" : string.Join("；", advisory);
 
         return new DesignValidation(
             valid,
@@ -339,7 +487,7 @@ internal static class DesignDeckCompleteness
             missingNumbers,
             unexpectedNumbers,
             normalizedFinish,
-            problems.Count == 0 ? "ok" : string.Join("；", problems));
+            message);
     }
 
     private static bool IsFixedFallbackSection(string section) =>
@@ -355,11 +503,53 @@ internal static class DesignDeckCompleteness
             @"\bdata-renderer\s*=\s*[""'][^""']*sap-fixed[^""']*fallback[^""']*[""']",
             RegexOptions.IgnoreCase);
 
+    private static bool ContainsUnitId(string html, string unitId)
+    {
+        foreach (var candidate in ExpandUnitIdAliases(unitId))
+        {
+            if (Regex.IsMatch(html, $@"\b{Regex.Escape(candidate)}\b", RegexOptions.IgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
     private static bool ContainsSourceId(string section, string unitId) =>
-        Regex.IsMatch(
-            section,
-            $@"\b{Regex.Escape(unitId)}\b",
-            RegexOptions.IgnoreCase);
+        ContainsUnitId(section, unitId);
+
+    private static IEnumerable<string> ExpandUnitIdAliases(string unitId)
+    {
+        yield return unitId;
+        var match = Regex.Match(unitId, @"^U0*(\d+)$", RegexOptions.IgnoreCase);
+        if (!match.Success) yield break;
+        var numeric = match.Groups[1].Value;
+        yield return "U" + numeric;
+        yield return $"U{int.Parse(numeric, CultureInfo.InvariantCulture):00}";
+    }
+
+    private static bool IsNumberPresentInOutput(
+        string expected,
+        IReadOnlySet<string> outputNumbers)
+    {
+        if (outputNumbers.Contains(expected))
+            return true;
+        if (IsCoveredByRoundedEquivalent(expected, outputNumbers))
+            return true;
+        if (!TryParseBusinessNumber(expected, out var parsedExpected))
+            return false;
+        foreach (var candidate in outputNumbers)
+        {
+            if (!TryParseBusinessNumber(candidate, out var parsedCandidate))
+                continue;
+            if (parsedExpected.Percent != parsedCandidate.Percent)
+                continue;
+            var tolerance = parsedExpected.Percent
+                ? Math.Max(0.15m, Math.Abs(parsedExpected.Value) * 0.025m)
+                : Math.Max(1m, Math.Abs(parsedExpected.Value) * 0.006m);
+            if (Math.Abs(parsedExpected.Value - parsedCandidate.Value) <= tolerance)
+                return true;
+        }
+        return false;
+    }
 
     public static DesignValidation ValidateRefinement(string html, string? finishReason)
     {

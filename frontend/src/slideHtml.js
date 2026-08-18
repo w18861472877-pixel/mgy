@@ -160,6 +160,117 @@ export function splitSlideHtml(html) {
 
 const ORIGINAL_HEIGHT_ATTR = 'data-slide-original-height'
 const ADJUSTED_ATTR = 'data-slide-layout-adjusted'
+const CONTRAST_FIXED_ATTR = 'data-slide-contrast-fixed'
+
+const NAMED_COLORS = {
+  white: [255, 255, 255],
+  black: [0, 0, 0],
+  transparent: null
+}
+
+function parseCssColor(input) {
+  if (!input) return null
+  const value = input.trim().toLowerCase()
+  if (!value || value === 'inherit' || value === 'initial' || value === 'transparent') return null
+  if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, value)) {
+    const rgb = NAMED_COLORS[value]
+    return rgb ? { r: rgb[0], g: rgb[1], b: rgb[2], a: 1 } : null
+  }
+  let match = value.match(/^#([0-9a-f]{3,8})$/i)
+  if (match) {
+    let hex = match[1]
+    if (hex.length === 3 || hex.length === 4) hex = hex.split('').map(ch => ch + ch).join('')
+    const r = Number.parseInt(hex.slice(0, 2), 16)
+    const g = Number.parseInt(hex.slice(2, 4), 16)
+    const b = Number.parseInt(hex.slice(4, 6), 16)
+    const a = hex.length === 8 ? Number.parseInt(hex.slice(6, 8), 16) / 255 : 1
+    return { r, g, b, a }
+  }
+  match = value.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i)
+  if (match) {
+    return {
+      r: Number(match[1]),
+      g: Number(match[2]),
+      b: Number(match[3]),
+      a: match[4] == null ? 1 : Number(match[4])
+    }
+  }
+  return null
+}
+
+function relativeLuminance(color) {
+  const channels = [color.r, color.g, color.b].map(channel => {
+    const unit = channel / 255
+    return unit <= 0.03928 ? unit / 12.92 : ((unit + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+}
+
+function contrastRatio(foreground, background) {
+  const lighter = Math.max(relativeLuminance(foreground), relativeLuminance(background)) + 0.05
+  const darker = Math.min(relativeLuminance(foreground), relativeLuminance(background)) + 0.05
+  return lighter / darker
+}
+
+function effectiveBackground(element, stopAt) {
+  let node = element
+  while (node) {
+    const bg = parseCssColor(getComputedStyle(node).backgroundColor)
+    if (bg && bg.a > 0.08) return bg
+    if (node === stopAt) break
+    node = node.parentElement
+  }
+  return parseCssColor(getComputedStyle(stopAt).backgroundColor)
+    || { r: 251, g: 250, b: 246, a: 1 }
+}
+
+function isDarkSlide(slide) {
+  if (slide.classList.contains('closing')) {
+    const bg = effectiveBackground(slide, slide)
+    return bg ? relativeLuminance(bg) < 0.25 : true
+  }
+  const bg = effectiveBackground(slide, slide)
+  return Boolean(bg && relativeLuminance(bg) < 0.25)
+}
+
+export function fixSlideContrastElement(slide) {
+  if (!slide || typeof getComputedStyle !== 'function') return false
+  const darkSlide = isDarkSlide(slide)
+  const nodes = [slide, ...slide.querySelectorAll('*')]
+  let changed = false
+  nodes.forEach(element => {
+    const foreground = parseCssColor(getComputedStyle(element).color)
+    if (!foreground) return
+    const background = effectiveBackground(element, slide)
+    if (!background) return
+    if (contrastRatio(foreground, background) >= 4.5) return
+    const bgLight = relativeLuminance(background) > 0.55
+    if (darkSlide) {
+      if (!bgLight && contrastRatio(foreground, background) < 4.5) {
+        element.style.setProperty('color', '#F4FAF8')
+        changed = true
+      }
+      return
+    }
+    if (contrastRatio(foreground, background) < 4.5) {
+      const muted = element.matches('small, em, figcaption, [data-muted]')
+        || parseFloat(getComputedStyle(element).fontSize) < slide.getBoundingClientRect().width * 0.018
+      element.style.setProperty('color', bgLight ? (muted ? '#5E6B64' : '#202723') : '#F4FAF8')
+      changed = true
+    }
+  })
+  slide.querySelectorAll('svg text, svg tspan').forEach(node => {
+    const fill = parseCssColor(node.getAttribute('fill') || getComputedStyle(node).fill)
+    if (!fill) return
+    const background = effectiveBackground(node, slide)
+    if (!background || contrastRatio(fill, background) >= 4.5) return
+    const bgLight = relativeLuminance(background) > 0.55
+    node.setAttribute('fill', bgLight ? '#202723' : '#F4FAF8')
+    changed = true
+  })
+  if (changed) slide.setAttribute(CONTRAST_FIXED_ATTR, 'true')
+  return changed
+}
 
 function visibleRect(element) {
   const style = getComputedStyle(element)
@@ -339,6 +450,7 @@ function normalizeSvgCharts(slide, safeTop, slideRect) {
 export function stabilizeSlideLayout(board) {
   const slide = board?.firstElementChild
   if (!slide || !slide.classList.contains('slide') || typeof getComputedStyle !== 'function') return
+  fixSlideContrastElement(slide)
   slide.style.transform = ''
   slide.style.transformOrigin = ''
   restoreAutoHeights(slide)

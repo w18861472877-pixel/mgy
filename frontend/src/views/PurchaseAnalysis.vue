@@ -11,6 +11,7 @@ import {
   moneyScale,
   moneyUnit
 } from '../api'
+import { escapeHtml } from '../html'
 import { themeColors } from '../themeColors'
 
 const props = defineProps({
@@ -150,7 +151,7 @@ function renderCharts() {
   supplierChart = ensureChart(supplierChart, supplierEl.value)
   supplierChart.setOption({
     animationDuration: 450,
-    tooltip: { trigger: 'item', formatter: p => `${p.name}<br>采购净额：${money(p.value)} ${amountUnit()}<br>占比：${fmtPct(p.data.share)}` },
+    tooltip: { trigger: 'item', formatter: p => `${escapeHtml(p.name)}<br>采购净额：${money(p.value)} ${amountUnit()}<br>占比：${fmtPct(p.data.share)}` },
     grid: { left: 110, right: 34, top: 16, bottom: 28 },
     xAxis: { type: 'value', axisLabel: { color: t.textFaint }, splitLine: { lineStyle: { color: t.border } } },
     yAxis: { type: 'category', data: top.map(row => row.supplierName || row.supplierCode), axisLabel: { color: t.textMuted, width: 100, overflow: 'truncate' }, axisLine: { lineStyle: { color: t.border } } },

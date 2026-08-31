@@ -51,6 +51,8 @@ const isLaborAllocation = computed(() => selectedTable.value === 'fact_labor_all
 const isPayroll = computed(() => selectedTable.value === 'fact_payroll')
 const isSales = computed(() => selectedTable.value === 'fact_sales')
 const isProduct = computed(() => selectedTable.value === 'dim_product')
+const isItemMaster = computed(() => selectedTable.value === 'dim_item_master')
+const isInventoryAging = computed(() => selectedTable.value === 'fact_inventory_aging')
 const isInventoryCostMapping = computed(() => selectedTable.value === 'dim_inventory_cost_mapping')
 const isProductPrice = computed(() => selectedTable.value === 'dim_product_price')
 const isStandardCost = computed(() => selectedTable.value === 'fact_standard_cost')
@@ -58,22 +60,33 @@ const isSemiFinishedCost = computed(() => selectedTable.value === 'fact_semi_fin
 const isOutsourcingPrice = computed(() => selectedTable.value === 'dim_outsourcing_price')
 const isOutsourcingWeight = computed(() => selectedTable.value === 'dim_outsourcing_weight')
 const supportsXlsxImport = computed(() => isLaborAllocation.value || isInventoryCostMapping.value)
-const hasImportTemplate = computed(() => isLaborAllocation.value || isPayroll.value || isSales.value || isProduct.value || isInventoryCostMapping.value || isProductPrice.value || isStandardCost.value || isSemiFinishedCost.value || isOutsourcingPrice.value || isOutsourcingWeight.value)
+const hasImportTemplate = computed(() => isLaborAllocation.value || isPayroll.value || isSales.value || isProduct.value || isItemMaster.value || isInventoryAging.value || isInventoryCostMapping.value || isProductPrice.value || isStandardCost.value || isSemiFinishedCost.value || isOutsourcingPrice.value || isOutsourcingWeight.value)
 const salesCostCompany = computed(() => props.company || 'all')
 const canManageData = computed(() => {
+  const role = props.user?.role || ''
+  if (role === 'admin' || role === '财务总监') return true
   const modules = props.user?.modules || ''
   return modules === 'ALL' || modules.split(',').map(item => item.trim()).includes('dataio')
 })
 
-const quickPicks = computed(() => {
-  const mapping = tables.value.find(item => item.name === 'dim_inventory_cost_mapping')
-  return mapping
-    ? [mapping, ...tables.value.filter(item => item.name !== mapping.name).slice(0, 5)]
-    : tables.value.slice(0, 6)
-})
 const mappingTableAvailable = computed(() =>
   tables.value.some(item => item.name === 'dim_inventory_cost_mapping')
 )
+const itemMasterTableAvailable = computed(() =>
+  tables.value.some(item => item.name === 'dim_item_master')
+)
+const inventoryAgingTableAvailable = computed(() =>
+  tables.value.some(item => item.name === 'fact_inventory_aging')
+)
+
+const quickPicks = computed(() => {
+  const preferred = ['dim_item_master', 'fact_inventory_aging', 'dim_inventory_cost_mapping']
+  const picked = preferred
+    .map(name => tables.value.find(item => item.name === name))
+    .filter(Boolean)
+  const rest = tables.value.filter(item => !preferred.includes(item.name)).slice(0, Math.max(0, 6 - picked.length))
+  return [...picked, ...rest]
+})
 const totalPages = computed(() => {
   const total = Number(preview.value?.total || 0)
   return Math.max(1, Math.ceil(total / pageSize))
@@ -326,13 +339,6 @@ onMounted(loadTables)
         <h2>明细查询</h2>
         <p>查看数据库现有数据表，按中英文表名快速定位，并直接预览表内明细。</p>
       </div>
-      <button
-        v-if="canManageData && mappingTableAvailable"
-        class="btn p"
-        @click="selectTable('dim_inventory_cost_mapping')"
-      >
-        导入库存成本映射
-      </button>
     </div>
 
     <div v-if="error" class="err">{{ error }}</div>
@@ -355,6 +361,39 @@ onMounted(loadTables)
         >
           {{ item.cnName || item.name }}
         </button>
+      </div>
+      <div
+        v-if="canManageData && (itemMasterTableAvailable || inventoryAgingTableAvailable || mappingTableAvailable)"
+        class="detail-import-shortcuts"
+      >
+        <div class="detail-import-shortcuts-copy">
+          <b>数据导入入口</b>
+          <span>选中表后，在下方内容区上传 CSV 并覆盖导入；库龄需先导入品号信息，再填写快照日期后导入存货库龄。</span>
+        </div>
+        <div class="detail-import-shortcuts-actions">
+          <button
+            v-if="itemMasterTableAvailable"
+            class="btn p sm"
+            @click="selectTable('dim_item_master')"
+          >
+            1. 品号信息
+          </button>
+          <span v-if="itemMasterTableAvailable && inventoryAgingTableAvailable" class="detail-import-shortcuts-arrow">→</span>
+          <button
+            v-if="inventoryAgingTableAvailable"
+            class="btn p sm"
+            @click="selectTable('fact_inventory_aging')"
+          >
+            2. 存货库龄
+          </button>
+          <button
+            v-if="mappingTableAvailable"
+            class="btn o sm"
+            @click="selectTable('dim_inventory_cost_mapping')"
+          >
+            库存成本映射
+          </button>
+        </div>
       </div>
     </div>
 
@@ -430,8 +469,11 @@ onMounted(loadTables)
               <span v-if="isPayroll">薪资模板已增加“用工性质”；旧模板未提供该列时自动按“正式员工”兼容。</span>
               <span v-if="isSales">销售收入按“导入实际收入 → 导入成交单价 → 生效价格表”处理；直接材料、委外加工、机加人工、包装人工由系统按销售日期匹配标准成本并乘销量，导入文件无需再填四项成本。</span>
               <span v-if="isProduct">成品主数据只维护 SKU、SKU2、品号、中文名和产品类别。新增产品时先导入本表，再到“成品销售价格历史”追加对应的生效价格记录。</span>
+              <span v-if="isItemMaster">品号类别编码可直接使用 ERP 品号信息的“会计”列：10/S101=原材料、20/S201=半成品、30/S301=成品，辅材、工具和服务归入其他；主要仓库只保留作物料主数据，不参与存货分类。ERP 导出若品名为空，系统会自动用品号回填，不影响存货分类。</span>
+              <span v-if="isInventoryAging">新版无仓库库龄模板按品号关联“品号信息”判定存货分类；请先覆盖导入品号信息，再填写本次库龄快照日期。仓库和仓库名称可省略，旧版带仓库模板仍兼容。</span>
               <span v-if="isProductPrice">按成品 SKU、公司和生效期间维护不含税基准价；同一日期不能存在重叠的启用价格。</span>
               <span v-if="isStandardCost">按 SKU2 维护四项单位标准成本、成本版本及生效期间；旧模板缺少版本字段时按 STANDARD-INIT 初始版本兼容。</span>
+              <span v-if="isSemiFinishedCost">半成品单位成本必须满足：合计＝材料成本＋人工成本＋委外成本＋制造费用＋管理费用；任一行不一致、元件品号为空或合计为空都会整批回滚。</span>
               <span v-if="isOutsourcingPrice">计价方式填写“按重量”或“按件”；品名与委外进货表的品名匹配，品名为空表示供应商＋工艺通用价，填写品名表示品名专用价并优先匹配。旧模板中的“品号”会兼容转换为“品名”，未提供计价方式时按单位自动识别。</span>
               <span v-if="isOutsourcingWeight">仅按重量计价的 SKU 需要维护重量；优先按品号匹配，品号为空时兼容原有品名匹配。按件计价无需在本表维护重量。</span>
               <span v-if="selectedMeta.latestImportAt" class="detail-last-import">
@@ -591,6 +633,12 @@ onMounted(loadTables)
 
 <style scoped>
 .detail-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.detail-import-shortcuts{margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle);display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.detail-import-shortcuts-copy{display:flex;flex-direction:column;gap:4px;max-width:560px}
+.detail-import-shortcuts-copy b{font-size:12px}
+.detail-import-shortcuts-copy span{color:var(--text-muted);font-size:11px;line-height:1.5}
+.detail-import-shortcuts-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.detail-import-shortcuts-arrow{color:var(--text-muted);font-size:12px;font-weight:700}
 .detail-import-err{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .detail-readonly-notice{margin:12px 0;padding:10px 12px;border:1px solid var(--border-subtle);background:var(--surface-raised);border-radius:8px;color:var(--text-muted);font-size:11px}
 .sales-cost-box{margin:14px 0;padding:16px;border:1px solid var(--border-subtle);border-radius:12px;background:var(--surface-raised)}

@@ -1,7 +1,7 @@
 # 财务经营分析系统 · AI 接手必读
 
-> 更新日期：2026-08-18
-> 项目版本：v0.9.1
+> 更新日期：2026-08-25
+> 项目版本：v0.9.13
 > 项目根目录：`D:\mgy\财务经营分析系统`  
 > 用途：让新接手的 AI 在修改代码前，快速理解系统结构、业务数据、权限、安全边界、运行方式和高风险区域。
 
@@ -17,30 +17,41 @@
 6. 涉及写入、导入、重算、备份或恢复演练时，先确认事务、备份、权限和数据范围。
 7. 修改后至少执行后端构建、前端构建和默认只读测试；有副作用的集成测试只能在隔离测试库显式执行。
 
-### 0.1 2026-08-18 当前接手快照
+### 0.1 2026-08-23 当前接手快照
 
 这是下一次继续开发时必须先看的状态，不要只依据 Git HEAD 判断腾讯云实际版本。
 
 - **云端部署的目录结构、构建/部署/回滚流程、指纹校验，见专档 [`云端部署说明.md`](云端部署说明.md)**（要部署云服务器时先读它，不要每次重新探索）。
 - 腾讯云地址：`49.234.53.40`；应用目录：`/opt/finance-system`。
 - SSH 密钥（Windows）：`D:\mgy\.deploy\finance-cloud\id_ed25519`；`scp`/`ssh` 必须带 `-i` 该密钥，否则命令会挂起等密码。
-- 当前线上后端 DLL SHA-256：`f2a7991be045e8a8a0d065c38983384e43947669be2983f8942b1e5ca9e2680c`（2026-08-18 `deck-design-ux-20260818-v1`：研报设计 UX/对比度/停止设计/并发槽位释放）。上一版 `caea9cb695db818406c4550f28535da08ff0db60423c3a463aa9fb746e58e588`。
-- 当前线上前端 `index.html` SHA-256：`9d0fc69f3fa3c16fb8d692cf2b69efcb5381e94ff2d8afbddeaea86776edc810`（同次部署，含全屏演示/停止设计/对比度前端修复）。上一版 `02a7724d7b139f1dc780b69a7facd19c1b9f8e24266e8b2bb49e74e2970694b7`。
-- 当前线上 `mfg-cost-data/SKILL.md` SHA-256：`87dab3dc26c24a28d88be87d566ae609bd086419e0b3e4a5373ceb407544cb5a`（2026-08-18 热更新：统一销售底表 `vw_sales_profit_base`、`dim_product_price`、标准售价差额与 SKU 价格影响；**不编译、不重启**）。配套字典：`reference/dimensions.md` `23cd31b2…`、`reference/facts.md` `be2e7ee9…`。
+- 当前线上后端 DLL SHA-256：`25a1baf76a047784f56d9d9c7f905a036a3ed981c087eac630810f1f62b904b0`（2026-08-25 `monitoring-long-task-20260825-v1`：AI 流式/设计生成长任务从普通接口 P95 中分离）。上一版 `0aca7bebdcbf8ae79857732239f4edc57680cde5fbf0be2d3eb370796b2cbb3f`。
+- 当前线上前端 `index.html` SHA-256：`1d9f13363cfee158e8c95a0621e44dcfc9f1b5d4663b4b695e3f3009e6b7490a`（运行监控新增长任务计数和独立页签）。
+- 当前线上 nginx 主配置 SHA-256：`cba7024048ce30d45c9f91cc5dd3c9730cd9e60d0b2cdbd6d48977662113ae00`；HTTPS 响应已启用同源脚本/连接约束的 CSP。
+- 当前线上 `mfg-cost-data/SKILL.md` SHA-256：`3705e8105367b93f01aa69e7495f7d0b17705817643820d798707a308c5d5fc1`（2026-08-24：成品直接材料、委外加工和标准人工统一有效标准成本口径）。配套字典：`reference/dimensions.md` `8ea2ca61…`、`reference/facts.md` `954be03c…`。
 - 当前线上 `slide-design/SKILL.md` SHA-256：`6bbb771d421e43521ee9cf0ef2dca682b685387fb78f1f8da11ffc9acc835486`（2026-08-18 热更新：铁律 4 对比度、图表标签色、禁止 absolute；**不编译、不重启**）。本地工作区应与之一致。
-- 最新部署记录：[`deck-design-ux-20260818-v1/deployment-manifest.txt`](../.deploy/finance-cloud/deck-design-ux-20260818-v1/deployment-manifest.txt)（上一版 [`erp-cost-variance-20260817-v1`](../.deploy/finance-cloud/erp-cost-variance-20260817-v1/deployment-manifest.txt)）。
-- 云端备份：`/var/backups/finance-system/deck-design-ux-20260818-v1/backend.tar.gz`；前端备份 `/var/backups/finance-system/deck-design-ux-20260818-v1-frontend/frontend.tar.gz`。
-- 云端快速回滚：后端 `/opt/finance-system/backend.pre-deck-design-ux-20260818-v1`；前端 `/opt/finance-system/frontend.pre-deck-design-ux-20260818-v1`；回滚脚本在 `/tmp/finance-deck-design-ux-20260818-v1/`。
+- 最新部署记录：[`monitoring-long-task-20260825-v1/deployment-manifest.txt`](../.deploy/finance-cloud/monitoring-long-task-20260825-v1/deployment-manifest.txt)（上一成功版 [`dim-product-five-column-csv-20260825-v2`](../.deploy/finance-cloud/dim-product-five-column-csv-20260825-v2/deployment-manifest.txt)）。
+- 云端备份：`/var/backups/finance-system/monitoring-long-task-20260825-v1/`。
+- 云端快速回滚：后端 `/opt/finance-system/backend.pre-monitoring-long-task-20260825-v1`、前端 `/opt/finance-system/frontend.pre-monitoring-long-task-20260825-v1`；回滚脚本在 `/tmp/finance-monitoring-long-task-20260825-v1/rollback.sh`。
+- 半成品标准口径线上全期间复核：产值 `7,616,076.871509`、标准直接材料 `4,827,057.661856`、标准机加人工 `1,183,255.107344`；生产入库量 `364,198`，已匹配 `362,005`、未匹配或成本歧义 `2,193`，匹配率 `99.397855%`；三项接口汇总、月度趋势和独立 SQL 一致。实际薪资机加人工 `1,476,673.754987` 仅保留在人工分摊模块。
+- 成品标准口径线上全期间复核：标准直接材料 `6,461,718.235603`、标准委外加工 `1,939,462.770370`、标准人工（机加+包装）`1,432,061.555068`；生产入库量 `48,704`，已匹配 `48,152`、未匹配/无效/成本歧义 `552`，匹配率 `98.866623%`；三项接口汇总、月度趋势和独立 SQL 一致。实际包装人工 `573,044.443083` 仅保留在人工分摊模块。
+- 线上已创建 `dim_item_master` 并授予 `financeapp` 最小所需表权限；部署后为 0 行，业务品号数据仍需从“明细查询 → 品号信息”覆盖导入。
 - 线上已支持 WPS/Excel 保存 CSV 时产生的末尾空白列：只有空表头且被丢弃列的所有单元格都为空时才自动清理；存在实际内容仍拒绝导入。
+- 成品 SKU 5 列 CSV 线上验证：用户实际 GB18030/WPS 文件在 `confirm=false + replace` 下预检成功，完整恢复 `5,552` 行，不再提示“价格尾列”；预检前后正式表均为 `5,552` 行。
 - `dim_standard_hours` 线上预检确认：末尾空白第 5 列会自动归一为 4 列，`csvNormalized=true`；预检事务回滚后表行数未变化。
-- 本次部署后性能基线：销售分析 `2026-07` 约 `0.361s`，SKU 盈利 `2026-07` 约 `0.473s`，启动错误为 0。
+- 本次部署后验证：品号信息为 0 行时，无仓库库龄预检和直接确认均返回 `409 / ITEM_MASTER_REQUIRED`；品号信息不完整时返回 400 并列出缺失品号；旧版带仓库库龄预检返回 200；正式库龄仍为 9,824 行；公网健康检查正常，启动错误为 0。
+- 登录保护验证：账号连续第 5 次失败后返回 `429 / ACCOUNT_TEMPORARILY_LOCKED`，锁定期间正确密码仍拒绝，锁定到期后正确登录并清零；同一真实客户端 IP 第 11 次尝试返回 `429 / LOGIN_RATE_LIMITED`。临时测试账号和失败记录已清除。
+- XSS/CSP 验证：恶意供应商名 `<img ... onerror=...>` 的标签字符会转义为纯文本；公网首页和采购分析 JS 返回 200，CSP 响应头存在，API/nginx 均正常。
+- 研报截图修复验证：生成页可自动截取当前 16:9 页面，也可粘贴/上传 PNG、JPEG、WebP（最大 8 MB）并调用设计角色 B；线上 `kimi-k2.6` 合成图片实测返回 `vision=true`、`complete=true`、`pages=1`，保留测试数字和 `data-source-ids`，只替换选中页。临时账号、会话和 AI 安全/用量记录已随账号级联清除。
+- 指令式页面修改验证：入口改为“截图问 AI 改本页”，不再预填自动修复内容；前后端均拒绝空指令。线上带最近修改上下文的明确指令实测返回 `vision=true`、`complete=true`、`pages=1`，保留数字和来源编号；临时账号残留为 0。
+- 半成品成本合计拦截验证：`合计`必须等于材料、人工、委外、制造费用、管理费用五项之和，元件品号/合计不可为空；线上用合计 14、五项合计 15 的虚构覆盖预检返回 400 和差额 -1，正式表预检前后均为 4,912 行，事务完整回滚，临时账号残留为 0。
+- 取值逻辑说明验证：系统设置菜单已包含新入口，页面由统一 Markdown 口径文档编译生成 20 个模块、23 个章节；桌面端目录切换与全文搜索正常，390px 手机宽度切换为章节下拉且无页面横向溢出；公网入口和说明模块分包均通过指纹与关键文本校验。
 
 v0.9.1 关于 SKU/价格匹配的处理方式已定稿并纠偏：
 
 - 关联键的首尾空格统一在**导入时** `btrim` 规范化入库（`ValidateImportedTableAsync` 对 `dim_product`、`fact_sales`、`dim_product_price`、`fact_standard_cost` 执行），查询侧恢复**索引友好的等值匹配**。
 - 绝不再把关联列包进 `upper(btrim(...))`：2026-08-17 在腾讯云生产库实测 `EXPLAIN (ANALYZE, BUFFERS)`——等值匹配走索引约 `33ms`，而 `upper(btrim())` 退化成 Seq Scan，价格匹配 `35s`、标准成本匹配 `4.2s`，与 08-15 的 20–83 秒事故同源。此改动已从工作区移除。
-- 前端"导入后失效其他分析页缓存"增强已随 v0.9.1 提交，但本地/云端均无 Node，暂未构建部署；下次有 Node 环境时再补前端。
-- 部署纪律不变：从已知线上基线隔离构建、只叠加本次补丁、部署脚本内置当前 DLL 指纹校验、自动备份、失败自动回滚与销售/SKU 响应时间阈值。
+- 前端已使用工作区便携 Node/Vite 完成生产构建并随 2026-08-23 版本部署。
+- 部署纪律不变：从已知线上基线隔离构建、部署脚本内置当前 DLL/前端/Skill 指纹校验、自动备份和失败自动回滚。
 
 ## 1. 系统一句话说明
 
@@ -80,7 +91,7 @@ flowchart LR
 
 当前实库已核对为：
 
-- 47 张普通表；
+- 48 张普通表；
 - 2 个核心视图：`vw_sales_profit_base`、`vw_outsourcing_payment_base`。
 
 不要用文档中的固定表数量判断数据库是否完整；应以当前 schema 和迁移记录为准。
@@ -299,7 +310,7 @@ backend\appsettings.json
 | `fact_raw_material_inventory` | 原材料进销存快照 |
 | `fact_semi_finished_inventory` | 半成品进销存快照 |
 | `fact_finished_goods_inventory` | 成品进销存快照 |
-| `fact_inventory_aging` | 分库龄数量和金额 |
+| `fact_inventory_aging` | 分库龄数量和金额；新版为无仓库的日期×品号汇总快照 |
 
 ### 7.3 关键维度表
 
@@ -313,6 +324,7 @@ backend\appsettings.json
 | `dim_labor_activity` | 工时去向、效率分母和成本归属 |
 | `dim_outsourcing_price` | 委外供应商、工艺、品名、生效期和计价方式 |
 | `dim_outsourcing_weight` | 委外子件单重 |
+| `dim_item_master` | ERP 品号信息；以品号类别编码派生库龄存货分类，主要仓库不参与分类 |
 | `dim_inventory_cost_mapping` | 库存品号到成品/半成品成本编码的版本化映射 |
 | `dim_warehouse` | 厂区/仓库 |
 
@@ -741,7 +753,7 @@ BudgetEndpoints.SeedManufacturingTemplates(state)
 4. SKU 盈利会分摊制造费用和期间费用；无收入月份会产生无法分摊差额。
 5. 库存同时展示来源金额和标准金额；缺映射/缺成本保留为空并降低覆盖率，不能补 0。
 6. 原材料库存沿用来源金额；半成品和成品才走库存成本映射。
-7. 生产包装人工 = 包装组直接人工基础额 + 机加支援包装成本；包装组正常包装分摊不能重复加成本。
+7. 成品生产卡片三项成本统一取入库日期有效的成品标准成本；标准人工 = 机加人工 + 包装人工。包装薪资与机加支援包装仅作为实际人工分摊参考，不进入成品标准成本卡片。
 8. 人工分摊按月份 + 用工性质逐池勾稽，容差为 `MAX(1 小时, 出勤 × 2%)`。
 9. 委外价格匹配优先价目表，单据价只是回退；退货反向冲减。
 10. 预算清空单元格会删除记录，保存 0 是明确的零预算。
@@ -1011,6 +1023,6 @@ npm run build
 - [`skills/mfg-cost-data/pnl.json`](skills/mfg-cost-data/pnl.json)：预算利润表配置
 - [`skills/slide-design/SKILL.md`](skills/slide-design/SKILL.md)：AI 研报设计规则（含铁律 4 对比度）
 - [`skills/slide-design/references/sap-fico-visual-system.md`](skills/slide-design/references/sap-fico-visual-system.md)：SAP FICO 视觉 token 与校验清单
-- [`deck-design-ux-20260818-v1/deployment-manifest.txt`](../.deploy/finance-cloud/deck-design-ux-20260818-v1/deployment-manifest.txt)：当前腾讯云前后端部署、验证和回滚记录
+- [`monitoring-long-task-20260825-v1/deployment-manifest.txt`](../.deploy/finance-cloud/monitoring-long-task-20260825-v1/deployment-manifest.txt)：当前腾讯云前后端部署、验证和回滚记录
 - [`云端部署说明.md`](云端部署说明.md)：SSH 密钥、Skill 热更新、完整部署流程
 - [`tools/start_finance_system.ps1`](tools/start_finance_system.ps1)：真实启动流程

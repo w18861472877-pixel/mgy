@@ -100,7 +100,7 @@ onMounted(load)
         <div style="font-size:18px;font-weight:700;margin-top:4px">{{ analystName }}</div>
       </div>
       <div>
-        <div class="muted" style="font-size:13px">🎨 设计角色 B <span class="tag o" style="margin-left:4px">研报排版</span></div>
+        <div class="muted" style="font-size:13px">🎨 设计角色 B <span class="tag o" style="margin-left:4px">研报排版·截图修复需支持图片</span></div>
         <div style="font-size:18px;font-weight:700;margin-top:4px">{{ designerName }}</div>
       </div>
       <div>

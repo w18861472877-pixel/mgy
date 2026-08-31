@@ -20,12 +20,27 @@ public static class SecurityGuard
     {
         var burst = Math.Max(1, configuration.GetValue("Security:AiRateLimit:Burst", 30));
         var perMinute = Math.Max(1, configuration.GetValue("Security:AiRateLimit:PerMinute", 30));
+        var loginPermitLimit = Math.Clamp(configuration.GetValue("Security:LoginProtection:IpPermitLimit", 10), 3, 100);
+        var loginWindowMinutes = Math.Clamp(configuration.GetValue("Security:LoginProtection:IpWindowMinutes", 5), 1, 60);
 
         services.AddRateLimiter(options =>
         {
             options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
             options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
             {
+                if (context.Request.Path == "/api/auth/login" && HttpMethods.IsPost(context.Request.Method))
+                {
+                    var loginNetwork = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+                    return RateLimitPartition.GetSlidingWindowLimiter("login-ip:" + loginNetwork, _ => new SlidingWindowRateLimiterOptions
+                    {
+                        PermitLimit = loginPermitLimit,
+                        Window = TimeSpan.FromMinutes(loginWindowMinutes),
+                        SegmentsPerWindow = Math.Min(loginWindowMinutes, 5),
+                        QueueLimit = 0,
+                        QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                        AutoReplenishment = true
+                    });
+                }
                 if (!context.Request.Path.StartsWithSegments("/api/ai"))
                     return RateLimitPartition.GetNoLimiter("non-ai");
 
@@ -44,13 +59,17 @@ public static class SecurityGuard
             });
             options.OnRejected = async (context, cancellationToken) =>
             {
-                context.HttpContext.Response.Headers.RetryAfter = "60";
+                var isLogin = context.HttpContext.Request.Path == "/api/auth/login";
+                var retryAfterSeconds = isLogin ? loginWindowMinutes * 60 : 60;
+                if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+                    retryAfterSeconds = Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds));
+                context.HttpContext.Response.Headers.RetryAfter = retryAfterSeconds.ToString();
                 await context.HttpContext.Response.WriteAsJsonAsync(new
                 {
                     ok = false,
-                    code = "AI_RATE_LIMITED",
-                    message = "AI 请求过于频繁，请稍后重试。",
-                    retryAfterSeconds = 60
+                    code = isLogin ? "LOGIN_RATE_LIMITED" : "AI_RATE_LIMITED",
+                    message = isLogin ? "登录尝试过于频繁，请稍后再试。" : "AI 请求过于频繁，请稍后重试。",
+                    retryAfterSeconds
                 }, cancellationToken);
             };
         });

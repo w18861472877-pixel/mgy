@@ -551,7 +551,11 @@ internal static class DesignDeckCompleteness
         return false;
     }
 
-    public static DesignValidation ValidateRefinement(string html, string? finishReason)
+    public static DesignValidation ValidateRefinement(
+        string html,
+        string? finishReason,
+        int? expectedSectionCount = null,
+        string? sourceHtml = null)
     {
         var normalizedFinish = (finishReason ?? "unknown").Trim().ToLowerInvariant();
         var sections = SectionRegex.Matches(html);
@@ -559,9 +563,52 @@ internal static class DesignDeckCompleteness
         var closeCount = SectionCloseRegex.Matches(html).Count;
         var truncated = normalizedFinish.Contains("length", StringComparison.Ordinal)
             || normalizedFinish.Contains("max_token", StringComparison.Ordinal);
-        var structural = sections.Count > 0 && openCount == closeCount && sections.Count == openCount;
-        var valid = structural && !truncated;
-        var message = !structural
+        var sectionCountMatches = expectedSectionCount == null || sections.Count == expectedSectionCount.Value;
+        var structural = sections.Count > 0
+            && openCount == closeCount
+            && sections.Count == openCount
+            && sectionCountMatches;
+        var outputText = WebUtility.HtmlDecode(HtmlTagRegex.Replace(html, " "));
+        var sourceText = WebUtility.HtmlDecode(HtmlTagRegex.Replace(sourceHtml ?? "", " "));
+        var outputNumbers = ExtractImportantNumbers(outputText).ToHashSet(StringComparer.Ordinal);
+        var sourceNumbers = ExtractImportantNumbers(sourceText).ToHashSet(StringComparer.Ordinal);
+        var missingNumbers = sourceNumbers
+            .Where(number => !IsNumberPresentInOutput(number, outputNumbers))
+            .ToArray();
+        var unexpectedNumbers = outputNumbers
+            .Where(number => !sourceNumbers.Contains(number)
+                && !IsCoveredByRoundedEquivalent(number, sourceNumbers))
+            .ToArray();
+        var sourceIds = Regex.Matches(
+                sourceHtml ?? "",
+                @"\bdata-source-ids\s*=\s*[""']([^""']*)[""']",
+                RegexOptions.IgnoreCase)
+            .SelectMany(match => Regex.Split(match.Groups[1].Value, @"[,;\s]+"))
+            .Where(value => value.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var missingIds = sourceIds
+            .Where(sourceId => !ContainsSourceId(html, sourceId))
+            .ToArray();
+        var valid = structural
+            && !truncated
+            && missingIds.Length == 0
+            && missingNumbers.Length == 0
+            && unexpectedNumbers.Length == 0;
+        var problems = new List<string>();
+        if (!sectionCountMatches)
+            problems.Add($"微调必须返回 {expectedSectionCount} 页，实际返回 {sections.Count} 页");
+        else if (!structural)
+            problems.Add("HTML 页结构不完整");
+        if (truncated) problems.Add($"模型输出达到长度限制（{normalizedFinish}）");
+        if (missingIds.Length > 0) problems.Add("丢失来源编号：" + string.Join(",", missingIds));
+        if (missingNumbers.Length > 0) problems.Add("丢失原页数字：" + string.Join(",", missingNumbers.Take(20)));
+        if (unexpectedNumbers.Length > 0) problems.Add("新增或改写数字：" + string.Join(",", unexpectedNumbers.Take(20)));
+        var message = problems.Count > 0
+            ? string.Join("；", problems)
+            : !sectionCountMatches
+            ? $"微调必须返回 {expectedSectionCount} 页，实际返回 {sections.Count} 页"
+            : !structural
             ? "HTML 页结构不完整"
             : truncated
                 ? $"模型输出达到长度限制（{normalizedFinish}）"
@@ -569,9 +616,9 @@ internal static class DesignDeckCompleteness
         return new DesignValidation(
             valid,
             sections.Count,
-            Array.Empty<string>(),
-            Array.Empty<string>(),
-            Array.Empty<string>(),
+            missingIds,
+            missingNumbers,
+            unexpectedNumbers,
             normalizedFinish,
             message);
     }

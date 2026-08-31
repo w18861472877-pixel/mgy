@@ -133,9 +133,9 @@ public static class DataQualityEndpoints
                 @"COALESCE(TRIM(""委外供应商""),'')='' OR COALESCE(TRIM(""验收/退货日""),'')='' OR COALESCE(TRIM(""品号""),'')='' OR ""工艺"" IS NULL OR ""验收/退货数量"" IS NULL",
                 @"""委外供应商"",""验收/退货日"",""品号"",""工艺"",""验收/退货数量"""),
             WhereRule("aging_required", "fact_inventory_aging", "存货库龄", "missing", "warning", "库龄主数据缺失",
-                "库龄记录缺少品号、品名或仓库，影响库存责任定位。", "补齐物料和仓库主数据。",
-                @"COALESCE(TRIM(""品号""),'')='' OR COALESCE(TRIM(""品名""),'')='' OR COALESCE(TRIM(""仓库名称""),'')=''",
-                @"""品号"",""品名"",""仓库"",""仓库名称"""),
+                "库龄记录缺少日期、品号或品名，无法按期间及品号主数据正确归类。", "补齐快照日期和物料标识；新版汇总库龄允许不提供仓库。",
+                @"COALESCE(TRIM(""日期""),'')='' OR COALESCE(TRIM(""品号""),'')='' OR COALESCE(TRIM(""品名""),'')=''",
+                @"""日期"",""品号"",""品名"",""仓库"",""仓库名称"""),
 
             // 重复数据
             DuplicateRule("sales_duplicate", "fact_sales", "销售明细", "warning", "疑似重复销售记录",
@@ -152,6 +152,11 @@ public static class DataQualityEndpoints
             DuplicateRule("product_duplicate", "dim_product", "成品SKU", "error", "产品唯一编码重复",
                 "产品维度中的 SKU 唯一编码重复。SKU2 允许复用，但 SKU 应保持唯一。", "合并重复产品主数据。",
                 @"""SKU""", @"""SKU"""),
+            WhereRule("item_master_category_unknown", "dim_item_master", "品号信息", "invalid", "warning", "品号类别编码未识别",
+                "品号类别编码不在 ERP 当前有效类别表中；系统暂归入“其他”，库龄三分类可能遗漏。",
+                "核对 ERP 品号类别；有效编码为 10/20/30/40/50/60/S101/S201/S301/S401/S501。",
+                @"""品号类别名称""='未识别'",
+                @"""品号"",""品名"",""主要仓库"",""品号类别编码"",""存货分类"""),
             WhereRule("product_price_version_missing", "dim_product_price", "成品销售价格历史", "missing", "warning", "启用价格缺少版本",
                 "启用的销售价格没有价格版本，写入销售快照后无法追溯价格来源。", "为价格记录补充稳定的价格版本。",
                 @"COALESCE(""状态"",'启用')='启用' AND COALESCE(TRIM(""价格版本""),'')=''",
@@ -206,6 +211,7 @@ public static class DataQualityEndpoints
             ("semi", "fact_semi_finished_receipt", "半成品入库", "日期"),
             ("outsourcing", "fact_outsourcing_receipt", "委外进货", "验收/退货日"),
             ("payroll", "fact_payroll", "薪资明细", "日期"),
+            ("aging", "fact_inventory_aging", "存货库龄", "日期"),
             ("raw_inventory", "fact_raw_material_inventory", "原材料进销存", "日期"),
             ("semi_inventory", "fact_semi_finished_inventory", "半成品进销存", "日期"),
             ("finished_inventory", "fact_finished_goods_inventory", "成品进销存", "日期")
@@ -253,6 +259,10 @@ public static class DataQualityEndpoints
                 "单位成本不等于直接材料、委外加工、机加人工和包装人工合计。", "重新计算或修正标准成本组成。",
                 @"ABS(COALESCE(""单位成本"",0)-(COALESCE(""直接材料"",0)+COALESCE(""委外加工"",0)+COALESCE(""机加人工"",0)+COALESCE(""包装人工"",0))) > GREATEST(0.02,ABS(COALESCE(""单位成本"",0))*0.001)",
                 @"""SKU2"",""直接材料"",""委外加工"",""机加人工"",""包装人工"",""单位成本"""),
+            WhereRule("semi_finished_cost_balance", "fact_semi_finished_cost", "半成品成本BOM", "amount", "error", "半成品单位成本勾稽不平",
+                "合计不等于材料成本、人工成本、委外成本、制造费用和管理费用合计。", "重新计算或修正半成品成本组成。",
+                @"COALESCE(btrim(""元件品号""),'')='' OR ""合计"" IS NULL OR ABS(COALESCE(""合计"",0)-(COALESCE(""材料成本"",0)+COALESCE(""人工成本"",0)+COALESCE(""委外成本"",0)+COALESCE(""制造费用"",0)+COALESCE(""管理费用"",0))) > GREATEST(0.02,ABS(COALESCE(""合计"",0))*0.001)",
+                @"""产品"",""阶次"",""元件品号"",""品名"",""材料成本"",""人工成本"",""委外成本"",""制造费用"",""管理费用"",""合计"""),
             WhereRule("cash_empty_or_both", "fact_cash_flow", "资金流水", "amount", "warning", "资金流水收付方向异常",
                 "同一行同时存在收入和付款，或收入付款均为零。", "拆分收付款或补齐发生金额。",
                 $@"({cashIncome}=0 AND {cashPayment}=0) OR ({cashIncome}<>0 AND {cashPayment}<>0)",
@@ -272,6 +282,18 @@ public static class DataQualityEndpoints
             "销售 SKU2 无法匹配成品维度，产品名称和类别可能缺失。", "在成品维度补充对应 SKU2。",
             @"SELECT COUNT(*)::bigint FROM fact_sales s WHERE COALESCE(TRIM(s.""SKU2""),'')<>'' AND NOT EXISTS(SELECT 1 FROM dim_product p WHERE p.""SKU2""=s.""SKU2"")",
             @"SELECT s.""订单时间"",s.""SKU"",s.""SKU2"",s.""产品类别"" FROM fact_sales s WHERE COALESCE(TRIM(s.""SKU2""),'')<>'' AND NOT EXISTS(SELECT 1 FROM dim_product p WHERE p.""SKU2""=s.""SKU2"") LIMIT 10"));
+        rules.Add(new QualityRule("aging_item_master_missing", "fact_inventory_aging", "存货库龄", "reference", "warning", "库龄品号缺少品号信息",
+            "库龄品号无法匹配品号信息；无仓库模板下系统不能可靠判定原材料、半成品或成品。",
+            "先覆盖导入 ERP 品号信息，再导入同期间库龄；不要用品号前缀猜测类别。",
+            @"SELECT COUNT(*)::bigint
+              FROM fact_inventory_aging a
+              WHERE COALESCE(btrim(a.""品号""),'')<>''
+                AND NOT EXISTS (SELECT 1 FROM dim_item_master i WHERE i.""品号""=btrim(a.""品号""))",
+            @"SELECT a.""日期"",a.""品号"",a.""品名"",a.""仓库"",a.""仓库名称""
+              FROM fact_inventory_aging a
+              WHERE COALESCE(btrim(a.""品号""),'')<>''
+                AND NOT EXISTS (SELECT 1 FROM dim_item_master i WHERE i.""品号""=btrim(a.""品号""))
+              LIMIT 10"));
         rules.Add(new QualityRule("product_price_overlap", "dim_product_price", "成品销售价格历史", "reference", "error", "销售价格生效期间重叠",
             "同一成品SKU和公司存在重叠的启用价格期间，自动定价可能采用错误版本。", "调整生效/失效日期，确保任意日期只有一条启用价格。",
             @"SELECT COUNT(*)::bigint FROM dim_product_price p WHERE COALESCE(p.""状态"",'启用')='启用' AND EXISTS (
@@ -400,9 +422,12 @@ public static class DataQualityEndpoints
                   SELECT DISTINCT btrim(""品号"") AS inventory_no
                   FROM fact_finished_goods_inventory WHERE COALESCE(btrim(""品号""),'')<>''
                   UNION
-                  SELECT DISTINCT btrim(""品号"") AS inventory_no
-                  FROM fact_inventory_aging
-                  WHERE COALESCE(btrim(""品号""),'')<>'' AND COALESCE(""仓库名称"",'') LIKE '%成品%'
+                  SELECT DISTINCT btrim(a.""品号"") AS inventory_no
+                  FROM fact_inventory_aging a
+                  LEFT JOIN dim_item_master i ON i.""品号""=btrim(a.""品号"")
+                  WHERE COALESCE(btrim(a.""品号""),'')<>''
+                    AND COALESCE(i.""存货分类"",
+                        CASE WHEN COALESCE(a.""仓库名称"",'') LIKE '%成品%' THEN '成品' ELSE '其他' END)='成品'
               )
               SELECT COUNT(*)::bigint FROM required r
               WHERE NOT EXISTS (
@@ -413,10 +438,13 @@ public static class DataQualityEndpoints
                   SELECT '成品进销存' AS source,btrim(""品号"") AS inventory_no,MAX(""品名"") AS inventory_name
                   FROM fact_finished_goods_inventory WHERE COALESCE(btrim(""品号""),'')<>'' GROUP BY btrim(""品号"")
                   UNION ALL
-                  SELECT '库龄表' AS source,btrim(""品号"") AS inventory_no,MAX(""品名"") AS inventory_name
-                  FROM fact_inventory_aging
-                  WHERE COALESCE(btrim(""品号""),'')<>'' AND COALESCE(""仓库名称"",'') LIKE '%成品%'
-                  GROUP BY btrim(""品号"")
+                  SELECT '库龄表' AS source,btrim(a.""品号"") AS inventory_no,MAX(a.""品名"") AS inventory_name
+                  FROM fact_inventory_aging a
+                  LEFT JOIN dim_item_master i ON i.""品号""=btrim(a.""品号"")
+                  WHERE COALESCE(btrim(a.""品号""),'')<>''
+                    AND COALESCE(i.""存货分类"",
+                        CASE WHEN COALESCE(a.""仓库名称"",'') LIKE '%成品%' THEN '成品' ELSE '其他' END)='成品'
+                  GROUP BY btrim(a.""品号"")
               )
               SELECT r.source AS ""来源"",r.inventory_no AS ""库存品号"",r.inventory_name AS ""库存品名""
               FROM required r
@@ -433,9 +461,12 @@ public static class DataQualityEndpoints
                   SELECT DISTINCT btrim(""品号"") AS inventory_no
                   FROM fact_semi_finished_inventory WHERE COALESCE(btrim(""品号""),'')<>''
                   UNION
-                  SELECT DISTINCT btrim(""品号"") AS inventory_no
-                  FROM fact_inventory_aging
-                  WHERE COALESCE(btrim(""品号""),'')<>'' AND COALESCE(""仓库名称"",'') LIKE '%半成品%'
+                  SELECT DISTINCT btrim(a.""品号"") AS inventory_no
+                  FROM fact_inventory_aging a
+                  LEFT JOIN dim_item_master i ON i.""品号""=btrim(a.""品号"")
+                  WHERE COALESCE(btrim(a.""品号""),'')<>''
+                    AND COALESCE(i.""存货分类"",
+                        CASE WHEN COALESCE(a.""仓库名称"",'') LIKE '%半成品%' THEN '半成品' ELSE '其他' END)='半成品'
               )
               SELECT COUNT(*)::bigint FROM required r
               WHERE NOT EXISTS (
@@ -446,10 +477,13 @@ public static class DataQualityEndpoints
                   SELECT '半成品进销存' AS source,btrim(""品号"") AS inventory_no,MAX(""品名"") AS inventory_name
                   FROM fact_semi_finished_inventory WHERE COALESCE(btrim(""品号""),'')<>'' GROUP BY btrim(""品号"")
                   UNION ALL
-                  SELECT '库龄表' AS source,btrim(""品号"") AS inventory_no,MAX(""品名"") AS inventory_name
-                  FROM fact_inventory_aging
-                  WHERE COALESCE(btrim(""品号""),'')<>'' AND COALESCE(""仓库名称"",'') LIKE '%半成品%'
-                  GROUP BY btrim(""品号"")
+                  SELECT '库龄表' AS source,btrim(a.""品号"") AS inventory_no,MAX(a.""品名"") AS inventory_name
+                  FROM fact_inventory_aging a
+                  LEFT JOIN dim_item_master i ON i.""品号""=btrim(a.""品号"")
+                  WHERE COALESCE(btrim(a.""品号""),'')<>''
+                    AND COALESCE(i.""存货分类"",
+                        CASE WHEN COALESCE(a.""仓库名称"",'') LIKE '%半成品%' THEN '半成品' ELSE '其他' END)='半成品'
+                  GROUP BY btrim(a.""品号"")
               )
               SELECT r.source AS ""来源"",r.inventory_no AS ""库存品号"",r.inventory_name AS ""库存品名""
               FROM required r

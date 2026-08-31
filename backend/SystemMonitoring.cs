@@ -59,6 +59,10 @@ public sealed class SystemMonitor
     static string NormalizePath(string path)
         => Regex.Replace(path, @"/(?<id>\d+)(?=/|$)", "/{id}");
 
+    static bool IsExpectedLongRunning(RequestTrace trace)
+        => trace.Path.Equals("/api/ai/stream", StringComparison.OrdinalIgnoreCase)
+            || trace.Path.Equals("/api/ai/design", StringComparison.OrdinalIgnoreCase);
+
     static void Trim<T>(ConcurrentQueue<T> queue, int max)
     {
         while (queue.Count > max) queue.TryDequeue(out _);
@@ -100,7 +104,9 @@ public sealed class SystemMonitor
     {
         var requests = _requests.ToArray();
         var businessRequests = requests.Where(x => !x.Path.StartsWith("/api/monitoring", StringComparison.OrdinalIgnoreCase)).ToArray();
-        var durations = businessRequests.Select(x => x.DurationMs).OrderBy(x => x).ToArray();
+        var expectedLongRunningRequests = businessRequests.Where(IsExpectedLongRunning).ToArray();
+        var latencyRequests = businessRequests.Where(x => !IsExpectedLongRunning(x)).ToArray();
+        var durations = latencyRequests.Select(x => x.DurationMs).OrderBy(x => x).ToArray();
         long Percentile(double percentile)
         {
             if (durations.Length == 0) return 0;
@@ -108,7 +114,7 @@ public sealed class SystemMonitor
             return durations[index];
         }
 
-        var endpoints = businessRequests
+        var endpoints = latencyRequests
             .GroupBy(x => $"{x.Method} {x.Path}")
             .Select(group => new
             {
@@ -132,18 +138,21 @@ public sealed class SystemMonitor
                 totalRequests = Interlocked.Read(ref _totalRequests),
                 totalErrors = Interlocked.Read(ref _totalErrors),
                 windowRequests = businessRequests.Length,
+                latencyRequests = latencyRequests.Length,
+                expectedLongRunningRequests = expectedLongRunningRequests.Length,
                 errorRate = businessRequests.Length == 0 ? 0 : (double)businessRequests.Count(x => x.Status >= 500) / businessRequests.Length,
-                avgMs = businessRequests.Length == 0 ? 0 : Math.Round(businessRequests.Average(x => x.DurationMs), 1),
+                avgMs = latencyRequests.Length == 0 ? 0 : Math.Round(latencyRequests.Average(x => x.DurationMs), 1),
                 p50Ms = Percentile(.50),
                 p95Ms = Percentile(.95),
                 p99Ms = Percentile(.99),
-                slowRequests = businessRequests.Count(x => x.DurationMs >= SlowRequestMs),
+                slowRequests = latencyRequests.Count(x => x.DurationMs >= SlowRequestMs),
                 slowSql = _slowSql.Count,
                 slowRequestThresholdMs = SlowRequestMs,
                 slowSqlThresholdMs = SlowSqlMs
             },
             endpoints,
-            slowRequests = businessRequests.Where(x => x.DurationMs >= SlowRequestMs).OrderByDescending(x => x.Timestamp).Take(50),
+            slowRequests = latencyRequests.Where(x => x.DurationMs >= SlowRequestMs).OrderByDescending(x => x.Timestamp).Take(50),
+            longRunningRequests = expectedLongRunningRequests.OrderByDescending(x => x.Timestamp).Take(50),
             slowSql = _slowSql.ToArray().OrderByDescending(x => x.Timestamp).Take(50),
             errors = _errors.ToArray().OrderByDescending(x => x.Timestamp).Take(50),
             recentRequests = businessRequests.OrderByDescending(x => x.Timestamp).Take(100)

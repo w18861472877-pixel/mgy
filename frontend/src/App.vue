@@ -13,6 +13,7 @@ const CashFlow = defineAsyncComponent(() => import('./views/CashFlow.vue'))
 const Cvp = defineAsyncComponent(() => import('./views/Cvp.vue'))
 const DetailQuery = defineAsyncComponent(() => import('./views/DetailQuery.vue'))
 const Inventory = defineAsyncComponent(() => import('./views/Inventory.vue'))
+const DataLogicGuide = defineAsyncComponent(() => import('./views/DataLogicGuide.vue'))
 const LlmConfig = defineAsyncComponent(() => import('./views/LlmConfig.vue'))
 const OutsourcingPayment = defineAsyncComponent(() => import('./views/OutsourcingPayment.vue'))
 const PurchaseAnalysis = defineAsyncComponent(() => import('./views/PurchaseAnalysis.vue'))
@@ -129,6 +130,7 @@ const groups = [
     title: '系统设置',
     items: [
       { key: 'acct', permission: 'acct', icon: '◉', name: '账号设置', comp: Accounts },
+      { key: 'data-logic', permission: 'acct', icon: '册', name: '取值逻辑说明', comp: DataLogicGuide },
       { key: 'data-quality', permission: 'acct', icon: '◆', name: '数据质量', comp: DataQuality },
       { key: 'monitoring', permission: 'acct', icon: '◌', name: '运行监控', comp: Monitoring },
       { key: 'database-backup', permission: 'acct', icon: '▣', name: '数据库备份', comp: DatabaseBackup },

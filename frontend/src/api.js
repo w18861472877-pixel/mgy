@@ -179,7 +179,11 @@ export async function aiStream(question, period, company, convId, { sourcePage, 
     clearStoredSession()
     window.dispatchEvent(new Event('auth-expired'))
   }
-  if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status)
+  if (!resp.ok || !resp.body) {
+    let message = ''
+    try { message = (await resp.json())?.message || '' } catch { /* ignore */ }
+    throw new Error(message || ('HTTP ' + resp.status))
+  }
   const reader = resp.body.getReader()
   const dec = new TextDecoder()
   let buf = ''

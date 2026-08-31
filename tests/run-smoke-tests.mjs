@@ -243,6 +243,23 @@ await test('前端关键流程', '前端入口可加载', async () => {
   assert(html.includes('<div id="app">'), '未找到 Vue 应用挂载节点')
 })
 
+await test('前端关键流程', '系统设置提供统一的数据取值逻辑说明', async () => {
+  const appSource = readFileSync(new URL('../frontend/src/App.vue', import.meta.url), 'utf8')
+  const guideViewSource = readFileSync(new URL('../frontend/src/views/DataLogicGuide.vue', import.meta.url), 'utf8')
+  const guideSource = readFileSync(new URL('../系统数据取值逻辑说明.md', import.meta.url), 'utf8')
+  assert(appSource.includes("key: 'data-logic'")
+    && appSource.includes("permission: 'acct'")
+    && appSource.includes("name: '取值逻辑说明'"),
+  '系统设置菜单缺少取值逻辑说明入口或权限配置错误')
+  assert(guideViewSource.includes("系统数据取值逻辑说明.md?raw")
+    && guideViewSource.includes('renderMd(activeEntry.value?.markdown')
+    && guideViewSource.includes('搜索指标、字段、数据表或计算公式'),
+  '取值逻辑页面没有复用统一文档、分模块渲染或提供全文搜索')
+  assert(guideSource.includes('## 19. 取值逻辑说明')
+    && guideSource.includes('材料成本 + 人工成本 + 委外成本 + 制造费用 + 管理费用'),
+  '统一口径文档没有登记新模块或半成品成本勾稽规则')
+})
+
 await test('后端接口', '数据库健康检查', async () => {
   const { response, body } = await request('/health')
   assert(response.ok, `HTTP ${response.status}`)
@@ -872,6 +889,21 @@ await test('前端关键流程', '生产成本、委外付款与采购分析权�
   '采购分析未完整接入厂区数据范围和 AI 临时视图隔离')
 })
 
+await test('权限与安全', '采购供应商图表提示框拦截存储型 XSS', async () => {
+  const purchaseSource = readFileSync(new URL('../frontend/src/views/PurchaseAnalysis.vue', import.meta.url), 'utf8')
+  const { escapeHtml } = await import('../frontend/src/html.js')
+  const payload = `<img src=x onerror="globalThis.xss=true">&'`
+  const escaped = escapeHtml(payload)
+
+  assert(escaped === '&lt;img src=x onerror=&quot;globalThis.xss=true&quot;&gt;&amp;&#39;',
+    `HTML 转义结果不完整：${escaped}`)
+  assert(!escaped.includes('<img') && !escaped.includes('onerror="'),
+    '恶意供应商名仍可能被浏览器解析为标签')
+  assert(purchaseSource.includes("import { escapeHtml } from '../html'")
+    && purchaseSource.includes('`${escapeHtml(p.name)}<br>'),
+  '采购分析 tooltip 未对供应商名执行 HTML 转义')
+})
+
 await test('权限与安全', 'AI SQL 使用专用非超级用户角色并拒绝管理函数', async () => {
   const scopedToolsSource = readFileSync(new URL('../backend/AiScopedDataTools.cs', import.meta.url), 'utf8')
   const roleMigration = readFileSync(new URL('../database/migrations/20260723_create_ai_reader_role.sql', import.meta.url), 'utf8')
@@ -1116,6 +1148,60 @@ await test('前端关键流程', '熊猫助手页面定位随当前模块实时�
     'AI 请求没有携带发送时的当前页面')
 })
 
+await test('生产成本', '半成品产值与成本项统一使用同一有效标准成本', async () => {
+  const backendSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  const productionSource = readFileSync(new URL('../frontend/src/views/Production.vue', import.meta.url), 'utf8')
+  const logicSource = readFileSync(new URL('../系统数据取值逻辑说明.md', import.meta.url), 'utf8')
+  const skillSource = readFileSync(new URL('../skills/mfg-cost-data/SKILL.md', import.meta.url), 'utf8')
+  const factsSource = readFileSync(new URL('../skills/mfg-cost-data/reference/facts.md', import.meta.url), 'utf8')
+  assert(backendSource.includes('ProductionSemiCostMatchCtes')
+    && backendSource.includes('standard_unit_cost * @semiOutputMarkup')
+    && backendSource.includes('""生产入库"",0) * standard_material_cost')
+    && backendSource.includes('""生产入库"",0) * standard_labor_cost')
+    && backendSource.includes('machiningLabor = semiFinished.MachiningLabor')
+    && backendSource.includes('::float8 SemiMachiningLabor')
+    && backendSource.includes('const double semiOutputMarkup = 1.2')
+    && backendSource.includes('btrim(c.""元件品号"")=btrim(r.""产品品号"")')
+    && backendSource.includes('c.""生效日期""<=r.receipt_date')
+    && !backendSource.includes('COALESCE(""单位生产成本"",0))::float8 SemiOutputValue'),
+  '后端半成品产值、直接材料或机加人工未统一使用同一有效标准成本版本')
+  assert(productionSource.includes('生产入库产值（半成品标准成本 × 1.2）')
+    && productionSource.includes('标准直接材料')
+    && productionSource.includes('标准机加人工')
+    && productionSource.includes('标准成本匹配率')
+    && productionSource.includes('semi.costUnmatchedQty'),
+  '生产成本页面没有披露新公式或标准成本覆盖情况')
+  for (const [source, label] of [[logicSource, '取值逻辑说明'], [skillSource, 'AI Skill'], [factsSource, '字段字典']]) {
+    assert(source.includes('生产入库') && source.includes('合计') && source.includes('1.2'),
+      `${label}没有同步半成品生产入库产值新口径`)
+  }
+})
+
+await test('生产成本', '成品三项成本统一使用入库日期有效的成品标准成本', async () => {
+  const backendSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  const productionSource = readFileSync(new URL('../frontend/src/views/Production.vue', import.meta.url), 'utf8')
+  const logicSource = readFileSync(new URL('../系统数据取值逻辑说明.md', import.meta.url), 'utf8')
+  const skillSource = readFileSync(new URL('../skills/mfg-cost-data/SKILL.md', import.meta.url), 'utf8')
+  const factsSource = readFileSync(new URL('../skills/mfg-cost-data/reference/facts.md', import.meta.url), 'utf8')
+  assert(backendSource.includes('finished_cost_candidates')
+    && backendSource.includes('btrim(c.""SKU2"")=btrim(r.""SKU2"")')
+    && backendSource.includes('standard_material_cost')
+    && backendSource.includes('standard_outsourcing_cost')
+    && backendSource.includes('MAX(machining_cost+packaging_cost)')
+    && backendSource.includes('standardLabor = finished.StandardLabor')
+    && backendSource.includes('costSource = "fact_standard_cost"'),
+  '后端成品三项成本没有统一匹配有效标准成本')
+  assert(productionSource.includes('标准委外加工')
+    && productionSource.includes('标准人工（机加＋包装）')
+    && productionSource.includes('finished.standardLabor')
+    && productionSource.includes('finished.costMatchRate'),
+  '生产页面没有展示成品标准成本新口径及匹配率')
+  for (const [source, label] of [[logicSource, '取值逻辑说明'], [skillSource, 'AI Skill'], [factsSource, '字段字典']]) {
+    assert(source.includes('成品标准人工') && source.includes('机加人工') && source.includes('包装人工'),
+      `${label}没有同步成品标准人工口径`)
+  }
+})
+
 await integrationTest('后端接口', '生产成本只返回两组生产入库产值与指定成本项', async () => {
   const { response, body } = await request('/production?period=2026-06')
   assert(response.ok, `HTTP ${response.status}`)
@@ -1123,18 +1209,18 @@ await integrationTest('后端接口', '生产成本只返回两组生产入库�
   assert(body.finishedGoods.outputValue > 0 && body.finishedGoods.receiptQty > 0, '成品生产入库产值或数量为空')
   assert(body.semiFinished.outputValue > 0 && body.semiFinished.receiptQty > 0, '半成品生产入库产值或数量为空')
   assert(near(body.semiFinished.receiptQty, 63941), `2026-06 半成品生产入库数量错误：${body.semiFinished.receiptQty}`)
-  assert(body.finishedGoods.directMaterial > 0 && body.finishedGoods.outsourcing > 0 && body.finishedGoods.packagingLabor > 0, '成品指定成本项不完整')
+  assert(body.finishedGoods.directMaterial > 0 && body.finishedGoods.outsourcing > 0 && body.finishedGoods.standardLabor > 0, '成品标准成本项不完整')
   assert(body.semiFinished.directMaterial > 0 && body.semiFinished.machiningLabor > 0, '半成品指定成本项不完整')
   assert(body.laborAllocation && typeof body.laborAllocation.applied === 'boolean', '生产成本缺少人工工时分摊状态')
-  assert(body.packagingAllocation && body.packagingAllocation.addedAgainToPackagingLabor === false, '包装正常生产成本不应重复增加包装人工')
+  assert(body.packagingAllocation && body.packagingAllocation.addedAgainToFinishedStandardLabor === false, '实际包装人工不应重复进入成品标准人工')
   assertLaborPoolReconciliation(body.laborAllocation, '机加人工分摊')
   assertLaborPoolReconciliation(body.packagingAllocation, '包装人工分摊')
-  assert(Number(body.semiFinished.machiningLabor) + 0.01 >= Number(body.laborAllocation.fallbackPayrollCost || 0),
+  assert(Number(body.laborAllocation.actualMachiningLabor) + 0.01 >= Number(body.laborAllocation.fallbackPayrollCost || 0),
     '未完整机加池的薪资成本没有整池回退')
   const machinePoolsExactlyBalanced = body.laborAllocation.pools
     .every(pool => !pool.reconciled || Math.abs(Number(pool.gapHours || 0)) <= 0.01)
   if (machinePoolsExactlyBalanced) {
-    const redistributedMachiningCost = Number(body.semiFinished.machiningLabor || 0)
+    const redistributedMachiningCost = Number(body.laborAllocation.actualMachiningLabor || 0)
       + Number(body.laborAllocation.packagingSupportCost || 0)
       + Number(body.laborAllocation.sampleCost || 0)
       + Number(body.laborAllocation.otherCost || 0)
@@ -1151,22 +1237,50 @@ await integrationTest('后端接口', '生产成本只返回两组生产入库�
     assert(near(body.packagingAllocation.coverageRate, 1), '包装组正常生产工时未与薪资工时完整勾稽')
     assert(near(
       body.packagingAllocation.normalProductionCost,
-      body.finishedGoods.packagingLabor - body.laborAllocation.packagingSupportCost
-    ), '包装组正常生产成本应等于包装薪资基础额，且不得重复加入包装人工')
+      body.packagingAllocation.actualPackagingLabor - body.laborAllocation.packagingSupportCost
+    ), '包装组正常生产成本应等于实际包装薪资基础额，且不得进入成品标准人工')
   }
   if (!body.laborAllocation.applied)
-    assert(near(body.semiFinished.machiningLabor, 222308.41), `2026-06 未分摊回退口径的机加人工错误：${body.semiFinished.machiningLabor}`)
+    assert(near(body.laborAllocation.actualMachiningLabor, 222308.41), `2026-06 未分摊回退口径的实际机加人工错误：${body.laborAllocation.actualMachiningLabor}`)
   assert(body.finishedGoods.priceMatchRate === 1 && body.finishedGoods.priceUnmatchedQty === 0, '2026-06 成品价格历史应全部匹配')
   assert(body.finishedGoods.priceSource === 'dim_product_price' && body.finishedGoods.priceScope?.includes('按入库日期'), '生产入库产值没有明确使用价格历史及入库日期')
+  assert(body.finishedGoods.costSource === 'fact_standard_cost'
+    && body.finishedGoods.costScope?.includes('SKU2匹配')
+    && body.finishedGoods.costScope?.includes('机加人工+包装人工'),
+  '成品生产入库成本没有披露标准成本来源、关联键或人工公式')
+  assert(near(Number(body.finishedGoods.costMatchedQty) + Number(body.finishedGoods.costUnmatchedQty), body.finishedGoods.receiptQty),
+    '成品标准成本匹配与未匹配数量不等于生产入库数量')
+  assert(near(body.finishedGoods.costMatchRate, body.finishedGoods.costMatchedQty / body.finishedGoods.receiptQty, 0.000001),
+    '成品标准成本匹配率计算错误')
+  assert(body.semiFinished.costSource === 'fact_semi_finished_cost'
+    && body.semiFinished.costScope?.includes('产品品号=元件品号')
+    && body.semiFinished.costScope?.includes('直接材料取材料成本')
+    && body.semiFinished.costScope?.includes('机加人工取人工成本')
+    && body.semiFinished.markupRate === 1.2,
+  '半成品生产入库产值没有披露标准成本来源、关联键或1.2系数')
+  assert(near(Number(body.semiFinished.costMatchedQty) + Number(body.semiFinished.costUnmatchedQty), body.semiFinished.receiptQty),
+    '半成品标准成本匹配与未匹配数量不等于生产入库数量')
+  assert(near(body.semiFinished.costMatchRate, body.semiFinished.costMatchedQty / body.semiFinished.receiptQty, 0.000001),
+    '半成品标准成本匹配率计算错误')
   assert(body.finishedGoods.outputValue > 0, '按价格历史计算的 2026-06 成品入库产值为空')
   assert(Array.isArray(body.trend) && body.trend.length === 1 && body.trend[0].ym === '2026-06', '生产入库月度趋势口径错误')
   assert(near(body.finishedGoods.outputValue, body.trend[0].finishedOutputValue), '成品汇总产值不等于月度趋势')
-  assert(near(body.finishedGoods.packagingLabor, body.trend[0].finishedPackagingLabor), '成品包装人工汇总不等于月度趋势')
+  assert(near(body.finishedGoods.directMaterial, body.trend[0].finishedDirectMaterial), '成品标准直接材料汇总不等于月度趋势')
+  assert(near(body.finishedGoods.outsourcing, body.trend[0].finishedOutsourcing), '成品标准委外加工汇总不等于月度趋势')
+  assert(near(body.finishedGoods.standardLabor, body.trend[0].finishedStandardLabor), '成品标准人工汇总不等于月度趋势')
   assert(near(body.semiFinished.outputValue, body.trend[0].semiOutputValue), '半成品汇总产值不等于月度趋势')
+  assert(near(body.semiFinished.directMaterial, body.trend[0].semiDirectMaterial), '半成品标准直接材料汇总不等于月度趋势')
   assert(near(body.semiFinished.machiningLabor, body.trend[0].semiMachiningLabor), '半成品机加人工汇总不等于月度趋势')
   assert(body.calculation?.includes('只取生产入库列') && body.calculation?.includes('委外进货不计入'), '缺少生产入库数量口径')
   assert(body.calculation?.includes('成品销售价格历史') && body.calculation?.includes('公司=全部/all'), '缺少生产入库价格历史匹配口径')
-  assert(body.calculation?.includes('人工工时分摊') && body.calculation?.includes('包装支援') && body.calculation?.includes('旧口径'), '缺少人工分摊及历史回退口径')
+  assert(body.calculation?.includes('半成品标准成本合计×1.2')
+    && body.calculation?.includes('半成品直接材料=生产入库数量×同一有效标准成本的材料成本')
+    && body.calculation?.includes('半成品机加人工=生产入库数量×同一有效标准成本的人工成本')
+    && body.calculation?.includes('成本分项不乘1.2')
+    && body.calculation?.includes('产品品号匹配元件品号')
+    && body.calculation?.includes('成本歧义'),
+  '缺少半成品标准成本乘1.2、有效版本或成本歧义口径')
+  assert(body.calculation?.includes('人工工时分摊') && body.calculation?.includes('包装支援') && body.calculation?.includes('整池回退'), '缺少人工分摊及历史回退口径')
   assert(body.efficiency?.standardHours > 0, '缺少半成品入库折算的标准应耗工时')
   assert(near(body.efficiency.standardHours, body.efficiency.trend.reduce((sum, row) => sum + Number(row.standardHours || 0), 0)),
     `标准应耗工时汇总与月度明细不一致：${body.efficiency.standardHours}`)
@@ -1353,8 +1467,8 @@ await integrationTest('后端接口', '进销存与库龄标准成本只比较�
     '库龄覆盖不完整时仍返回了完整标准成本总额')
 
   for (const row of body.agingDetails) {
-    if (row.costStatus === '原材料沿用来源成本') {
-      assert(near(row.standardAmt, row.amt) && near(row.difference, 0), `原材料库龄未沿用来源金额：${row.code}`)
+    if (row.costStatus === '原材料沿用来源成本' || row.costStatus === '其他类别沿用来源成本') {
+      assert(near(row.standardAmt, row.amt) && near(row.difference, 0), `来源成本库龄未沿用来源金额：${row.code}`)
     } else if (row.costStatus === '已匹配') {
       assert(row.standardUnitCost != null && near(row.standardAmt, Number(row.qty || 0) * Number(row.standardUnitCost)),
         `库龄标准成本未按数量×单位成本计算：${row.code}`)
@@ -1410,6 +1524,8 @@ await integrationTest('后端接口', '管理员可执行数据质量检查', as
   for (const code of ['outsourcing_pricing_method_invalid', 'outsourcing_price_version_missing', 'outsourcing_weight_key_missing', 'outsourcing_weight_nonpositive'])
     assert(body.rules?.some(item => item.code === code), `缺少委外计价质量规则 ${code}`)
   for (const code of [
+    'item_master_category_unknown',
+    'aging_item_master_missing',
     'inventory_mapping_finished_cost_missing',
     'inventory_mapping_semi_cost_missing',
     'inventory_mapping_product_sku2_missing',
@@ -1434,6 +1550,41 @@ await integrationTest('后端接口', '明细查询可导出完整 CSV', async (
   assert(response.headers.get('content-type')?.includes('text/csv'), '明细导出类型不是 CSV')
   assert(response.headers.get('content-disposition')?.includes('dim_company_'), '明细导出缺少下载文件名')
   assert(text.split(/\r?\n/, 1)[0].includes('公司'), '明细导出缺少 CSV 表头')
+})
+
+await test('数据导入', '新版 5 列成品 SKU 不会误入旧版价格尾列解析', async () => {
+  const backendSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  assert(backendSource.includes('var isCurrentHeader = actualHeader.SequenceEqual')
+    && backendSource.includes('ParseLooseCurrentDimProductRecords')
+    && backendSource.includes('新版 5 列成品 SKU CSV')
+    && backendSource.includes('ParseLooseLegacyDimProductRecords'),
+  '成品 SKU 导入没有先按 5/7 列表头锁定解析模式')
+})
+
+await integrationTest('数据导入', '新版 5 列成品 SKU 可修复逗号、裸英寸引号和多行字段', async () => {
+  const csv = [
+    'SKU,SKU2,品号,中文名,产品类别',
+    'WPS-NEW-BARE,WPS-NEW-BARE,3TEST10001,Ford 2" 拖车钩,测试类别',
+    'WPS-NEW-COMMA,WPS-NEW-COMMA,3TEST10002,"Chevy, GMC 2"" 拖车钩",测试类别',
+    'WPS-NEW-NO-CODE,WPS-NEW-NO-CODE,,历史成品暂无品号,测试类别',
+    'WPS-NEW-MULTILINE,WPS-NEW-MULTILINE,3TEST10003,"第一行商品名',
+    '',
+    'second line",测试类别',
+    'WPS-NEW-CATEGORY,WPS-NEW-CATEGORY,3TEST10004,胎压监测传感器,"',
+    '胎压传感器"'
+  ].join('\r\n')
+  const form = new FormData()
+  form.append('table', 'dim_product')
+  form.append('mode', 'append')
+  form.append('confirm', 'false')
+  form.append('file', new Blob([csv], { type: 'text/csv;charset=gb18030' }), 'dim_product-new-5-column-wps.csv')
+  const validation = await request('/detail/import', { method: 'POST', body: form })
+  assert(validation.response.ok,
+    `新版 5 列成品 SKU CSV 校验失败 HTTP ${validation.response.status}: ${validation.body?.message || ''}`)
+  assert(validation.body.requiresConfirmation && validation.body.importedRows === 5,
+    `新版 5 列成品 SKU CSV 模拟导入行数不正确：${validation.body?.importedRows}`)
+  assert(validation.body.csvNormalized === true && !validation.body.message?.includes('价格尾列'),
+    '新版 5 列成品 SKU 被误判为旧版价格尾列异常')
 })
 
 await integrationTest('数据导入', '成品 SKU 自动规范化 WPS 未转义的逗号和双引号', async () => {
@@ -1579,11 +1730,27 @@ await integrationTest('数据导入', '销售收入按真实收入、成交单�
   ].map(row => row.map(csvCell).join(',')).join('\r\n')
   const semiCostOverlapForm = new FormData()
   semiCostOverlapForm.append('table', 'fact_semi_finished_cost')
-  semiCostOverlapForm.append('mode', 'append')
+  semiCostOverlapForm.append('mode', 'replace')
   semiCostOverlapForm.append('confirm', 'false')
   semiCostOverlapForm.append('file', new Blob([semiCostOverlapCsv], { type: 'text/csv;charset=utf-8' }), 'fact_semi_finished_cost-overlap.csv')
   const semiCostOverlap = await request('/detail/import', { method: 'POST', body: semiCostOverlapForm })
   assert(semiCostOverlap.response.status === 400 && semiCostOverlap.body?.message?.includes('半成品成本期间重叠'), '重叠的半成品成本版本未被导入预检拦截')
+
+  const semiCostImbalanceCsv = [
+    ['产品', '阶次', '元件品号', '品名', '材料成本', '人工成本', '委外成本', '制造费用', '管理费用', '合计', '总工时(h)', '生效日期', '失效日期'],
+    ['AUTO-SEMI-BALANCE', '.1', 'AUTO-SEMI-IMBALANCE', '合计错误测试件', 1, 2, 3, 4, 5, 14, 0.25, '2099-01-01', '']
+  ].map(row => row.map(csvCell).join(',')).join('\r\n')
+  const semiCostImbalanceForm = new FormData()
+  semiCostImbalanceForm.append('table', 'fact_semi_finished_cost')
+  semiCostImbalanceForm.append('mode', 'replace')
+  semiCostImbalanceForm.append('confirm', 'false')
+  semiCostImbalanceForm.append('file', new Blob([semiCostImbalanceCsv], { type: 'text/csv;charset=utf-8' }), 'fact_semi_finished_cost-imbalance.csv')
+  const semiCostImbalance = await request('/detail/import', { method: 'POST', body: semiCostImbalanceForm })
+  assert(semiCostImbalance.response.status === 400
+    && semiCostImbalance.body?.message?.includes('半成品成本校验失败')
+    && semiCostImbalance.body?.message?.includes('五项成本合计 15.0000')
+    && semiCostImbalance.body?.message?.includes('差额 -1.0000'),
+  '半成品成本合计不等于五项分项时未被导入预检拦截，或错误提示不完整')
 })
 
 await test('前端关键流程', '半成品成本支持生效与失效日期版本', async () => {
@@ -1595,7 +1762,12 @@ await test('前端关键流程', '半成品成本支持生效与失效日期版�
     && migrationSource.includes('"失效日期" date'), '半成品成本迁移缺少有效期字段或历史默认值')
   assert(backendSource.includes('半成品成本BOM历史导入模板.csv')
     && backendSource.includes('"fact_semi_finished_cost" => new HashSet<string>(["生效日期", "失效日期"]')
-    && backendSource.includes('半成品成本期间重叠'), '半成品成本模板、旧版兼容或期间重叠校验不完整')
+    && backendSource.includes('半成品成本期间重叠')
+    && backendSource.includes('半成品成本校验失败')
+    && backendSource.includes('五项成本合计')
+    && backendSource.includes('GREATEST(0.02,ABS(COALESCE(""合计"",0))*0.001)')
+    && detailSource.includes('合计＝材料成本＋人工成本＋委外成本＋制造费用＋管理费用'),
+  '半成品成本模板、旧版兼容、期间重叠或合计勾稽校验不完整')
   assert(backendSource.includes('c.""生效日期""<=@businessDate')
     && backendSource.includes('c.""生效日期""<=@agingBusinessDate')
     && backendSource.includes('c.""生效日期""<=o.receipt_date'), '库存、库龄或委外报废未按业务日期匹配半成品成本')
@@ -1622,7 +1794,7 @@ await integrationTest('数据导入', '工时数据源表头允许附带小时�
   for (const item of cases) {
     const form = new FormData()
     form.append('table', item.table)
-    form.append('mode', 'append')
+    form.append('mode', item.table === 'fact_semi_finished_cost' ? 'replace' : 'append')
     form.append('confirm', 'false')
     form.append('file', new Blob([item.csv], { type: 'text/csv;charset=gb18030' }), `${item.table}-unit-header.csv`)
     const validation = await request('/detail/import', { method: 'POST', body: form })
@@ -1877,6 +2049,163 @@ await integrationTest('数据导入', '库龄模板支持首列日期并按表�
 
   const after = await request('/detail/preview?table=fact_inventory_aging&page=1&pageSize=20')
   assert(after.body.total === before.body.total, '仅校验操作不应修改库龄表行数')
+})
+
+await integrationTest('数据导入', '品号信息与无仓库库龄模板按品号类别衔接', async () => {
+  const itemTemplate = await request('/detail/import-template?table=dim_item_master')
+  assert(itemTemplate.response.ok, `品号信息模板下载失败 HTTP ${itemTemplate.response.status}`)
+  const itemHeader = itemTemplate.text.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0]
+  assert(itemHeader === '品号,品名,工时底数,规格,固定前置天数,主要仓库,品号类别编码,品号属性',
+    `品号信息模板字段不正确：${itemHeader}`)
+
+  const testItem = `AUTO-ITEM-${Date.now()}`
+  const itemCsv = [
+    ['品号', '品名', '工时底数', '规格', '固定前置天数', '主要仓库', '会计', '品号属性'],
+    [testItem, '自动化品号旧名称', 0, 'TEST', 0, 'D201', 'S201', 'M'],
+    [testItem, '自动化品号', 0, 'TEST', 0, 'D201', 'S201', 'M']
+  ].map(row => row.map(csvCell).join(',')).join('\r\n')
+  const itemForm = new FormData()
+  itemForm.append('table', 'dim_item_master')
+  itemForm.append('mode', 'append')
+  itemForm.append('confirm', 'false')
+  itemForm.append('file', new Blob([itemCsv], { type: 'text/csv;charset=utf-8' }), '品号信息.csv')
+  const itemValidation = await request('/detail/import', { method: 'POST', body: itemForm })
+  assert(itemValidation.response.ok,
+    `品号信息原始“会计”字段兼容失败 HTTP ${itemValidation.response.status}: ${itemValidation.body?.message || ''}`)
+  assert(itemValidation.body.requiresConfirmation && itemValidation.body.importedRows === 1,
+    '品号信息同类别重复品号没有合并为文件中最后一条')
+
+  const blankNameItem = `AUTO-ITEM-BLANK-${Date.now()}`
+  const blankNameCsv = [
+    ['品号', '品名', '工时底数', '规格', '固定前置天数', '主要仓库', '品号类别编码', '品号属性'],
+    [blankNameItem, '', 0, 'TEST', 0, 'D201', '20', 'M']
+  ].map(row => row.map(csvCell).join(',')).join('\r\n')
+  const blankNameForm = new FormData()
+  blankNameForm.append('table', 'dim_item_master')
+  blankNameForm.append('mode', 'append')
+  blankNameForm.append('confirm', 'false')
+  blankNameForm.append('file', new Blob([blankNameCsv], { type: 'text/csv;charset=utf-8' }), '品号信息-空品名.csv')
+  const blankNameValidation = await request('/detail/import', { method: 'POST', body: blankNameForm })
+  assert(blankNameValidation.response.ok,
+    `品号信息空品名兼容失败 HTTP ${blankNameValidation.response.status}: ${blankNameValidation.body?.message || ''}`)
+  assert(blankNameValidation.body.requiresConfirmation && blankNameValidation.body.importedRows === 1,
+    '品号信息空品名没有按品号回填并进入校验')
+
+  const agingTemplate = await request('/detail/import-template?table=fact_inventory_aging')
+  assert(agingTemplate.response.ok, `无仓库库龄模板下载失败 HTTP ${agingTemplate.response.status}`)
+  const agingHeader = agingTemplate.text.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0]
+  assert(agingHeader.startsWith('日期,品号,品名,规格,单位,小单位,包装单位'),
+    '无仓库库龄模板没有以日期和物料字段开头')
+  assert(!agingHeader.includes('仓库'), '无仓库库龄模板不应包含仓库字段')
+
+  const itemMasterState = await request('/detail/preview?table=dim_item_master&page=1&pageSize=1')
+  assert(itemMasterState.response.ok, '无法读取品号信息当前行数')
+  const before = await request('/detail/preview?table=fact_inventory_aging&page=1&pageSize=20')
+  const columns = before.body.columns.map(column => column.name)
+  const importColumns = columns.filter(column => !['仓库', '仓库名称'].includes(column))
+  const source = before.body.rows[0]
+  const agingCsv = [
+    importColumns,
+    importColumns.map(column => column === '日期' ? '2099-08-31' : source[column])
+  ].map(row => row.map(csvCell).join(',')).join('\r\n')
+  const agingForm = new FormData()
+  agingForm.append('table', 'fact_inventory_aging')
+  agingForm.append('mode', 'append')
+  agingForm.append('confirm', 'false')
+  agingForm.append('file', new Blob([agingCsv], { type: 'text/csv;charset=utf-8' }), '存货库龄无仓库.csv')
+  const agingValidation = await request('/detail/import', { method: 'POST', body: agingForm })
+  if (itemMasterState.body.total === 0) {
+    assert(agingValidation.response.status === 409 && agingValidation.body.code === 'ITEM_MASTER_REQUIRED',
+      `品号信息为空时无仓库库龄应被拦截，实际 HTTP ${agingValidation.response.status}: ${agingValidation.body?.message || ''}`)
+  } else {
+    assert(agingValidation.response.ok,
+      `已有品号信息时无仓库库龄模板校验失败 HTTP ${agingValidation.response.status}: ${agingValidation.body?.message || ''}`)
+    assert(agingValidation.body.omittedColumns?.includes('仓库')
+      && agingValidation.body.omittedColumns?.includes('仓库名称'),
+    '无仓库库龄模板没有正确报告省略的仓库字段')
+  }
+
+  const after = await request('/detail/preview?table=fact_inventory_aging&page=1&pageSize=20')
+  assert(after.body.total === before.body.total, '无仓库库龄模拟导入不应修改正式表')
+})
+
+await test('库存分类口径', '库龄优先按品号信息分类并兼容旧仓库数据', async () => {
+  const backendSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  const detailSource = readFileSync(new URL('../frontend/src/views/DetailQuery.vue', import.meta.url), 'utf8')
+  assert(backendSource.includes('LEFT JOIN dim_item_master i ON i.""品号""=btrim(a.""品号"")')
+    && backendSource.includes('COALESCE(i.""存货分类""'),
+  '库龄查询没有优先使用品号信息的存货分类')
+  assert(backendSource.includes('"会计" or "品号类别" or "品号类别编号" => "品号类别编码"')
+    && backendSource.includes('"S101" => ("三井原材料", "原材料")')
+    && backendSource.includes('"S201" => ("三井半成品", "半成品")')
+    && backendSource.includes('"S301" => ("三井成品", "成品")'),
+  'ERP 品号类别编码映射或“会计”来源列兼容不完整')
+  assert(detailSource.includes("selectedTable.value === 'dim_item_master'")
+    && detailSource.includes("selectedTable.value === 'fact_inventory_aging'"),
+  '明细查询未开放品号信息或无仓库库龄模板')
+  assert(backendSource.includes('code = "ITEM_MASTER_REQUIRED"')
+    && backendSource.includes('LOCK TABLE dim_item_master IN ACCESS SHARE MODE')
+    && backendSource.includes('无仓库库龄必须先导入品号信息')
+    && backendSource.includes('GetWarehouseFreeAgingItemMasterGapAsync')
+    && backendSource.includes('未在品号信息中找到'),
+  '后端没有在预检和最终写入阶段硬性校验无仓库库龄的品号信息前置条件')
+})
+
+await test('登录安全', '登录接口具备 IP 限频和账号临时锁定', async () => {
+  const securitySource = readFileSync(new URL('../backend/SecurityGuard.cs', import.meta.url), 'utf8')
+  const backendSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  assert(securitySource.includes('GetSlidingWindowLimiter("login-ip:" + loginNetwork')
+    && securitySource.includes('LOGIN_RATE_LIMITED'),
+  '登录接口没有配置基于真实客户端 IP 的滑动窗口限频')
+  assert(backendSource.includes('ACCOUNT_TEMPORARILY_LOCKED')
+    && backendSource.includes('INSERT INTO app_login_security')
+    && backendSource.includes('DELETE FROM app_login_security WHERE user_id=@userId'),
+  '登录接口没有持久化失败计数、临时锁定或成功后清零')
+  assert(backendSource.includes('app.UseForwardedHeaders()')
+    && backendSource.includes('options.KnownProxies.Add(IPAddress.Loopback)'),
+  '反向代理后的真实客户端 IP 没有受信任代理边界保护')
+})
+
+await test('AI研报', '生成页可截图并按用户明确指令连续修改当前页', async () => {
+  const slideDeckSource = readFileSync(new URL('../frontend/src/views/SlideDeck.vue', import.meta.url), 'utf8')
+  const aiSource = readFileSync(new URL('../frontend/src/views/Ai.vue', import.meta.url), 'utf8')
+  const apiSource = readFileSync(new URL('../frontend/src/api.js', import.meta.url), 'utf8')
+  const backendSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
+  const completenessSource = readFileSync(new URL('../backend/DesignDeckCompleteness.cs', import.meta.url), 'utf8')
+
+  assert(slideDeckSource.includes('截图问 AI 改本页')
+    && slideDeckSource.includes('captureSlideImages([node])')
+    && slideDeckSource.includes('@paste="onRepairPaste"')
+    && slideDeckSource.includes('image/png,image/jpeg,image/webp')
+    && slideDeckSource.includes("const repairInstruction = ref('')")
+    && slideDeckSource.includes('请先告诉 AI 这一页具体应该怎么调整')
+    && slideDeckSource.includes('instructionHistory')
+    && slideDeckSource.includes('AI 不会自行决定修改内容')
+    && slideDeckSource.includes("emit('repair-slide'"),
+  '研报生成页缺少截图、明确指令、连续修改记录或修复事件')
+  assert(aiSource.includes('refine: true')
+    && aiSource.includes('screenshotDataUrl')
+    && aiSource.includes('repairHistory:')
+    && aiSource.includes('explicitInstruction')
+    && aiSource.includes('pages[index] = repairedPages[0]')
+    && aiSource.includes("deckHtml.value = pages.join('\\n')"),
+  '截图修复没有只替换选中页，或未将图片传给设计模型')
+  assert(apiSource.includes("await resp.json())?.message")
+    && backendSource.includes('TryParseDesignScreenshot')
+    && backendSource.includes('image/(?:png|jpeg|webp)')
+    && backendSource.includes('bytes.Length > 8 * 1024 * 1024')
+    && backendSource.includes('用户本轮明确修改要求')
+    && backendSource.includes('RepairHistory')
+    && backendSource.includes('AI 不会自行决定修改内容')
+    && backendSource.includes('["type"] = "image_url"')
+    && backendSource.includes('new Microsoft.Extensions.AI.DataContent(imageDataUrl'),
+  '图片类型/大小校验、OpenAI 或 Anthropic 多模态输入链路不完整')
+  assert(backendSource.includes('expectedSectionCount: 1')
+    && backendSource.includes('sourceHtml: d.CurrentHtml')
+    && completenessSource.includes('丢失原页数字')
+    && completenessSource.includes('新增或改写数字')
+    && completenessSource.includes('丢失来源编号'),
+  '单页修复缺少页数、数字或 data-source-ids 完整性防护')
 })
 
 await integrationTest('后端接口', '管理员可读取运行监控', async () => {

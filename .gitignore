@@ -8,6 +8,8 @@ frontend/.vite/
 # .NET build output
 backend/bin/
 backend/obj/
+backend/tools/**/bin/
+backend/tools/**/obj/
 backend/logs/
 backend/backups/
 backend/import-backups/

@@ -145,6 +145,10 @@ const deckSourceIdentity = ref('')
 const deckController = ref(null)
 const deckStopping = ref(false)
 const deckStopped = ref(false)
+const deckRepairBusy = ref(false)
+const deckRepairError = ref('')
+const deckRepairStatus = ref('')
+let deckRepairController = null
 watch(deckMode, value => localStorage.setItem('ai_deck_mode', value))
 
 function markDeckStopped() {
@@ -181,7 +185,7 @@ function closeDeck() {
 
 async function design(forceRestart = false, retryBatches = null) {
   const m = canvasMsg.value
-  if (!m || !m.text) return
+  if (!m || !m.text || deckRepairBusy.value) return
   if (deckBusy.value && !forceRestart && !(Array.isArray(retryBatches) && retryBatches.length)) {
     deckOpen.value = true
     return
@@ -207,6 +211,8 @@ async function design(forceRestart = false, retryBatches = null) {
   deckModel.value = ''
   deckComplete.value = false
   deckReview.value = []
+  deckRepairError.value = ''
+  deckRepairStatus.value = ''
   if (!isRetry) deckFallbackBatches.value = []
   deckProgress.value = isRetry ? '正在用设计模型重做固定模板页' : '正在拆分原始分析并建立完整性计划'
   deckTitle.value = m.question || 'AI 分析结论'
@@ -292,6 +298,63 @@ async function retryFallback() {
   if (!confirm(`将用设计模型重做 ${batches.length} 页固定模板补齐页，会消耗设计 Token。继续？`)) return
   await design(false, batches)
 }
+async function repairDeckSlide({ slideIndex, screenshotDataUrl, instruction, instructionHistory }) {
+  const m = canvasMsg.value
+  const pages = splitSlideHtml(deckHtml.value)
+  const index = Number(slideIndex)
+  if (!m?.text || deckBusy.value || deckRepairBusy.value || !Number.isInteger(index) || !pages[index]) return
+  const explicitInstruction = String(instruction || '').trim()
+  if (!explicitInstruction) {
+    deckRepairError.value = '请先告诉 AI 这一页具体应该怎么调整。'
+    return
+  }
+
+  deckRepairController?.abort()
+  deckRepairController = new AbortController()
+  deckRepairBusy.value = true
+  deckRepairError.value = ''
+  deckRepairStatus.value = ''
+  deckProgress.value = `AI 正在按你的要求修改第 ${index + 1} 页`
+  let replacement = ''
+  let completed = false
+  try {
+    await aiDesign({
+      question: m.question || '',
+      analysis: m.text,
+      refine: true,
+      instruction: explicitInstruction,
+      repairHistory: Array.isArray(instructionHistory) ? instructionHistory.slice(-6) : [],
+      currentHtml: pages[index],
+      screenshotDataUrl,
+      slideIndex: index + 1,
+      mode: 'creative'
+    }, {
+      onMeta: meta => { deckModel.value = meta.model || deckModel.value },
+      onProgress: progress => { deckProgress.value = progress.message || deckProgress.value },
+      onDelta: html => { replacement += html },
+      onError: message => { deckRepairError.value = message },
+      onDone: result => { completed = result.complete === true && result.mode === 'refine' }
+    }, { signal: deckRepairController.signal })
+
+    if (!completed || deckRepairError.value) return
+    const repairedPages = splitSlideHtml(replacement)
+    if (repairedPages.length !== 1) throw new Error(`AI 应返回 1 页，实际返回 ${repairedPages.length} 页`)
+    pages[index] = repairedPages[0]
+    deckHtml.value = pages.join('\n')
+    deckComplete.value = true
+    deckRepairStatus.value = `第 ${index + 1} 页已按你的要求修改，其他 ${Math.max(0, pages.length - 1)} 页未改动。`
+    deckProgress.value = `按指令修改完成：第 ${index + 1} / ${pages.length} 页`
+  } catch (error) {
+    if (deckRepairController?.signal.aborted || error?.name === 'AbortError') {
+      deckRepairError.value = '已取消当前页截图修复。'
+    } else {
+      deckRepairError.value = '截图修复失败：' + (error?.message || error)
+    }
+  } finally {
+    deckRepairBusy.value = false
+    deckRepairController = null
+  }
+}
 async function saveDeck(html) {
   if (!deckComplete.value || deckErr.value) {
     alert('报告尚未通过完整性校验，不能保存。请重新设计。')
@@ -336,6 +399,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   streamController?.abort()
   deckController.value?.abort()
+  deckRepairController?.abort()
   window.removeEventListener('finance-ai-conversations-changed', syncExternalConversation)
 })
 watch(() => [props.period, props.company], loadInsights)
@@ -474,9 +538,10 @@ watch(() => [props.period, props.company], loadInsights)
     <SlideDeck v-if="deckOpen" :html="deckHtml" :busy="deckBusy" :stopping="deckStopping" :stopped="deckStopped"
       :complete="deckComplete" :progress="deckProgress"
       :model="deckModel" :title="deckTitle" :error="deckErr" :mode="deckMode" :review="deckReview"
-      :fallback-batches="deckFallbackBatches"
+      :fallback-batches="deckFallbackBatches" :repair-busy="deckRepairBusy" :repair-error="deckRepairError"
+      :repair-status="deckRepairStatus"
       @close="closeDeck" @save="saveDeck" @regenerate="design(false)" @restart="restartDesign"
-      @retry-fallback="retryFallback" @stop="stopDesign" />
+      @retry-fallback="retryFallback" @stop="stopDesign" @repair-slide="repairDeckSlide" />
   </div>
 </template>
 

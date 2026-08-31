@@ -10,6 +10,7 @@ import {
   moneyScale,
   moneyUnit
 } from '../api'
+import { escapeHtml } from '../html'
 import { themeColors } from '../themeColors'
 
 const props = defineProps({
@@ -93,11 +94,6 @@ function varianceClass(value) {
 function safeFilePart(value, fallback) {
   const text = !value || value === 'all' ? fallback : String(value)
   return text.replace(/[\\/:*?"<>|]+/g, '_')
-}
-function escapeHtml(value) {
-  return String(value ?? '').replace(/[&<>"']/g, (char) => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-  })[char])
 }
 function resetPage() {
   page.value = 1

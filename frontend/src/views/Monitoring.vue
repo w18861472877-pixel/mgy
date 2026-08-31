@@ -99,7 +99,7 @@ onBeforeUnmount(() => clearInterval(timer))
       </div>
 
       <div class="monitor-kpis">
-        <div><span>窗口请求</span><b>{{ fmtNum(requestSummary.windowRequests) }}</b><small>累计 {{ fmtNum(requestSummary.totalRequests) }}</small></div>
+        <div><span>窗口请求</span><b>{{ fmtNum(requestSummary.windowRequests) }}</b><small>常规 {{ fmtNum(requestSummary.latencyRequests) }} · 长任务 {{ fmtNum(requestSummary.expectedLongRunningRequests) }} · 累计 {{ fmtNum(requestSummary.totalRequests) }}</small></div>
         <div><span>平均耗时</span><b>{{ formatDuration(requestSummary.avgMs) }}</b><small>P50 {{ formatDuration(requestSummary.p50Ms) }}</small></div>
         <div :class="requestSummary.p95Ms > requestSummary.slowRequestThresholdMs ? 'warn' : ''"><span>P95 耗时</span><b>{{ formatDuration(requestSummary.p95Ms) }}</b><small>P99 {{ formatDuration(requestSummary.p99Ms) }}</small></div>
         <div :class="requestSummary.errorRate > 0 ? 'bad' : ''"><span>错误率</span><b>{{ fmtPct(requestSummary.errorRate) }}</b><small>累计 {{ requestSummary.totalErrors }} 次</small></div>
@@ -112,7 +112,7 @@ onBeforeUnmount(() => clearInterval(timer))
       <div class="row c2">
         <div class="card monitor-endpoints-card">
           <h3>接口性能排行</h3>
-          <div class="hint">按最近内存窗口中的最大耗时排序，监控接口自身不参与统计</div>
+          <div class="hint">按最近内存窗口中的最大耗时排序，监控接口和预期长任务不参与常规耗时统计</div>
           <div class="monitor-table-wrap">
             <table>
               <thead><tr><th>接口</th><th>次数</th><th>平均</th><th>最大</th><th>错误</th><th>状态</th></tr></thead>
@@ -153,6 +153,7 @@ onBeforeUnmount(() => clearInterval(timer))
       <div class="card monitor-events-card">
         <div class="monitor-tabs">
           <button :class="{ active: activeTab === 'slowRequests' }" @click="activeTab = 'slowRequests'">慢接口 {{ data.requests.slowRequests.length }}</button>
+          <button :class="{ active: activeTab === 'longRunningRequests' }" @click="activeTab = 'longRunningRequests'">长任务 {{ data.requests.longRunningRequests?.length || 0 }}</button>
           <button :class="{ active: activeTab === 'slowSql' }" @click="activeTab = 'slowSql'">慢 SQL {{ data.requests.slowSql.length }}</button>
           <button :class="{ active: activeTab === 'errors' }" @click="activeTab = 'errors'">异常 {{ data.requests.errors.length }}</button>
           <button :class="{ active: activeTab === 'recentRequests' }" @click="activeTab = 'recentRequests'">最近请求</button>
@@ -174,10 +175,10 @@ onBeforeUnmount(() => clearInterval(timer))
         <div v-else class="monitor-table-wrap">
           <table>
             <thead><tr><th>时间</th><th>请求编号</th><th>接口</th><th>用户</th><th>状态</th><th>耗时</th></tr></thead>
-            <tbody><tr v-for="(row, index) in tabRows" :key="`${row.requestId}-${index}`"><td>{{ formatTime(row.timestamp) }}</td><td><code>{{ row.requestId }}</code></td><td><code>{{ row.method }} {{ row.path }}</code></td><td>{{ row.user || '匿名' }}</td><td><span class="status-code" :class="row.status >= 500 ? 'bad' : row.status >= 400 ? 'warn' : 'good'">{{ row.status }}</span></td><td :class="row.durationMs >= requestSummary.slowRequestThresholdMs ? 'warn-text' : ''">{{ formatDuration(row.durationMs) }}</td></tr></tbody>
+            <tbody><tr v-for="(row, index) in tabRows" :key="`${row.requestId}-${index}`"><td>{{ formatTime(row.timestamp) }}</td><td><code>{{ row.requestId }}</code></td><td><code>{{ row.method }} {{ row.path }}</code></td><td>{{ row.user || '匿名' }}</td><td><span class="status-code" :class="row.status >= 500 ? 'bad' : row.status >= 400 ? 'warn' : 'good'">{{ row.status }}</span></td><td :class="activeTab !== 'longRunningRequests' && row.durationMs >= requestSummary.slowRequestThresholdMs ? 'warn-text' : ''">{{ formatDuration(row.durationMs) }}</td></tr></tbody>
           </table>
         </div>
-        <div v-if="!tabRows.length" class="monitor-empty">当前没有{{ activeTab === 'slowSql' ? '慢 SQL' : activeTab === 'errors' ? '异常' : activeTab === 'slowRequests' ? '慢接口' : '请求记录' }}</div>
+        <div v-if="!tabRows.length" class="monitor-empty">当前没有{{ activeTab === 'slowSql' ? '慢 SQL' : activeTab === 'errors' ? '异常' : activeTab === 'slowRequests' ? '慢接口' : activeTab === 'longRunningRequests' ? '长任务' : '请求记录' }}</div>
       </div>
     </template>
   </div>

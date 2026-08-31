@@ -144,10 +144,10 @@ function render() {
 
   costChart = costChart || echarts.init(costEl.value)
   const series = [
-    ['直接材料', themeTokens.materialBar, [finished.value.directMaterial, semi.value.directMaterial]],
-    ['委外加工', themeTokens.outsourceBar, [finished.value.outsourcing, 0]],
-    ['包装人工', themeTokens.packagingBar, [finished.value.packagingLabor, 0]],
-    ['机加人工', themeTokens.semiBar, [0, semi.value.machiningLabor]]
+    ['标准直接材料', themeTokens.materialBar, [finished.value.directMaterial, semi.value.directMaterial]],
+    ['标准委外加工', themeTokens.outsourceBar, [finished.value.outsourcing, 0]],
+    ['标准人工（机加＋包装）', themeTokens.packagingBar, [finished.value.standardLabor, 0]],
+    ['标准机加人工（半成品）', themeTokens.semiBar, [0, semi.value.machiningLabor]]
   ]
   costChart.setOption({
     tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, valueFormatter: value => `${fmtNum(value, props.unit === 'yuan' ? 0 : 2)}${unitLabel()}` },
@@ -293,11 +293,11 @@ function onThemeChange() {
         </div>
         <div class="output-value"><span>生产入库产值（未税销售口径）</span><strong>{{ money(finished.outputValue) }}<small>{{ unitLabel() }}</small></strong></div>
         <div class="cost-metrics three">
-          <div><span><i class="dot material"></i>直接材料</span><b>{{ money(finished.directMaterial) }}<small>{{ unitLabel() }}</small></b><em>占产值 {{ fmtPct(ratio(finished.directMaterial, finished.outputValue)) }}</em></div>
-          <div><span><i class="dot outsourcing"></i>委外加工</span><b>{{ money(finished.outsourcing) }}<small>{{ unitLabel() }}</small></b><em>占产值 {{ fmtPct(ratio(finished.outsourcing, finished.outputValue)) }}</em></div>
-          <div><span><i class="dot packaging"></i>包装人工</span><b>{{ money(finished.packagingLabor) }}<small>{{ unitLabel() }}</small></b><em>占产值 {{ fmtPct(ratio(finished.packagingLabor, finished.outputValue)) }}</em></div>
+          <div><span><i class="dot material"></i>标准直接材料</span><b>{{ money(finished.directMaterial) }}<small>{{ unitLabel() }}</small></b><em>标准材料 × 入库数量</em></div>
+          <div><span><i class="dot outsourcing"></i>标准委外加工</span><b>{{ money(finished.outsourcing) }}<small>{{ unitLabel() }}</small></b><em>标准委外 × 入库数量</em></div>
+          <div><span><i class="dot packaging"></i>标准人工（机加＋包装）</span><b>{{ money(finished.standardLabor) }}<small>{{ unitLabel() }}</small></b><em>两项标准人工 × 入库数量</em></div>
         </div>
-        <div class="match-note" :title="finished.priceScope">价格历史匹配率 {{ fmtPct(finished.priceMatchRate) }}<template v-if="finished.priceUnmatchedQty > 0"> · 未匹配入库数量 {{ fmtNum(finished.priceUnmatchedQty) }}</template></div>
+        <div class="match-note" :class="{ warn: finished.priceUnmatchedQty > 0 || finished.costUnmatchedQty > 0 }" :title="`${finished.priceScope || ''}\n${finished.costScope || ''}`">价格匹配率 {{ fmtPct(finished.priceMatchRate) }}<template v-if="finished.priceUnmatchedQty > 0"> · 价格未匹配 {{ fmtNum(finished.priceUnmatchedQty) }}</template>；标准成本匹配率 {{ fmtPct(finished.costMatchRate) }}<template v-if="finished.costUnmatchedQty > 0"> · 成本未匹配 {{ fmtNum(finished.costUnmatchedQty) }}</template></div>
       </section>
 
       <section class="production-block semi-block">
@@ -305,11 +305,12 @@ function onThemeChange() {
           <div><span class="eyebrow">SEMI-FINISHED GOODS</span><h2>半成品生产入库</h2></div>
           <div class="quantity">入库数量 <strong>{{ fmtNum(semi.receiptQty) }}</strong></div>
         </div>
-        <div class="output-value"><span>生产入库产值</span><strong>{{ money(semi.outputValue) }}<small>{{ unitLabel() }}</small></strong></div>
+        <div class="output-value"><span>生产入库产值（半成品标准成本 × 1.2）</span><strong>{{ money(semi.outputValue) }}<small>{{ unitLabel() }}</small></strong></div>
         <div class="cost-metrics two">
-          <div><span><i class="dot material"></i>直接材料</span><b>{{ money(semi.directMaterial) }}<small>{{ unitLabel() }}</small></b><em>占产值 {{ fmtPct(ratio(semi.directMaterial, semi.outputValue)) }}</em></div>
-          <div><span><i class="dot machining"></i>机加人工</span><b>{{ money(semi.machiningLabor) }}<small>{{ unitLabel() }}</small></b><em>占产值 {{ fmtPct(ratio(semi.machiningLabor, semi.outputValue)) }}</em></div>
+          <div><span><i class="dot material"></i>标准直接材料</span><b>{{ money(semi.directMaterial) }}<small>{{ unitLabel() }}</small></b><em>标准材料成本 × 入库数量</em></div>
+          <div><span><i class="dot machining"></i>标准机加人工</span><b>{{ money(semi.machiningLabor) }}<small>{{ unitLabel() }}</small></b><em>标准人工成本 × 入库数量</em></div>
         </div>
+        <div class="match-note" :class="{ warn: semi.costUnmatchedQty > 0 }" :title="semi.costScope">标准成本匹配率 {{ fmtPct(semi.costMatchRate) }}<template v-if="semi.costUnmatchedQty > 0"> · 未匹配入库数量 {{ fmtNum(semi.costUnmatchedQty) }}</template></div>
       </section>
     </div>
 
@@ -373,7 +374,7 @@ function onThemeChange() {
       <div v-if="allocation.applied" class="allocation-metrics">
         <div><span>实际出勤总工时</span><b>{{ fmtNum(efficiency.attendanceHours, 1) }}<small>小时</small></b></div>
         <div><span>已分摊工时</span><b>{{ fmtNum(allocation.allocatedHours, 1) }}<small>小时</small></b><em>覆盖率 {{ allocation.coverageRate == null ? '--' : fmtPct(allocation.coverageRate) }}</em></div>
-        <div><span>包装支援</span><b>{{ fmtNum(allocation.packagingSupportHours, 1) }}<small>小时</small></b><em>转入包装人工 {{ money(allocation.packagingSupportCost) }}{{ unitLabel() }}</em></div>
+        <div><span>包装支援</span><b>{{ fmtNum(allocation.packagingSupportHours, 1) }}<small>小时</small></b><em>实际人工参考 {{ money(allocation.packagingSupportCost) }}{{ unitLabel() }}</em></div>
         <div><span>打样/试制</span><b>{{ fmtNum(allocation.sampleHours, 1) }}<small>小时</small></b><em>人工 {{ money(allocation.sampleCost) }}{{ unitLabel() }}</em></div>
         <div><span>其他/间接</span><b>{{ fmtNum(allocation.otherHours, 1) }}<small>小时</small></b><em>人工 {{ money(allocation.otherCost) }}{{ unitLabel() }}</em></div>
         <div><span>勾稽差异</span><b :class="Math.abs(Number(allocation.gapHours || 0)) > 1 ? 'negative' : 'positive'">{{ signedHours(allocation.gapHours) }}<small>小时</small></b><em>已分摊－已覆盖月份出勤</em></div>
@@ -388,7 +389,7 @@ function onThemeChange() {
         <div><span>对应包装薪资基础额</span><b>{{ money(packagingAllocation.normalProductionCost) }}<small>{{ unitLabel() }}</small></b></div>
         <div><span>包装工时覆盖率</span><b>{{ packagingAllocation.coverageRate == null ? '--' : fmtPct(packagingAllocation.coverageRate) }}</b></div>
         <div><span>包装勾稽差异</span><b :class="Math.abs(Number(packagingAllocation.gapHours || 0)) > 1 ? 'negative' : 'positive'">{{ signedHours(packagingAllocation.gapHours) }}<small>小时</small></b></div>
-        <em>该成本已经包含在包装人工中，仅展示去向，不重复加总。</em>
+        <em>实际包装人工合计 {{ money(packagingAllocation.actualPackagingLabor) }}{{ unitLabel() }}，仅用于人工分摊与效率参考，不进入成品标准成本卡片。</em>
       </div>
       <div v-if="packagingAllocation.breakdown?.length" class="allocation-breakdown packaging-breakdown">
         <span v-for="item in packagingAllocation.breakdown" :key="`${item.employmentType}-${item.activityCode}`">
@@ -399,7 +400,7 @@ function onThemeChange() {
 
     <div class="row c2 visual-row">
       <div class="card"><h3>生产入库产值对比</h3><div class="hint">成品与半成品 · 单位{{ unitLabel() }}</div><div class="chart production-chart" ref="valueEl"></div></div>
-      <div class="card"><h3>指定成本项构成</h3><div class="hint">仅展示直接材料、委外加工、包装人工、机加人工</div><div class="chart production-chart" ref="costEl"></div></div>
+      <div class="card"><h3>标准成本项构成</h3><div class="hint">成品三项与半成品两项均采用入库日期有效的标准成本</div><div class="chart production-chart" ref="costEl"></div></div>
     </div>
 
     <div v-if="d.trend?.length > 1" class="card trend-card">
@@ -436,7 +437,7 @@ function onThemeChange() {
 .cost-metrics span{display:flex;align-items:center;font-size:12px;color:var(--text-muted);font-weight:700}
 .cost-metrics b{display:block;margin:9px 0 5px;font-size:19px;color:var(--text);white-space:nowrap}
 .cost-metrics em{display:block;font-style:normal;font-size:11px;color:var(--text-faint)}
-.match-note{position:relative;z-index:1;margin-top:10px;text-align:right;font-size:11px;color:var(--text-muted)}
+.match-note{position:relative;z-index:1;margin-top:10px;text-align:right;font-size:11px;color:var(--text-muted)}.match-note.warn{color:var(--state-attention)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px}.material{background:var(--state-info)}.outsourcing{background:var(--state-attention)}.packaging{background:var(--state-info)}.machining{background:var(--state-positive)}
 .efficiency-card{display:grid;grid-template-columns:230px minmax(360px,.9fr) minmax(420px,1.15fr);gap:22px;align-items:stretch;margin-bottom:16px;padding:20px 22px;border:1px solid var(--border-subtle);background:var(--surface-panel);box-shadow:var(--shadow-panel)}
 .efficiency-copy{padding:4px 18px 4px 2px;border-right:1px solid var(--border-subtle)}

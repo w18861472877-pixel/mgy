@@ -2,7 +2,7 @@
 
 > 安全基线（2026-07-28）：已启用 HttpOnly/SameSite 会话 Cookie、CSRF、服务端模块与 `data_scope` 鉴权、AI 会话与报告隔离、分钟级限流、用量审计、专用 AI 只读数据库角色和运行账号最小权限检查。内部部署不设置 AI 每日费用上限，仍受模型供应商账户额度约束。模型 API Key 使用受保护密钥环静态加密；部署到 HTTPS 环境时必须设置 `Security:Cookies:Secure=true`。
 
-汽车外饰件代工厂经营分析系统。当前版本 **v0.9.0**，20 个功能模块已接入真实 PostgreSQL 数据。
+汽车外饰件代工厂经营分析系统。当前版本 **v0.9.13**，20 个功能模块已接入真实 PostgreSQL 数据。
 
 ## 技术栈
 - 前端：Vue 3 + Vite + ECharts（`frontend/`，端口 5173）
@@ -25,7 +25,7 @@ cd frontend && npm install && npm run dev   # http://localhost:5173
 | 经营概览 | KPI + 管理利润表 + 产品线/事业部饼图 | fact_sales, fact_expense, dim_expense_structure |
 | 明细查询 | 业务表检索、预览、整表 CSV 导出及安全 CSV/XLSX 覆盖/追加导入（校验、确认、快照） | 允许访问的业务表 |
 | 现金流量 | 本期正负发生额、本年累计、分类目录和流水明细 | fact_cash_flow |
-| 库存分析 | 存货总额/分类/呆滞 + 三类库龄饼图 + 呆滞TOP | fact_inventory_aging |
+| 库存分析 | 存货总额/分类/呆滞 + 三类库龄饼图 + 呆滞TOP | fact_inventory_aging, dim_item_master, dim_inventory_cost_mapping |
 | 本量利分析 | 边际贡献/保本/安全边际 + CVP图 + SKU盈亏 | fact_sales, fact_expense, dim_expense_structure |
 | SKU 盈利 | SKU 直接贡献、费用分摊、经营利润和标准成本偏差 | fact_sales, fact_expense, fact_standard_cost |
 | 生产成本分析 | 入库产值/单位成本/标准差异/人工工时去向与勾稽/委外报废 + 趋势 | fact_finished_goods_receipt, dim_product_price, fact_standard_cost, dim_standard_hours, fact_payroll, fact_labor_allocation, dim_labor_activity, fact_outsourcing_receipt |
@@ -56,12 +56,14 @@ cd frontend && npm install && npm run dev   # http://localhost:5173
 
 - `dim_product` 只维护 `SKU、SKU2、品号、中文名、产品类别`，不再保存未税单价或易飞含税价。
 - 新增产品时先导入成品 SKU 主数据，再向 `dim_product_price` 追加对应的公司、未税单价、生效日期和价格版本；销售与生产不再从主数据取价。
+- 新版 5 列文件若含 WPS 常见的裸英寸双引号、中文名英文逗号或单元格内换行，导入端会按 SKU、SKU2 和末尾产品类别恢复，品号允许为空，不会误要求价格尾列。
 - 系统仍兼容旧版 7 列成品 SKU 文件：导入时会修复 WPS 常见的商品名逗号、未转义英寸双引号和单元格内换行，但会忽略其中两个旧价格列。需要预先转换时可运行：`node tools/normalize_dim_product_csv.mjs <输入CSV> <输出CSV>`。
 
 ## 成品销售价格历史
 - `dim_product_price` 按 `SKU + 公司 + 生效日期` 维护版本，使用半开区间 `[生效日期, 失效日期)`；销售按订单日期和公司匹配，生产按入库日期匹配。
 - 成品生产入库源表没有公司字段，因此生产入库产值只读取 `公司=全部/all` 的启用价格，依次按 SKU、品号映射 SKU、SKU2 匹配。
 - 成品生产入库产值=`生产入库数量 × 入库日期有效的未税单价`；价格未匹配的入库量在生产页面单独披露，不以成品主数据价格兜底。
+- 成品生产卡片三项成本统一按 SKU2 和入库日期匹配有效的 `fact_standard_cost`：标准直接材料、标准委外加工分别取对应分项，标准人工取机加人工与包装人工之和，均乘生产入库数量；缺失或歧义成本单列未匹配数量。
 
 ## 销售标准成本快照
 - `fact_standard_cost` 按 `SKU2 + 生效日期` 维护版本，使用半开区间 `[生效日期, 失效日期)`；旧数据自动初始化为 `STANDARD-INIT / 1900-01-01`。
@@ -85,7 +87,7 @@ cd frontend && npm install && npm run dev   # http://localhost:5173
 - 期间：`订单时间`/`月份`/`日期` 为文本月末日期，按 `substring(...,1,7)` 过滤
 - 标准成本差异：**仅料+委外可比**——实际(材料成本+加工费用) vs 生产入库量×标准(直接材料+委外加工)。ERP 工时不准使入库表人工/制造费用/单位生产成本失真，不做 SKU 级差异；人工看机加效率、制造费用看期间 P&L
 - 机加效率：Σ(半成品入库 × 单位工时) ÷ 分摊后的机加正常生产及返工作业工时；按月份＋用工性质逐池勾稽，未维护或差异超过容差的池整池回退到薪资机加组「生产-直接人工」总工时
-- 包装人工：包装组本组正常生产归入成品包装人工；机加组支援包装的人工作为转入增量，包装组本组薪资不重复加总
+- 实际包装人工参考：包装组本组正常生产薪资加机加支援包装人工，仅用于人工分摊和效率参考，不进入成品卡片的标准人工
 
 ## 已知与待办
 - 机加工时利用率偏低：半成品品号与单位工时表仅约 44% 能匹配（数据覆盖问题，非计算错误）

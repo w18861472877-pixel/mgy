@@ -32,6 +32,7 @@ public sealed class AiScopedDataTools
         ["dim_company"] = "事业部",
         ["dim_warehouse"] = "仓库",
         ["dim_inventory_category"] = "存货类别",
+        ["dim_item_master"] = "品号信息",
         ["dim_inventory_cost_mapping"] = "库存标准成本映射",
         ["dim_product"] = "成品SKU",
         ["dim_standard_hours"] = "半成品单位工时",

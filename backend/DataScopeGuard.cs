@@ -1,4 +1,4 @@
-using System.Security.Claims;
+﻿using System.Security.Claims;
 using Dapper;
 using Npgsql;
 
@@ -61,6 +61,11 @@ public sealed class DataScopeGuard
                 return;
             }
 
+            if (path.StartsWithSegments("/api/bom"))
+            {
+                await Deny(context, policy, "DATA_SCOPE_UNSUPPORTED", "BOM 基础数据没有可验证的厂区或公司维度，请使用全部数据范围账号。", "BOM_DIMENSION_MISSING");
+                return;
+            }
             if (policy.Kind == DataScopeKind.Unknown)
             {
                 await Deny(context, policy, "DATA_SCOPE_UNKNOWN", "当前账号的数据范围未配置，已拒绝访问。请联系管理员。", "UNKNOWN_SCOPE");

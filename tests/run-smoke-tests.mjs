@@ -401,7 +401,8 @@ await test('销售分析', '标准售价差额口径、页面和权限接入完�
   assert(apiSource.includes("api.get('/sales-analysis'")
     && apiSource.includes("api.get('/sales-analysis/variance-export'"),
   '销售分析前端 API 未完整接入')
-  assert(pageSource.includes('收入与标准售价趋势')
+  assert(pageSource.includes('成品品类销售趋势')
+    && pageSource.includes('成品品类月度销售排行')
     && pageSource.includes('销售金额与标准售价差额')
     && pageSource.includes('exportVarianceDetails'),
   '销售分析页面缺少趋势图、差额表或导出动作')
@@ -682,10 +683,11 @@ await integrationTest('后端接口', '销售标准成本支持按月预检且�
   assert(invalidRecalculation.response.status === 400, '销售成本重算不应允许全部期间')
 })
 
-await integrationTest('后端接口', 'CVP 边际贡献率包含变动费用池并区分公司', async () => {
+await integrationTest('后端接口', 'CVP 仅取销售四项成本并区分公司', async () => {
   const cases = [
     { period: '2026-05', company: 'all' },
     { period: '2026-06', company: 'all' },
+    { period: '2026-08', company: 'all' },
     { period: '2026-05', company: '机加生产部' },
     { period: '2026-06', company: '机加生产部' }
   ]
@@ -694,33 +696,36 @@ await integrationTest('后端接口', 'CVP 边际贡献率包含变动费用池�
     const { response, body } = await request(`/cvp?period=${item.period}&company=${encodeURIComponent(item.company)}`)
     assert(response.ok, `${item.period}/${item.company} HTTP ${response.status}`)
     assert(body.company === item.company, `${item.period} 返回公司范围错误：${body.company}`)
-    assert(near(body.varCost, Number(body.salesVariableCost) + Number(body.variableExpense)), `${item.period}/${item.company} 总变动成本未包含变动费用池`)
+    assert(near(body.varCost, body.salesVariableCost), `${item.period}/${item.company} 变动成本应仅含销售四项成本`)
+    assert(!('variableExpense' in body), 'CVP 不应再返回变动费用字段')
+    assert(near(body.varCost, body.skus.reduce((sum, row) => sum + row.varCost, 0)), 'SKU 变动成本合计不等于总额')
+    for (const row of body.skus) {
+      assert(near(row.cm, row.rev - row.varCost), `${row.sku2} 边际贡献错误`)
+      assert(near(row.cmRatio, row.rev === 0 ? 0 : row.cm / row.rev, 0.000001), `${row.sku2} 边际贡献率错误`)
+    }
     assert(near(body.contribution, Number(body.revenue) - Number(body.varCost)), `${item.period}/${item.company} 边际贡献恒等式错误`)
     assert(near(body.cmRatio, Number(body.contribution) / Number(body.revenue), 0.000001), `${item.period}/${item.company} 边际贡献率公式错误`)
-    assert(body.calculation?.includes('变动费用池'), `${item.period}/${item.company} 缺少权威计算口径`)
+    assert(body.calculation?.includes('变动成本=销售四项成本'), `${item.period}/${item.company} 缺少权威计算口径`)
     ratios.set(`${item.period}/${item.company}`, Number(body.cmRatio))
   }
   for (const period of ['2026-05', '2026-06'])
     assert(!near(ratios.get(`${period}/all`), ratios.get(`${period}/机加生产部`), 0.000001), `${period} 全部公司与机加生产部未按公司范围区分`)
 })
 
-await integrationTest('后端接口', 'CVP 与管理利润表营业利润一致且负边际贡献不生成保本点', async () => {
+await integrationTest('后端接口', 'CVP 模型利润只扣固定成本且无收入不生成保本点', async () => {
   for (const company of ['all', '机加生产部']) {
     const encodedCompany = encodeURIComponent(company)
-    const [overview, cvp] = await Promise.all([
-      request(`/overview?period=2026-04&company=${encodedCompany}`),
-      request(`/cvp?period=2026-04&company=${encodedCompany}`)
-    ])
-    assert(overview.response.ok && cvp.response.ok, `2026-04/${company} CVP 对账请求失败`)
-    assert(near(cvp.body.operatingProfit, overview.body.operatingProfit),
-      `2026-04/${company} CVP 营业利润未包含全部营业利润前费用`)
+    const cvp = await request(`/cvp?period=2026-04&company=${encodedCompany}`)
+    assert(cvp.response.ok, `2026-04/${company} CVP 请求失败`)
+    assert(near(cvp.body.operatingProfit, cvp.body.contribution - cvp.body.fixedCost),
+      `2026-04/${company} CVP 模型利润公式错误`)
   }
 
-  const tooling = await request(`/cvp?period=2026-05&company=${encodeURIComponent('工装组')}`)
-  assert(tooling.response.ok, `负边际贡献 CVP HTTP ${tooling.response.status}`)
-  assert(Number(tooling.body.cmRatio) < 0 && Number(tooling.body.unitCm) < 0, '测试期间不再是负边际贡献场景')
+  const tooling = await request('/cvp?period=none&company=all')
+  assert(tooling.response.ok, `无收入 CVP HTTP ${tooling.response.status}`)
+  assert(tooling.body.revenue === 0 && tooling.body.varCost === 0 && tooling.body.qty === 0, '空期间返回了销售数据')
   assert(tooling.body.breakevenRev === null && tooling.body.breakevenQty === null && tooling.body.safetyMargin === null,
-    '负边际贡献仍返回了虚假保本点或安全边际')
+    '无收入仍返回了虚假保本点或安全边际')
   assert(tooling.body.calculation?.includes('不存在可达到的保本点'), 'CVP 未披露负边际贡献场景的计算口径')
 })
 
@@ -748,7 +753,7 @@ await test('前端关键流程', '概览筛选刷新与 CVP 无法保本展示�
     'CVP 后端仍固定只返回收入前 12 个 SKU，Top20/30 无法完整筛选')
   assert(!backendSource.includes('WHEN e.""一级科目"" = \'营业税金及附加\''), 'CVP 后端仍硬编码税金及附加分类')
   assert(!backendSource.includes('WHEN e.""一级科目"" = \'财务费用\''), 'CVP 后端仍硬编码财务费用分类')
-  assert(backendSource.includes('固定/变动属性全部来自 dim_expense_structure'), 'CVP 未披露费用结构表唯一口径')
+  assert(backendSource.includes('固定成本按 dim_expense_structure 归集固定成本、固定费用及原变动费用池（变动成本、变动费用），费用只计入一次'), 'CVP 未披露固定成本口径')
 })
 
 await test('前端关键流程', '高显示缩放按内容区响应且数据表保持单行', async () => {
@@ -849,7 +854,7 @@ await test('前端关键流程', '明细只读与数据写入权限按账号独�
   assert(detailSource.includes('v-if="!canManageData"') && detailSource.includes('v-if="canManageData" class="detail-import-box"'),
     '只读明细账号仍会看到数据导入操作')
   assert(securitySource.includes('path.StartsWithSegments("/api/detail")) return "detailview"')
-    && securitySource.includes('path == "/api/detail/import" || path == "/api/detail/import-template"')
+    && /path == "\/api\/detail\/import"[^\n]+path == "\/api\/detail\/import-template"[^\n]+return "dataio"/.test(securitySource)
     && securitySource.includes('HttpMethods.IsPost(request.Method) ? "dataio" : "detailview"'),
   '后端未按请求类型拆分只读明细与写入权限')
 })
@@ -1098,7 +1103,7 @@ await test('前端关键流程', '熊猫助手会话实时同步到 AI 分析历
     'AI 分析页未监听熊猫会话变更或未刷新当前会话')
   assert(aiSource.includes('onActivated(async () =>') && aiSource.includes('await loadConvs()'),
     'AI 分析页重新激活时未刷新历史列表')
-  assert(apiSource.includes('JSON.stringify({ question, period, company, convId, sourcePage })')
+  assert(/JSON\.stringify\(\{ question, period, company, convId, sourcePage(?:, images)? \}\)/.test(apiSource)
     && backendSource.includes('string? SourcePage'),
   '页面上下文没有通过独立字段传给后端')
 })
@@ -1556,7 +1561,7 @@ await test('数据导入', '新版 5 列成品 SKU 不会误入旧版价格尾�
   const backendSource = readFileSync(new URL('../backend/Program.cs', import.meta.url), 'utf8')
   assert(backendSource.includes('var isCurrentHeader = actualHeader.SequenceEqual')
     && backendSource.includes('ParseLooseCurrentDimProductRecords')
-    && backendSource.includes('新版 5 列成品 SKU CSV')
+    && backendSource.includes('新版 5/6 列成品 SKU CSV')
     && backendSource.includes('ParseLooseLegacyDimProductRecords'),
   '成品 SKU 导入没有先按 5/7 列表头锁定解析模式')
 })
@@ -1590,11 +1595,11 @@ await integrationTest('数据导入', '新版 5 列成品 SKU 可修复逗号、
 await integrationTest('数据导入', '成品 SKU 自动规范化 WPS 未转义的逗号和双引号', async () => {
   const productPreview = await request('/detail/preview?table=dim_product&page=1&pageSize=1')
   const productColumns = productPreview.body?.columns?.map(column => column.name) || []
-  assert(productPreview.response.ok && JSON.stringify(productColumns) === JSON.stringify(['SKU', 'SKU2', '品号', '中文名', '产品类别']),
+  assert(productPreview.response.ok && JSON.stringify(productColumns) === JSON.stringify(['SKU', 'SKU2', '品号', '中文名', '产品类别', '品类']),
     `成品 SKU 主数据仍包含价格字段：${productColumns.join(',')}`)
   const productTemplate = await request('/detail/import-template?table=dim_product')
-  assert(productTemplate.response.ok && productTemplate.text.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0] === 'SKU,SKU2,品号,中文名,产品类别',
-    '成品 SKU 主数据模板没有收敛为 5 个身份与分类字段')
+  assert(productTemplate.response.ok && productTemplate.text.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0] === 'SKU,SKU2,品号,中文名,产品类别,品类',
+    '成品 SKU 主数据模板没有包含 6 个身份与分类字段')
   const csv = [
     'SKU,SKU2,品号,中文名,未税单价,易飞含税价,产品类别',
     'WPS-CSV-TEST,WPS-CSV-TEST,3TEST00001,兼容 Ford, GMC 2" 挂钩,10.5,11.87,测试类别',

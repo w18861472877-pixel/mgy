@@ -28,10 +28,19 @@ const statusFilter = ref('all')
 const sortBy = ref('varianceAbs')
 const page = ref(1)
 const pageSize = ref(20)
-const trendEl = ref(null)
-const varianceEl = ref(null)
-let trendChart
-let varianceChart
+const categoryTrendEl = ref(null)
+const categorySearch = ref('')
+const categoryMode = ref('multi')
+const categoryMetric = ref('revenue')
+const categoryMetricLabel = computed(() => ({ qty: '数量', revenue: '金额', profit: '利润' })[categoryMetric.value])
+const categoryRankMonth = ref('')
+const categoryRevenueRankEl = ref(null)
+const categoryQuantityRankEl = ref(null)
+let categoryRevenueRankChart
+let categoryQuantityRankChart
+const selectedCategories = ref([])
+let categoryChart
+let categorySelectionInitialized = false
 let requestId = 0
 
 const summary = computed(() => data.value?.summary || {})
@@ -46,6 +55,75 @@ const priceEstimateRate = computed(() => sourceAbsoluteRevenue.value
   ? priceEstimateAbsoluteRevenue.value / sourceAbsoluteRevenue.value
   : 0)
 
+const categoryTrend = computed(() => data.value?.categoryTrend || [])
+const categoryOptions = computed(() => {
+  const totals = new Map()
+  for (const row of categoryTrend.value) {
+    const total = totals.get(row.category) || { name: row.category, revenue: 0, absoluteRevenue: 0, qty: 0, profit: null }
+    if (row.profit != null) total.profit = (total.profit ?? 0) + Number(row.profit)
+    total.qty += Number(row.qty || 0)
+    total.revenue += Number(row.revenue || 0)
+    total.absoluteRevenue += Number(row.absoluteRevenue || 0)
+    totals.set(row.category, total)
+  }
+  return [...totals.values()].sort((a, b) => (categoryMetric.value === 'revenue' ? b.absoluteRevenue - a.absoluteRevenue : (b[categoryMetric.value] ?? -Infinity) - (a[categoryMetric.value] ?? -Infinity)) || a.name.localeCompare(b.name))
+})
+const filteredCategories = computed(() => categoryOptions.value.filter(item =>
+  item.name.toLowerCase().includes(categorySearch.value.trim().toLowerCase())))
+const categoryMonths = computed(() => [...new Set(categoryTrend.value.map(row => row.ym))].sort())
+const categoryUnpricedRows = computed(() => categoryTrend.value.reduce((sum, row) => sum + Number(row.unpricedRows || 0), 0))
+const categoryIncompleteProfitRows = computed(() => categoryTrend.value.reduce((sum, row) => sum + Number(row.incompleteProfitRows || 0), 0))
+function toggleCategory(name) {
+  categoryMode.value = 'multi'
+  selectedCategories.value = selectedCategories.value.includes(name) ? selectedCategories.value.filter(item => item !== name)
+    : [...selectedCategories.value, name]
+}
+function selectTopCategories() {
+  categoryMode.value = 'multi'
+  selectedCategories.value = categoryOptions.value.slice(0, 5).map(item => item.name)
+}
+function selectAllCategories() {
+  categoryMode.value = 'all'
+  selectedCategories.value = categoryOptions.value.map(item => item.name)
+}
+function clearCategories() {
+  categoryMode.value = 'multi'
+  selectedCategories.value = []
+}
+function syncCategorySelection() {
+  const available = new Set(categoryOptions.value.map(item => item.name))
+  selectedCategories.value = categoryMode.value === 'all' ? [...available]
+    : selectedCategories.value.filter(name => available.has(name))
+  if (!categoryMonths.value.includes(categoryRankMonth.value)) categoryRankMonth.value = categoryMonths.value.at(-1) || ''
+  if (!categorySelectionInitialized && available.size) {
+    selectTopCategories()
+    categorySelectionInitialized = true
+  }
+}
+
+const categoryRankRows = computed(() => {
+  const monthly = new Map(categoryTrend.value.filter(row => row.ym === categoryRankMonth.value).map(row => [row.category, row]))
+  return categoryOptions.value.map(item => monthly.get(item.name) || { category: item.name, ym: categoryRankMonth.value, revenue: 0, qty: 0 })
+})
+function sortedCategoryRanks(metric) {
+  return [...categoryRankRows.value].sort((a, b) => {
+    if (a[metric] == null && b[metric] != null) return 1
+    if (b[metric] == null && a[metric] != null) return -1
+    return Number(b[metric] || 0) - Number(a[metric] || 0) || a.category.localeCompare(b.category)
+  })
+}
+function categoryValueTooltip(row) {
+  return `销售金额：${row.revenue == null ? '未定价' : money(row.revenue, props.unit === 'yuan' ? 0 : 2) + ' ' + unitLabel()}<br>销售数量：${fmtNum(row.qty || 0, 0)}<br>直接利润：${row.profit == null ? '数据不完整' : money(row.profit, props.unit === 'yuan' ? 0 : 2) + ' ' + unitLabel()}`
+}
+function categoryTrendTooltip(params) {
+  const month = params[0]?.axisValue || ''
+  const monthly = new Map(categoryTrend.value.filter(row => row.ym === month).map(row => [row.category, row]))
+  return `<b>${escapeHtml(month)}</b><br>` + params.map(item => {
+    const row = monthly.get(item.seriesName) || { revenue: 0, qty: 0 }
+    return `${item.marker}<b>${escapeHtml(item.seriesName)}</b><br>${categoryValueTooltip(row)}`
+  }).join('<br><br>')
+}
+
 function rowStatus(row) {
   if (!Number(row.matchedRows || 0)) return 'unmatched'
   if (Number(row.varianceAmount || 0) > 0.000001) return 'premium'
@@ -56,7 +134,7 @@ function rowStatus(row) {
 const filteredRows = computed(() => {
   const keyword = search.value.trim().toLowerCase()
   const result = rows.value.filter((row) => {
-    const matchesKeyword = !keyword || `${row.sku} ${row.name} ${row.category}`.toLowerCase().includes(keyword)
+    const matchesKeyword = !keyword || `${row.sku} ${row.name} ${row.category} ${row.finishedCategory || '未分类'}`.toLowerCase().includes(keyword)
     const matchesStatus = statusFilter.value === 'all' || rowStatus(row) === statusFilter.value
     return matchesKeyword && matchesStatus
   })
@@ -138,132 +216,67 @@ function ensureChart(instance, element) {
   return instance || echarts.getInstanceByDom(element) || echarts.init(element)
 }
 function disposeCharts() {
-  for (const chart of [trendChart, varianceChart]) {
+  for (const chart of [categoryChart, categoryRevenueRankChart, categoryQuantityRankChart]) {
     if (chart && !chart.isDisposed()) chart.dispose()
   }
-  trendChart = null
-  varianceChart = null
+  categoryChart = null
+  categoryRevenueRankChart = null
+  categoryQuantityRankChart = null
 }
 function renderCharts() {
-  if (!data.value || !trendEl.value || !varianceEl.value) return
+  renderCategoryChart()
+  renderCategoryRanks()
+}
+function renderCategoryChart() {
+  if (!categoryTrendEl.value || !data.value) return
   const t = themeColors()
-  const trend = data.value.trend || []
-  trendChart = ensureChart(trendChart, trendEl.value)
-  trendChart.setOption({
-    animationDuration: 500,
-    tooltip: {
-      trigger: 'axis',
-      valueFormatter: (value) => `${fmtNum(value, props.unit === 'yuan' ? 0 : 2)} ${unitLabel()}`
-    },
-    legend: { bottom: 0, textStyle: { fontSize: 11, color: t.textMuted } },
-    grid: { left: 64, right: 64, top: 30, bottom: 50 },
-    xAxis: {
-      type: 'category',
-      boundaryGap: true,
-      data: trend.map((item) => item.ym),
-      axisLine: { lineStyle: { color: t.border } },
-      axisLabel: { color: t.textFaint }
-    },
-    yAxis: [
-      {
-        type: 'value',
-        name: unitLabel(),
-        nameTextStyle: { color: t.textMuted },
-        axisLabel: { color: t.textFaint },
-        splitLine: { lineStyle: { color: t.border } }
-      },
-      {
-        type: 'value',
-        name: `差额(${unitLabel()})`,
-        nameTextStyle: { color: t.textMuted },
-        axisLabel: { color: t.textFaint },
-        splitLine: { show: false }
+  const palette = [t.finance, t.info, t.positive, t.negative, '#a991c9', '#82b9ba', '#bf9a7a', '#879acc']
+  const values = new Map(categoryTrend.value.map(row => [JSON.stringify([row.category, row.ym]), row[categoryMetric.value]]))
+  categoryChart = ensureChart(categoryChart, categoryTrendEl.value)
+  categoryChart.setOption({
+    color: palette,
+    tooltip: { trigger: 'axis', confine: true, enterable: true, extraCssText: 'max-height:360px;overflow-y:auto', formatter: categoryTrendTooltip },
+    legend: { type: 'scroll', bottom: 0, textStyle: { color: t.textMuted, fontSize: 11 } },
+    grid: { left: 64, right: 24, top: 30, bottom: 52 },
+    xAxis: { type: 'category', boundaryGap: false, data: categoryMonths.value, axisLabel: { color: t.textFaint }, axisLine: { lineStyle: { color: t.border } } },
+    yAxis: { type: 'value', name: categoryMetric.value === 'qty' ? '数量' : unitLabel(), nameTextStyle: { color: t.textMuted }, axisLabel: { color: t.textFaint }, splitLine: { lineStyle: { color: t.border } } },
+    series: selectedCategories.value.map(name => {
+      const color = palette[categoryOptions.value.findIndex(item => item.name === name) % palette.length]
+      return {
+        name, type: 'line', symbolSize: 6, lineStyle: { width: 2, color }, itemStyle: { color },
+        data: categoryMonths.value.map(ym => {
+          const key = JSON.stringify([name, ym])
+          return values.has(key) ? values.get(key) == null ? null : categoryMetric.value === 'qty' ? Number(values.get(key)) : chartMoney(values.get(key)) : 0
+        })
       }
-    ],
-    series: [
-      {
-        name: '销售收入',
-        type: 'line',
-        smooth: true,
-        symbolSize: 7,
-        data: trend.map((item) => chartMoney(item.revenue)),
-        lineStyle: { width: 3, color: t.finance },
-        itemStyle: { color: t.finance },
-        areaStyle: { color: t.financeSoft + '33' }
-      },
-      {
-        name: '标准售价金额',
-        type: 'line',
-        smooth: true,
-        symbolSize: 6,
-        data: trend.map((item) => chartMoney(item.standardAmount)),
-        lineStyle: { width: 2, color: t.textFaint, type: 'dashed' },
-        itemStyle: { color: t.textFaint }
-      },
-      {
-        name: '标准售价差额',
-        type: 'bar',
-        yAxisIndex: 1,
-        barMaxWidth: 22,
-        data: trend.map((item) => ({
-          value: chartMoney(item.varianceAmount),
-          itemStyle: {
-            color: Number(item.varianceAmount || 0) >= 0 ? t.positive : t.negative,
-            borderRadius: Number(item.varianceAmount || 0) >= 0 ? [4, 4, 0, 0] : [0, 0, 4, 4]
-          }
-        }))
-      }
-    ]
-  }, true)
-
-  const topRows = [...rows.value]
-    .filter((row) => Number(row.matchedRows || 0) > 0)
-    .sort((a, b) => Math.abs(Number(b.varianceAmount || 0)) - Math.abs(Number(a.varianceAmount || 0)))
-    .slice(0, 12)
-    .reverse()
-  varianceChart = ensureChart(varianceChart, varianceEl.value)
-  varianceChart.setOption({
-    animationDuration: 500,
-    tooltip: {
-      trigger: 'item',
-      formatter: ({ data: item }) => {
-        const row = item.row
-        return `<b>${escapeHtml(row.sku)}</b><br>${escapeHtml(row.name)}<br>` +
-          `销售明细金额：${money(row.revenue)} ${unitLabel()}<br>` +
-          `可比销售金额：${money(row.comparableRevenue)} ${unitLabel()}<br>` +
-          `标准售价金额：${money(row.standardAmount)} ${unitLabel()}<br>` +
-          `差额：${signedMoney(row.varianceAmount)} ${unitLabel()}`
-      }
-    },
-    grid: { left: 102, right: 34, top: 16, bottom: 28 },
-    xAxis: {
-      type: 'value',
-      splitLine: { lineStyle: { color: t.border } },
-      axisLabel: { color: t.textFaint }
-    },
-    yAxis: {
-      type: 'category',
-      data: topRows.map((row) => row.sku),
-      axisLabel: { color: t.textMuted, width: 90, overflow: 'truncate' },
-      axisLine: { lineStyle: { color: t.border } }
-    },
-    series: [{
-      type: 'bar',
-      barMaxWidth: 17,
-      data: topRows.map((row) => ({
-        value: chartMoney(row.varianceAmount),
-        row,
-        itemStyle: {
-          color: Number(row.varianceAmount || 0) >= 0 ? t.positive : t.negative,
-          borderRadius: Number(row.varianceAmount || 0) >= 0 ? [0, 5, 5, 0] : [5, 0, 0, 5]
-        }
-      }))
-    }]
+    })
   }, true)
 }
+function renderCategoryRanks() {
+  if (!data.value || !categoryRevenueRankEl.value || !categoryQuantityRankEl.value) return
+  const t = themeColors()
+  function rankOption(metric, color) {
+    const ranks = sortedCategoryRanks(metric)
+    return {
+      tooltip: { trigger: 'item', confine: true, formatter: ({ data: item, dataIndex }) =>
+        `<b>${escapeHtml(categoryRankMonth.value)} · 第 ${dataIndex + 1} 名</b><br>${escapeHtml(item.row.category)}<br>${categoryValueTooltip(item.row)}` },
+      grid: { left: 154, right: 72, top: 30, bottom: 28 },
+      xAxis: { type: 'value', name: metric === 'revenue' ? unitLabel() : '数量', nameTextStyle: { color: t.textMuted }, axisLabel: { color: t.textFaint }, splitLine: { lineStyle: { color: t.border } } },
+      yAxis: { type: 'category', inverse: true, data: ranks.map((row, index) => `${index + 1}. ${row.category}`), axisLabel: { color: t.textMuted, width: 140, overflow: 'truncate' }, axisLine: { lineStyle: { color: t.border } }, axisTick: { show: false } },
+      dataZoom: ranks.length > 15 ? [{ type: 'slider', orient: 'vertical', yAxisIndex: 0, right: 0, width: 16, startValue: 0, endValue: 14, showDetail: false, zoomLock: true }] : [],
+      series: [{ type: 'bar', barMaxWidth: 20, itemStyle: { color, borderRadius: 3 }, label: { show: true, position: 'right', color: t.textMuted, fontSize: 11, formatter: item => item.value == null ? '未定价' : fmtNum(item.value, metric === 'revenue' && props.unit !== 'yuan' ? 1 : 0) },
+        data: ranks.map(row => ({ value: metric === 'revenue' ? row.revenue == null ? null : chartMoney(row.revenue) : Number(row.qty || 0), row })) }]
+    }
+  }
+  categoryRevenueRankChart = ensureChart(categoryRevenueRankChart, categoryRevenueRankEl.value)
+  categoryQuantityRankChart = ensureChart(categoryQuantityRankChart, categoryQuantityRankEl.value)
+  categoryRevenueRankChart.setOption(rankOption('revenue', t.finance), true)
+  categoryQuantityRankChart.setOption(rankOption('qty', t.info), true)
+}
 function onResize() {
-  trendChart?.resize()
-  varianceChart?.resize()
+  categoryChart?.resize()
+  categoryRevenueRankChart?.resize()
+  categoryQuantityRankChart?.resize()
 }
 async function load() {
   const currentRequest = ++requestId
@@ -273,6 +286,7 @@ async function load() {
     const result = await getSalesAnalysis(props.period, props.company)
     if (currentRequest !== requestId) return
     data.value = result
+    syncCategorySelection()
     page.value = 1
     await nextTick()
     renderCharts()
@@ -308,6 +322,9 @@ function onThemeChange() {
 }
 watch(() => [props.period, props.company], load)
 watch(() => props.unit, () => nextTick(renderCharts))
+watch(categoryMetric, () => nextTick(renderCategoryChart))
+watch(selectedCategories, () => nextTick(renderCategoryChart))
+watch(categoryRankMonth, () => nextTick(renderCategoryRanks))
 watch([search, statusFilter, sortBy, pageSize], resetPage)
 watch(totalPages, (value) => { if (page.value > value) page.value = value })
 </script>
@@ -398,31 +415,71 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
         </div>
       </div>
 
-      <div class="chart-grid">
-        <section class="card chart-card trend-card">
-          <div class="panel-head">
-            <div>
-              <h3>收入与标准售价趋势</h3>
-              <p>收入看经营规模，差额看成交价格相对标准价的偏离</p>
-            </div>
-            <span class="panel-tag">{{ data.period === 'all' ? '全部期间' : data.period }}</span>
+      <section class="card category-trend-card">
+        <div class="panel-head">
+          <div>
+            <h3>成品品类销售趋势</h3>
+            <p>月度销售{{ categoryMetricLabel }} · 跟随顶部期间与公司筛选 · 每个品类一条趋势线</p>
           </div>
-          <div ref="trendEl" class="sales-chart"></div>
-        </section>
-        <section class="card chart-card variance-card">
-          <div class="panel-head">
-            <div>
-              <h3>SKU 差额影响 Top 12</h3>
-              <p>按差额绝对值排序，快速定位重点复核对象</p>
+          <div class="category-trend-tools">
+            <div class="category-mode" role="group" aria-label="销售趋势维度">
+              <button type="button" :class="{ active: categoryMetric === 'qty' }" :aria-pressed="categoryMetric === 'qty'" @click="categoryMetric = 'qty'">数量</button>
+              <button type="button" :class="{ active: categoryMetric === 'revenue' }" :aria-pressed="categoryMetric === 'revenue'" @click="categoryMetric = 'revenue'">金额</button>
+              <button type="button" :class="{ active: categoryMetric === 'profit' }" :aria-pressed="categoryMetric === 'profit'" @click="categoryMetric = 'profit'">利润</button>
             </div>
-            <div class="legend-inline">
-              <span><i class="premium-dot"></i>溢价</span>
-              <span><i class="discount-dot"></i>折让</span>
-            </div>
+            <span class="panel-tag">已选 {{ selectedCategories.length }} / {{ categoryOptions.length }} 个品类</span>
           </div>
-          <div ref="varianceEl" class="sales-chart"></div>
-        </section>
-      </div>
+        </div>
+        <div class="category-layout">
+          <aside class="category-slicer" aria-label="成品品类切片器">
+            <div class="category-mode" role="group" aria-label="品类选择方式">
+              <button type="button" :class="{ active: categoryMode === 'all' }" :aria-pressed="categoryMode === 'all'" @click="selectAllCategories">全选</button>
+              <button type="button" :class="{ active: categoryMode === 'multi' }" :aria-pressed="categoryMode === 'multi'" @click="categoryMode = 'multi'">多选</button>
+            </div>
+            <input v-model="categorySearch" class="search-input" placeholder="搜索品类" aria-label="搜索成品品类">
+            <div class="category-actions">
+              <button type="button" @click="selectTopCategories">销售{{ categoryMetricLabel }}前 5</button>
+              <button type="button" :disabled="!selectedCategories.length" @click="clearCategories">清空</button>
+            </div>
+            <div class="category-list">
+              <label v-for="item in filteredCategories" :key="item.name" :class="{ selected: selectedCategories.includes(item.name) }">
+                <input type="checkbox" name="sales-category" :checked="selectedCategories.includes(item.name)" @change="toggleCategory(item.name)">
+                <span :title="item.name">{{ item.name }}</span>
+                <small>{{ categoryMetric === 'qty' ? fmtNum(item.qty) : categoryMetric === 'profit' ? item.profit == null ? '数据不完整' : money(item.profit) : money(item.revenue) }}</small>
+              </label>
+              <p v-if="!filteredCategories.length" class="muted">{{ categoryOptions.length ? '没有匹配的品类' : '当前期间没有销售数据' }}</p>
+            </div>
+            <small class="muted">{{ categoryMetric === 'qty' ? '销售数量 · 按销售数量排序' : categoryMetric === 'profit' ? `直接利润（${unitLabel()}）· 按利润降序` : `销售收入（${unitLabel()}）· 按绝对销售额排序` }}</small>
+          </aside>
+          <div class="category-chart-wrap">
+            <div ref="categoryTrendEl" class="sales-chart category-chart" :class="{ 'chart-hidden': !selectedCategories.length || !categoryMonths.length }"></div>
+            <div v-if="!selectedCategories.length || !categoryMonths.length" class="category-empty">{{ categoryMonths.length ? '请从左侧选择品类查看趋势' : '当前期间没有销售数据' }}</div>
+          </div>
+        </div>
+        <p v-if="categoryUnpricedRows && categoryMetric === 'revenue'" class="muted category-quality">有 {{ fmtNum(categoryUnpricedRows) }} 行销售尚未定价，趋势仅汇总已定价收入。</p>
+        <p v-if="categoryMetric === 'profit'" class="muted category-quality">直接利润＝销售收入－材料－委外－机加人工－包装人工；保留亏损及退货负数。<span v-if="categoryIncompleteProfitRows">有 {{ fmtNum(categoryIncompleteProfitRows) }} 行收入或成本不完整，未计入利润汇总。</span></p>
+        <p v-if="categoryMonths.length === 1" class="muted category-quality">当前仅选了一个月；在顶部选择全年或多个月可查看连续趋势。</p>
+      </section>
+
+      <section class="card category-rank-card">
+        <div class="panel-head">
+          <div>
+            <h3>成品品类月度销售排行</h3>
+            <p>全部品类分别按当月销售金额、销售数量降序排列 · 拖动右侧滚动条查看完整排名</p>
+          </div>
+          <label class="category-month-picker">月份
+            <select v-model="categoryRankMonth" class="filter-select" aria-label="品类排行月份" :disabled="!categoryMonths.length">
+              <option v-for="month in categoryMonths" :key="month" :value="month">{{ month }}</option>
+            </select>
+          </label>
+        </div>
+        <div v-if="categoryMonths.length" class="category-rank-grid">
+          <div><h4>销售金额排名（{{ unitLabel() }}）</h4><div ref="categoryRevenueRankEl" class="category-rank-chart"></div></div>
+          <div><h4>销售数量排名</h4><div ref="categoryQuantityRankEl" class="category-rank-chart"></div></div>
+        </div>
+        <p v-else class="muted">当前期间没有销售数据</p>
+        <p class="muted category-quality">金额与数量均保留退货的负数；未定价金额不参与有效排名，排列在末尾。</p>
+      </section>
 
       <section class="card detail-card">
         <div class="detail-head">
@@ -431,7 +488,7 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
             <p>销售明细按 SKU 汇总；导出文件为逐笔非零差额明细</p>
           </div>
           <div class="detail-tools">
-            <input v-model="search" class="search-input" placeholder="搜索 SKU、品名或类别">
+            <input v-model="search" class="search-input" placeholder="搜索 SKU、品名、类别或品类" aria-label="搜索 SKU、品名、类别或品类">
             <select v-model="statusFilter" class="filter-select">
               <option value="all">全部状态</option>
               <option value="premium">溢价</option>
@@ -455,6 +512,7 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
               <tr>
                 <th>SKU</th>
                 <th>品名 / 类别</th>
+                <th>品类</th>
                 <th>销量</th>
                 <th>销售明细金额</th>
                 <th>可比销售金额</th>
@@ -474,6 +532,7 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
                   <b>{{ row.name }}</b>
                   <small>{{ row.category }}</small>
                 </td>
+                <td class="category-cell">{{ row.finishedCategory || '未分类' }}</td>
                 <td>{{ fmtNum(row.qty, 1) }}</td>
                 <td>{{ money(row.revenue) }}</td>
                 <td>{{ money(row.comparableRevenue) }}</td>
@@ -495,7 +554,7 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
                 </td>
               </tr>
               <tr v-if="!pagedRows.length">
-                <td colspan="12" class="empty-row">当前筛选条件下没有销售记录</td>
+                <td colspan="13" class="empty-row">当前筛选条件下没有销售记录</td>
               </tr>
             </tbody>
           </table>
@@ -555,26 +614,22 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
 .source-pills{display:flex;justify-content:flex-end;gap:7px;flex-wrap:wrap}
 .source-pill{padding:5px 9px;border:1px solid var(--border-subtle);border-radius:999px;background:var(--surface-panel);color:var(--text-muted);font-size:11px}
 .source-pill b{color:var(--text);margin-left:3px}
-.chart-grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(340px,1fr);gap:16px}
-.chart-card{padding:18px 19px 12px;border-radius:19px}
 .panel-head,.detail-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
 .panel-head h3,.detail-head h3{font-size:16px;margin:0 0 4px;color:var(--text-strong)}
 .panel-head p,.detail-head p{font-size:12px;color:var(--text-muted)}
 .panel-tag{padding:5px 9px;border-radius:9px;background:var(--accent-finance-soft);color:var(--accent-finance);font-size:11px;font-weight:800}
-.legend-inline{display:flex;gap:10px;color:var(--text-muted);font-size:11px;white-space:nowrap}
-.legend-inline span{display:flex;align-items:center;gap:5px}
-.legend-inline i{width:7px;height:7px;border-radius:50%}.premium-dot{background:var(--state-positive)}.discount-dot{background:var(--state-negative)}
 .sales-chart{height:310px;width:100%}
 .detail-card{padding:18px 19px 12px;border-radius:19px}
 .detail-head{align-items:center;margin-bottom:14px}
 .detail-tools{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
 .search-input,.filter-select,.page-size{border:1px solid var(--border-subtle);border-radius:10px;background:var(--surface-panel);color:var(--text);font:inherit;font-size:12px;outline:none}
-.search-input{width:220px;padding:9px 11px}.filter-select{padding:9px 10px}
+.search-input{width:250px;padding:9px 11px}.filter-select{padding:9px 10px}
 .search-input:focus,.filter-select:focus{border-color:var(--accent-finance);box-shadow:0 0 0 3px var(--accent-finance-soft)}
 .sales-table{border:1px solid var(--border-subtle);border-radius:13px;max-height:630px}
-.sales-table table{min-width:1360px}
+.sales-table table{min-width:1480px}
 .sales-table th{position:sticky;top:0;z-index:2;padding:11px 10px;background:var(--surface-panel);color:var(--text-muted);font-size:11px;text-transform:none}
 .sales-table td{padding:10px;font-size:12px}
+.category-cell{min-width:100px;text-align:left!important}
 .sku-code{color:var(--text)}.product-cell{text-align:left!important;max-width:220px}.product-cell b{display:block;max-width:205px;overflow:hidden;text-overflow:ellipsis}.product-cell small{display:block;color:var(--text-faint);margin-top:3px}
 .status-tag{display:inline-flex;padding:3px 8px;border-radius:999px;font-size:10px;font-weight:800}
 .status-tag.premium{background:var(--state-positive-soft);color:var(--state-positive)}.status-tag.discount{background:var(--state-negative-soft);color:var(--state-negative)}.status-tag.same{background:var(--surface-hover);color:var(--text-muted)}.status-tag.unmatched{background:var(--state-attention-soft);color:var(--state-attention)}
@@ -586,7 +641,6 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
 
 @media (max-width:1350px){
   .sales-kpis{grid-template-columns:repeat(3,minmax(180px,1fr))}
-  .chart-grid{grid-template-columns:1fr}
 }
 @media (max-width:850px){
   .sales-title,.detail-head,.source-strip{align-items:stretch;flex-direction:column}
@@ -601,4 +655,23 @@ watch(totalPages, (value) => { if (page.value > value) page.value = value })
   .method-note i{display:none}
   .pagination{align-items:flex-start;flex-direction:column}
 }
+
+.category-trend-card{padding:20px;margin-bottom:16px}
+.category-trend-tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.category-layout{display:grid;grid-template-columns:260px minmax(0,1fr);gap:22px;margin-top:16px}
+.category-slicer{display:flex;flex-direction:column;gap:10px;min-width:0;padding-right:18px;border-right:1px solid var(--border-subtle)}
+.category-slicer .search-input{width:100%;box-sizing:border-box}
+.category-mode{display:flex;gap:4px;padding:4px;background:var(--surface-raised);border-radius:9px}
+.category-mode button,.category-actions button{border:0;background:transparent;color:var(--text-muted);cursor:pointer;padding:7px 10px;border-radius:6px}
+.category-mode button{flex:1}.category-mode button.active{background:var(--accent-finance-soft);color:var(--accent-finance);font-weight:700}
+.category-actions{display:flex;justify-content:space-between}.category-actions button{padding:2px 0}.category-actions button:disabled{opacity:.4;cursor:default}
+.category-list{height:252px;overflow:auto;display:flex;flex-direction:column;gap:4px}
+.category-list label{display:flex;align-items:center;gap:8px;padding:8px;border-radius:7px;cursor:pointer;color:var(--text-body);font-size:12px}
+.category-list label:hover{background:var(--surface-raised)}.category-list label.selected{background:var(--accent-finance-soft)}
+.category-list input{accent-color:var(--accent-finance);flex-shrink:0}.category-list span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.category-list small{color:var(--text-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.category-chart-wrap{min-width:0;position:relative}.category-chart{height:390px}.chart-hidden{visibility:hidden}.category-empty{position:absolute;inset:0;display:grid;place-items:center;color:var(--text-muted);font-size:13px}
+.category-quality{font-size:12px;margin:12px 0 0}
+@media(max-width:850px){.category-layout{grid-template-columns:1fr}.category-slicer{border-right:0;border-bottom:1px solid var(--border-subtle);padding-right:0;padding-bottom:14px}.category-list{height:160px}.category-chart{height:320px}.category-trend-card .panel-head{flex-wrap:wrap;gap:10px}}
+.category-rank-card{padding:20px;margin-bottom:16px}.category-rank-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;margin-top:16px}.category-rank-grid>div{min-width:0}.category-rank-grid h4{font-size:13px;color:var(--text-strong);margin:0 0 10px}.category-rank-chart{height:450px}.category-month-picker{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--text-muted)}
+@media(max-width:1050px){.category-rank-grid{grid-template-columns:1fr}.category-rank-card .panel-head{flex-wrap:wrap;gap:12px}}
 </style>

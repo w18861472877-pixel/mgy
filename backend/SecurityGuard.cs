@@ -1,4 +1,4 @@
-using System.Security.Claims;
+﻿using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.RateLimiting;
@@ -219,10 +219,11 @@ public static class SecurityGuard
         if (path.StartsWithSegments("/api/budget")) return "budget";
         if (path.StartsWithSegments("/api/inventory") || path == "/api/inventory2") return "inv";
         if (path.StartsWithSegments("/api/cvp")) return "cvp";
+        if (path.StartsWithSegments("/api/bom")) return HttpMethods.IsGet(request.Method) ? "detailview" : "dataio";
         if (path.StartsWithSegments("/api/production")) return "prod";
         if (path.StartsWithSegments("/api/outsourcing-payment")) return "outsourcing";
         if (path.StartsWithSegments("/api/purchase-analysis")) return "outsourcing";
-        if (path == "/api/detail/import" || path == "/api/detail/import-template") return "dataio";
+        if (path == "/api/detail/import" || path == "/api/detail/batch-import" || path == "/api/detail/import-template" || path == "/api/detail/clear") return "dataio";
         if (path.StartsWithSegments("/api/detail")) return "detailview";
         if (path.StartsWithSegments("/api/sales-cost"))
             return HttpMethods.IsPost(request.Method) ? "dataio" : "detailview";

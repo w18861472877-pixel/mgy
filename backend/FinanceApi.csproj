@@ -8,10 +8,13 @@
     <Version>0.8.0</Version>
     <AssemblyVersion>0.8.0.0</AssemblyVersion>
     <FileVersion>0.8.0.0</FileVersion>
+    <!-- Runtime data belongs to the server and must never enter a release package. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);import-backups/**;logs/**;backups/**;security-keys/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="Anthropic.SDK" Version="5.10.0" />
+    <PackageReference Include="ExcelDataReader" Version="3.8.0" />
     <PackageReference Include="Microsoft.Extensions.AI" Version="10.7.0" />
     <PackageReference Include="Microsoft.Extensions.AI.OpenAI" Version="10.7.0" />
     <PackageReference Include="Microsoft.SemanticKernel" Version="1.33.0" />

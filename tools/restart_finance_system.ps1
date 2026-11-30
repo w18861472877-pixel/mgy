@@ -1,6 +1,7 @@
 ﻿param(
     [switch]$NoBrowser,
-    [switch]$KeepDatabase
+    [switch]$KeepDatabase,
+    [switch]$RestartDatabase
 )
 
 $ErrorActionPreference = "Stop"
@@ -64,6 +65,9 @@ function Wait-Check(
 function Stop-PortListener([int]$Port, [string]$Label) {
     $connections = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
     if ($connections.Count -eq 0) {
+        if (Test-TcpPort $Port) {
+            throw "$Label 仍占用端口 $Port，但无法读取进程信息。请用管理员权限重启。"
+        }
         Write-Host "[跳过] $Label 未在运行" -ForegroundColor DarkGray
         return
     }
@@ -78,7 +82,13 @@ function Stop-PortListener([int]$Port, [string]$Label) {
             Write-Host "[警告] 无法关闭 $Label (PID $processId): $($_.Exception.Message)" -ForegroundColor Yellow
         }
     }
-    Start-Sleep -Milliseconds 800
+    $deadline = (Get-Date).AddSeconds(5)
+    while ((Test-TcpPort $Port) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (Test-TcpPort $Port) {
+        throw "$Label 仍占用端口 $Port。请用管理员权限关闭旧进程后再重启，避免继续使用旧版本。"
+    }
 }
 
 function Restart-Postgres {
@@ -105,10 +115,10 @@ function Restart-Postgres {
     if ($portOpen) {
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        & $pgCtl stop -D $pgData -m fast -w 2>$null | Out-Null
+        & $pgCtl stop -D $pgData -m fast -w 2>$null
         if ($LASTEXITCODE -ne 0 -or (Test-TcpPort 5433)) {
             Write-Host "[提示] 快速关闭未完成，改用 immediate 模式..." -ForegroundColor Yellow
-            & $pgCtl stop -D $pgData -m immediate -w 2>$null | Out-Null
+            & $pgCtl stop -D $pgData -m immediate -w 2>$null
         }
         $ErrorActionPreference = $prevEap
         if (Test-TcpPort 5433) {
@@ -123,8 +133,13 @@ function Restart-Postgres {
 
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & $pgCtl start -D $pgData -l $pgLog -o "-p 5433" 2>&1 | Out-Null
-    $startExit = $LASTEXITCODE
+    $arguments = 'start -D "{0}" -l "{1}" -o "-p 5433"' -f $pgData, $pgLog
+    $ctl = Start-Process -FilePath $pgCtl -ArgumentList $arguments -WorkingDirectory $workspace `
+        -WindowStyle Hidden -PassThru -RedirectStandardOutput 'NUL' `
+        -RedirectStandardError (Join-Path $logDir 'pgctl-start.err.log')
+    if (-not $ctl.WaitForExit(60000)) { throw "PostgreSQL 启动命令超时。请查看日志：$pgLog" }
+    $startExit = $ctl.ExitCode
+    $ctl.Dispose()
     $ErrorActionPreference = $prevEap
     if ($startExit -ne 0 -and -not (Test-TcpPort 5433)) {
         throw "PostgreSQL 启动失败。请查看日志：$pgLog"
@@ -168,15 +183,17 @@ try {
     Stop-PortListener 5080 "后端 API"
     Stop-PortListener 8788 "AI 转发"
 
-    if ($KeepDatabase) {
-        Write-Host "[保留] 跳过重启数据库 (-KeepDatabase)" -ForegroundColor DarkGreen
-        if (-not (Test-Postgres)) {
-            throw "数据库未就绪，无法保留现有实例。请去掉 -KeepDatabase 或手动修复 PostgreSQL。"
-        }
+    if ($KeepDatabase -and $RestartDatabase) {
+        throw "-KeepDatabase 与 -RestartDatabase 不能同时使用。"
     }
-    else {
+    if ($KeepDatabase -and -not (Test-Postgres)) {
+        throw "数据库未就绪，无法保留现有实例。请去掉 -KeepDatabase 或手动修复 PostgreSQL。"
+    }
+    if ($RestartDatabase -or -not (Test-Postgres)) {
         Write-Host "[步骤 2/2] 正在重启数据库并重新拉起全部服务..." -ForegroundColor Cyan
         Restart-Postgres
+    } else {
+        Write-Host "[步骤 2/2] 数据库正常，保留运行中的实例，直接启动服务..." -ForegroundColor DarkGreen
     }
 
     Write-Host "================================" -ForegroundColor DarkCyan

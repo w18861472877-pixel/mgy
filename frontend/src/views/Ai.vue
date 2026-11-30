@@ -12,6 +12,45 @@ const emit = defineEmits(['navigate'])
 const GREETING = () => ({ role: 'a', text: '你好，我是经营分析助手。我会基于 PG 实时数据帮你做归因、对标、给建议。可多轮追问，历史对话会保留。', model: '' })
 const msgs = ref([GREETING()])
 const q = ref(''); const busy = ref(false); const stopping = ref(false); const msgsEl = ref(null); const qEl = ref(null)
+const attachments = ref([])
+const imageInput = ref(null)
+const imageLoading = ref(false)
+const imageError = ref('')
+const previewImage = ref('')
+
+async function addImages(files) {
+  if (busy.value || imageLoading.value) return
+  imageError.value = ''
+  imageLoading.value = true
+  try {
+    const selected = Array.from(files)
+    if (attachments.value.length + selected.length > 4) throw new Error('每次最多上传 4 张图片。')
+    let total = attachments.value.reduce((sum, image) => sum + image.size, 0)
+    for (const file of selected) {
+      if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) throw new Error('仅支持 PNG、JPEG、WebP 图片。')
+      if (!file.size || file.size > 4 * 1024 * 1024) throw new Error('单张图片最多 4 MB。')
+      total += file.size
+    }
+    if (total > 8 * 1024 * 1024) throw new Error('图片合计最多 8 MB。')
+    const loaded = await Promise.all(selected.map(file => new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve({ name: file.name, size: file.size, url: reader.result })
+      reader.onerror = () => reject(new Error('图片读取失败，请重新选择。'))
+      reader.readAsDataURL(file)
+    })))
+    attachments.value.push(...loaded)
+  } catch (error) { imageError.value = error.message }
+  finally { imageLoading.value = false; if (imageInput.value) imageInput.value.value = '' }
+}
+function pasteImages(event) {
+  const files = Array.from(event.clipboardData?.items || []).filter(item => item.kind === 'file' && item.type.startsWith('image/')).map(item => item.getAsFile()).filter(Boolean)
+  if (!files.length) return
+  event.preventDefault()
+  addImages(files)
+}
+function restoredImages(urls) {
+  return (urls || []).map((url, index) => ({ name: `图片 ${index + 1}`, url, size: Math.floor(url.split(',')[1].length * 3 / 4) }))
+}
 let streamController = null
 const convId = ref(null)            // 当前会话 id（null=新对话，首次发送后由后端分配）
 const conversations = ref([])       // 历史会话列表
@@ -40,18 +79,19 @@ const insightEmptyText = computed(() => {
 
 function toggleHist() { histCollapsed.value = !histCollapsed.value; localStorage.setItem('ai_hist_collapsed', histCollapsed.value ? '1' : '0') }
 async function loadConvs() { try { conversations.value = await getConversations() } catch { /* ignore */ } }
-function newChat() { if (busy.value) return; convId.value = null; msgs.value = [GREETING()]; q.value = ''; canvasMsg.value = null }
+function newChat() { if (busy.value || imageLoading.value) return; convId.value = null; msgs.value = [GREETING()]; q.value = ''; attachments.value = []; imageError.value = ''; canvasMsg.value = null }
 function pickCanvas(m) { if (m.role === 'a' && m.question) canvasMsg.value = m } // 点击历史助手气泡 → 投射到画布
 async function openConv(c, force = false) {
-  if (busy.value || (!force && c.id === convId.value)) return
+  if (busy.value || imageLoading.value || (!force && c.id === convId.value)) return
   try {
     const d = await getConversation(c.id)
     msgs.value = d.messages.length
       ? d.messages.map(m => m.role === 'user'
-        ? { role: 'u', text: m.content }
+        ? { role: 'u', text: m.content, images: m.images || [] }
         : { role: 'a', text: m.content, model: '', question: '已分析', tools: [] })
       : [GREETING()]
     convId.value = c.id
+    attachments.value = []; imageError.value = ''; q.value = ''
     // 自动把最后一条助手结论投射到画布
     const lastA = [...msgs.value].reverse().find(m => m.role === 'a' && m.question)
     canvasMsg.value = lastA || null
@@ -80,22 +120,27 @@ function stopAnalysis() {
 }
 
 async function retryQuestion(m) {
-  if (busy.value) return
+  if (busy.value || imageLoading.value) return
   q.value = m.question || ''
+  attachments.value = restoredImages(m.images)
   await nextTick()
   qEl.value?.focus()
 }
 
 async function send(text) {
-  const question = (text ?? q.value).trim(); if (!question || busy.value) return
+  if (busy.value || imageLoading.value) return
+  const images = attachments.value.map(image => image.url)
+  const question = (text ?? q.value).trim() || (images.length ? '请分析这些图片中的内容。' : '')
+  if (!question) return
   const controller = new AbortController()
   streamController = controller
-  msgs.value.push({ role: 'u', text: question }); q.value = ''; busy.value = true; stopping.value = false
+  msgs.value.push({ role: 'u', text: question, images }); q.value = ''; attachments.value = []; imageError.value = ''; busy.value = true; stopping.value = false
   // 取数组里的响应式代理（直接改原始对象不会触发更新）
-  const a = msgs.value[msgs.value.push({ role: 'a', text: '', model: '', question, streaming: true, tools: [], subs: [] }) - 1]
+  const a = msgs.value[msgs.value.push({ role: 'a', text: '', model: '', question, images, streaming: true, tools: [], subs: [] }) - 1]
   await scroll()
   try {
     await aiStream(question, props.period, props.company, convId.value, {
+      images,
       onMeta: (m) => { a.model = m.model; if (m.conversationId) convId.value = m.conversationId },
       onInsights: (report) => { a.insights = report; insightReport.value = report },
       onSubagents: (tasks) => { a.subs = tasks.map(t => ({ task: t, done: false })); scroll() },
@@ -440,6 +485,9 @@ watch(() => [props.period, props.company], loadInsights)
           </div>
           <div v-if="m.tools && m.tools.length" class="toolbar-ai">🔧 数据探索：{{ toolSummary(m.tools) }}</div>
           {{ m.text }}<span v-if="m.streaming" class="cursor">▌</span>
+          <div v-if="m.role === 'u' && m.images?.length" class="image-list">
+            <button v-for="(url, index) in m.images" :key="index" class="image-thumb" :aria-label="`查看图片 ${index + 1}`" @click.stop="previewImage = url"><img :src="url" :alt="`图片 ${index + 1}`" /></button>
+          </div>
           <div v-if="m.role === 'a' && m.question && !m.streaming" class="m-foot" @click.stop>
             <span class="tag m">{{ m.stopped ? '已停止' : (m.model || '模型') }}</span>
             <span class="muted" style="font-size:11px">点击气泡可在右侧画布查看</span>
@@ -451,13 +499,29 @@ watch(() => [props.period, props.company], loadInsights)
       <div class="tpls">
         <span v-for="t in templates" :key="t" class="tpl" @click="send(t)">💡 {{ t }}</span>
       </div>
-      <div class="inbar">
-        <input ref="qEl" class="q" v-model="q" :placeholder="busy ? '可先输入下一条问题，停止后发送…' : '向 AI 提问，例如：分析委外成本上升的原因…'" @keyup.enter="send()" />
-        <button class="btn" :class="busy ? 'stop' : 'p'" :disabled="busy ? stopping : !q.trim()" @click="busy ? stopAnalysis() : send()">
+      <div v-if="attachments.length" class="image-list attachments">
+        <div v-for="(image, index) in attachments" :key="index" class="attachment">
+          <button class="image-thumb" :aria-label="`预览${image.name}`" @click="previewImage = image.url"><img :src="image.url" :alt="image.name" /></button>
+          <button class="image-remove" :disabled="imageLoading" :aria-label="`删除${image.name}`" @click="attachments.splice(index, 1)">×</button>
+        </div>
+      </div>
+      <div v-if="imageError" class="image-error" role="alert">{{ imageError }}</div>
+      <div class="image-hint">可粘贴截图 · 最多 4 张，单张 4 MB、合计 8 MB · 需使用支持图片的分析模型</div>
+      <div class="inbar" @paste="pasteImages">
+        <input ref="imageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden @change="addImages($event.target.files)" />
+        <button class="btn o" :disabled="busy || imageLoading || attachments.length >= 4" @click="imageInput?.click()">{{ imageLoading ? '读取中…' : '＋ 图片' }}</button>
+        <input ref="qEl" class="q" v-model="q" :placeholder="busy ? '可先输入下一条问题，停止后发送…' : '输入问题，或粘贴截图…'" @keydown.enter="!$event.isComposing && send()" />
+        <button class="btn" :class="busy ? 'stop' : 'p'" :disabled="busy ? stopping : imageLoading || (!q.trim() && !attachments.length)" @click="busy ? stopAnalysis() : send()">
           {{ busy ? (stopping ? '停止中…' : '■ 停止') : '发送' }}
         </button>
       </div>
     </section>
+    <Teleport to="body">
+      <div v-if="previewImage" class="image-preview" role="dialog" aria-modal="true" aria-label="图片预览" @click.self="previewImage = ''" @keydown.esc="previewImage = ''">
+        <button class="btn" aria-label="关闭图片预览" autofocus @click="previewImage = ''">关闭 ×</button>
+        <img :src="previewImage" alt="提问图片预览" />
+      </div>
+    </Teleport>
 
     <!-- 右栏：分析画布（回复完成后整形渲染） -->
     <section class="canvas">
@@ -546,6 +610,17 @@ watch(() => [props.period, props.company], loadInsights)
 </template>
 
 <style scoped>
+.image-list { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
+.attachments { padding:0 12px; }
+.attachment { position:relative; }
+.image-thumb { display:block; width:72px; height:64px; padding:3px; border:1px solid var(--border-subtle); background:var(--surface-raised); border-radius:7px; cursor:pointer; }
+.image-thumb img { width:100%; height:100%; object-fit:contain; }
+.image-remove { position:absolute; right:-5px; top:-6px; width:22px; height:22px; border:0; border-radius:50%; background:var(--text-strong); color:var(--surface-raised); cursor:pointer; }
+.image-hint { padding:7px 12px 0; color:var(--text-muted); font-size:11px; line-height:1.5; }
+.image-error { padding:7px 12px 0; color:var(--state-negative); font-size:12px; }
+.image-preview { position:fixed; inset:0; z-index:10000; background:rgba(0,0,0,.85); display:flex; align-items:center; justify-content:center; padding:60px 20px 20px; }
+.image-preview > img { max-width:100%; max-height:100%; object-fit:contain; }
+.image-preview > button { position:absolute; top:16px; right:20px; }
 .ai3 { display: grid; grid-template-columns: 248px 1fr 1.05fr; gap: 14px; height: calc(100vh - 102px); transition: grid-template-columns .18s; }
 .ai3.hist-off { grid-template-columns: 52px 1fr 1.05fr; }
 .ai3 > * { min-width: 0; min-height: 0; }

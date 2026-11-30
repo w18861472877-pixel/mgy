@@ -65,6 +65,24 @@ function Test-Postgres {
     return $LASTEXITCODE -eq 0
 }
 
+function Test-PostgresServerRunning {
+    & $pgCtl status -D $pgData *> $null
+    return $LASTEXITCODE -eq 0
+}
+
+function Start-Postgres {
+    $arguments = 'start -D "{0}" -l "{1}" -o "-p 5433"' -f $pgData, $pgLog
+    $ctl = Start-Process -FilePath $pgCtl -ArgumentList $arguments -WorkingDirectory $workspace `
+        -WindowStyle Hidden -PassThru -RedirectStandardOutput 'NUL' `
+        -RedirectStandardError (Join-Path $logDir 'pgctl-start.err.log')
+    if (-not $ctl.WaitForExit(60000)) { throw "PostgreSQL 启动命令超时。请查看日志：$pgLog" }
+    $startExit = $ctl.ExitCode
+    $ctl.Dispose()
+    if ($startExit -ne 0 -and -not (Test-TcpPort 5433)) {
+        throw "PostgreSQL 启动失败。请查看日志：$pgLog"
+    }
+}
+
 function Test-TcpPort([int]$Port, [int]$TimeoutMilliseconds = 500) {
     $client = New-Object System.Net.Sockets.TcpClient
     $waitHandle = $null
@@ -154,21 +172,21 @@ function Start-LoggedProcess(
         -WindowStyle Hidden | Out-Null
 }
 
-function Ensure-BackendBuild {
-    $buildRequired = -not (Test-Path -LiteralPath $backendDll)
-    if (-not $buildRequired) {
-        $dllTime = (Get-Item -LiteralPath $backendDll).LastWriteTimeUtc
-        $latestSource = Get-ChildItem -LiteralPath $backend -Recurse -File |
-            Where-Object {
-                $_.Extension -in ".cs", ".csproj" -and
-                $_.FullName -notmatch '[\\/](bin|obj)[\\/]'
-            } |
-            Sort-Object LastWriteTimeUtc -Descending |
-            Select-Object -First 1
-        $buildRequired = $null -ne $latestSource -and $latestSource.LastWriteTimeUtc -gt $dllTime
-    }
+function Test-BackendBuildRequired {
+    if (-not (Test-Path -LiteralPath $backendDll)) { return $true }
+    $dllTime = (Get-Item -LiteralPath $backendDll).LastWriteTimeUtc
+    $latestSource = Get-ChildItem -LiteralPath $backend -Recurse -File |
+        Where-Object {
+            $_.Extension -in ".cs", ".csproj" -and
+            $_.FullName -notmatch '[\\/](bin|obj)[\\/]'
+        } |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1
+    return $null -ne $latestSource -and $latestSource.LastWriteTimeUtc -gt $dllTime
+}
 
-    if ($buildRequired) {
+function Ensure-BackendBuild {
+    if (Test-BackendBuildRequired) {
         Write-Host "[启动] 正在编译后端，请稍候……" -ForegroundColor Cyan
         & $dotnet build $backendProject -c Debug
         if ($LASTEXITCODE -ne 0) { throw "后端编译失败。" }
@@ -215,15 +233,25 @@ try {
     Require-Path $viteScript "前端 Vite 程序"
     New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 
+    if ((Test-TcpPort 5080) -and (Test-BackendBuildRequired)) {
+        throw "后端源码比运行中的版本新。请运行重启.bat关闭旧后端并重新编译。"
+    }
+
     if (Test-TcpPort 5433) {
-        Write-Host "[已有] 数据库已在运行" -ForegroundColor DarkGreen
+        if (Test-Postgres) {
+            Write-Host "[已有] 数据库已在运行" -ForegroundColor DarkGreen
+        }
+        else {
+            if (-not (Test-PostgresServerRunning)) {
+                throw "数据库主进程已退出，但 5433 端口仍被占用。请运行重启.bat，清理残留进程并重启数据库。"
+            }
+            Write-Host "[等待] 数据库端口已打开，PostgreSQL 可能正在恢复；等待就绪，不结束数据库进程……" -ForegroundColor Yellow
+            Wait-Check "数据库恢复 127.0.0.1:5433" { Test-Postgres } 120 $pgLog
+        }
     }
     else {
         Write-Host "[启动] PostgreSQL 数据库……" -ForegroundColor Cyan
-        & $pgCtl start -D $pgData -l $pgLog -o "-p 5433"
-        if ($LASTEXITCODE -ne 0 -and -not (Test-TcpPort 5433)) {
-            throw "PostgreSQL 启动失败。请查看日志：$pgLog"
-        }
+        Start-Postgres
     }
     Wait-Check "数据库 127.0.0.1:5433" { Test-Postgres } 30 $pgLog
 

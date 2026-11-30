@@ -15,7 +15,7 @@ try {
   text = new TextDecoder('gb18030').decode(bytes)
 }
 
-const outputColumns = ['SKU', 'SKU2', '品号', '中文名', '产品类别']
+const outputColumns = ['SKU', 'SKU2', '品号', '中文名', '产品类别', '品类']
 const legacyColumns = ['SKU', 'SKU2', '品号', '中文名', '未税单价', '易飞含税价', '产品类别']
 function decodeLooseCell(value) {
   const cell = String(value ?? '')
@@ -102,7 +102,8 @@ for (const record of records.slice(1)) {
     decodeLooseCell(parts[1]),
     decodeLooseCell(parts[2]),
     decodeLooseCell(parts.slice(3, parts.length - 3).join(',')),
-    decodeLooseCell(parts.at(-1))
+    decodeLooseCell(parts.at(-1)),
+    ''
   ]
   output.push(row.map(csvCell).join(','))
   rows++

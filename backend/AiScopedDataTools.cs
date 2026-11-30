@@ -12,7 +12,9 @@ public sealed class AiScopedDataTools
 
     static readonly Dictionary<string, string> TableNames = new(StringComparer.OrdinalIgnoreCase)
     {
+        ["dim_material_price"] = "材料核价单",
         ["fact_sales"] = "销售明细",
+        ["vw_sales_profit_base"] = "销售收入与利润统一底表",
         ["fact_standard_cost"] = "标准成本",
         ["fact_finished_goods_receipt"] = "成品入库(实际)",
         ["dim_product_price"] = "成品销售价格历史",
@@ -80,7 +82,7 @@ public sealed class AiScopedDataTools
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var denied = requested.Where(table => !allowed.Contains(table)).ToArray();
         if (denied.Length > 0)
-            return $"ERROR: 表 {string.Join(", ", denied)} 不在当前账号的数据范围内，已拒绝读取结构";
+            return $"ERROR: 表/视图 {string.Join(", ", denied)} 不在当前账号可查询对象列表内，已拒绝读取结构。此错误不代表数据库对象不存在；请核对 list_tables 和账号范围，不得擅自更换业务计算口径。";
 
         var columns = await db.QueryAsync(new CommandDefinition(@"
             SELECT table_name AS 表, column_name AS 列, data_type AS 类型,
@@ -308,7 +310,7 @@ public sealed class AiScopedDataTools
               AND t.table_type IN ('BASE TABLE', 'VIEW')
               AND (t.table_name LIKE 'fact\_%' ESCAPE '\'
                    OR t.table_name LIKE 'dim\_%' ESCAPE '\'
-                   OR t.table_name = 'app_budget')
+                   OR t.table_name IN ('app_budget', 'vw_sales_profit_base'))
             GROUP BY t.table_name
             ORDER BY t.table_name",
             cancellationToken: cancellationToken))).ToList();

@@ -120,13 +120,13 @@ watch(() => props.unit, render)
     </div>
     <div class="kpis cvp-kpis">
       <div class="kpi"><div class="lab">营业收入</div><div class="val">{{ money(d.revenue) }}<small>{{ unitLabel() }}</small></div><div class="sub">当前筛选口径</div></div>
-      <div class="kpi"><div class="lab">变动成本</div><div class="val">{{ money(d.varCost) }}<small>{{ unitLabel() }}</small></div><div class="sub">销售四项成本 + 变动费用</div></div>
+      <div class="kpi"><div class="lab">变动成本</div><div class="val">{{ money(d.varCost) }}<small>{{ unitLabel() }}</small></div><div class="sub" title="直接材料 + 委外加工 + 机加人工 + 包装人工">仅销售四项成本</div></div>
       <div class="kpi"><div class="lab">边际贡献率</div><div class="val">{{ fmtPct(d.cmRatio) }}</div><div class="sub">(收入−变动成本)/收入</div></div>
       <div class="kpi"><div class="lab">保本收入</div><div class="val">{{ d.breakevenRev == null ? '--' : money(d.breakevenRev) }}<small v-if="d.breakevenRev != null">{{ unitLabel() }}</small></div><div class="sub">{{ d.breakevenRev == null ? '当前成本结构下无法保本' : '固定成本/边际贡献率' }}</div></div>
       <div class="kpi"><div class="lab">安全边际率</div><div class="val">{{ d.safetyMargin == null ? '--' : fmtPct(d.safetyMargin) }}</div>
         <span class="chip" :class="hasBreakevenRevenue() && d.safetyMargin >= 0 ? 'u' : 'd'">{{ !hasBreakevenRevenue() ? '无法保本' : (d.safetyMargin >= 0 ? '安全' : '低于保本') }}</span></div>
       <div class="kpi"><div class="lab">单位边际贡献</div><div class="val">{{ fmtNum(d.unitCm, 1) }}<small>元</small></div></div>
-      <div class="kpi"><div class="lab">固定成本</div><div class="val">{{ money(d.fixedCost) }}<small>{{ unitLabel() }}</small></div><div class="sub">按费用结构表归集固定成本 + 固定费用</div></div>
+      <div class="kpi"><div class="lab">固定成本</div><div class="val">{{ money(d.fixedCost) }}<small>{{ unitLabel() }}</small></div><div class="sub">固定成本 + 固定费用 + 原变动费用池</div></div>
       <div class="kpi"><div class="lab">保本销量</div><div class="val">{{ d.breakevenQty == null ? '--' : fmtNum(d.breakevenQty) }}<small v-if="d.breakevenQty != null">件</small></div></div>
     </div>
     <div class="row c21">

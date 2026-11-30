@@ -346,7 +346,7 @@ public static class DataQualityEndpoints
             @"""标准成本匹配状态""='未匹配标准成本'",
             @"""订单时间"",""SKU"",""SKU2"",""公司"",""数量"",""成本版本"",""匹配标准成本版本"",""成本快照状态"""));
         rules.Add(new QualityRule("expense_structure_missing", "fact_expense", "期间费用", "reference", "error", "费用科目缺少结构映射",
-            "费用一级/二级科目无法匹配费用结构，CVP 固定变动分类会遗漏。", "在费用结构维度补充科目映射。",
+            "费用一级/二级科目无法匹配费用结构，CVP 固定成本归集可能遗漏。", "在费用结构维度补充科目映射。",
             @"SELECT COUNT(*)::bigint FROM fact_expense e WHERE NOT EXISTS(SELECT 1 FROM dim_expense_structure d WHERE d.""一级科目""=e.""一级科目"" AND d.""二级科目""=e.""二级科目"")",
             @"SELECT e.""月份"",e.""公司"",e.""一级科目"",e.""二级科目"",e.""金额"" FROM fact_expense e WHERE NOT EXISTS(SELECT 1 FROM dim_expense_structure d WHERE d.""一级科目""=e.""一级科目"" AND d.""二级科目""=e.""二级科目"") LIMIT 10"));
         rules.Add(new QualityRule("outsourcing_weight_missing", "fact_outsourcing_receipt", "委外进货", "reference", "error", "委外品名缺少单位重量",

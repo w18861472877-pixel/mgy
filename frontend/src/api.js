@@ -53,10 +53,26 @@ export const getPeriods = () => api.get('/overview/periods').then(r => r.data)
 export const getCompanies = () => api.get('/overview/companies').then(r => r.data)
 export const getOverview = (period, company) => api.get('/overview', { params: { period, company } }).then(r => r.data)
 export const getDetailTables = () => api.get('/detail/tables').then(r => r.data)
+export const clearDetailTable = (table) => {
+  const form = new FormData()
+  form.set('table', table)
+  form.set('confirm', table)
+  return api.post('/detail/clear', form, { timeout: 180000 }).then(r => r.data)
+}
 export const getDetailPreview = (table, page = 1, pageSize = 100) =>
   api.get('/detail/preview', { params: { table, page, pageSize } }).then(r => r.data)
 export const exportDetailTable = table =>
   api.get('/detail/export', { params: { table }, responseType: 'blob', timeout: 180000 })
+export const exportBasicData = () => api.get('/detail/batch-export', { responseType: 'blob', timeout: 180000 })
+export const exportFactData = () => api.get('/detail/fact-batch-export', { responseType: 'blob', timeout: 180000 })
+export const importBasicData = (files, mode, confirm = false, tableType = 'dim') => {
+  const form = new FormData()
+  form.append('tableType', tableType)
+  form.append('mode', mode)
+  form.append('confirm', String(confirm))
+  files.forEach(file => form.append('files', file))
+  return api.post('/detail/batch-import', form, { timeout: 300000 }).then(r => r.data)
+}
 export const importDetailTable = (table, file, mode = 'replace', confirm = false) => {
   const form = new FormData()
   form.append('table', table)
@@ -167,12 +183,12 @@ export const setLlmRole = (id, role) => api.post(`/llm/${id}/role`, { role }).th
 // 流式 AI 分析（SSE）：回调 onMeta({period,model,context}) 与 onDelta(textPiece)
 export const getAiInsights = (period, company) => api.get('/ai/insights', { params: { period, company } }).then(r => r.data)
 
-export async function aiStream(question, period, company, convId, { sourcePage, onMeta, onInsights, onDelta, onTool, onSubagents, onSubDone, signal } = {}) {
+export async function aiStream(question, period, company, convId, { sourcePage, images, onMeta, onInsights, onDelta, onTool, onSubagents, onSubDone, signal } = {}) {
   const resp = await fetch('/api/ai/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...csrfHeaders('POST') },
     credentials: 'same-origin',
-    body: JSON.stringify({ question, period, company, convId, sourcePage }),
+    body: JSON.stringify({ question, period, company, convId, sourcePage, images }),
     signal
   })
   if (resp.status === 401) {
@@ -298,3 +314,25 @@ export const fmtMoney = (v, unit = 'wan', digits = unit === 'yuan' ? 0 : 1) =>
   (Number(v || 0) / moneyScale(unit)).toLocaleString('zh-CN', { maximumFractionDigits: digits })
 export const fmtPct = (v) => (Number(v || 0) * 100).toFixed(1) + '%'
 export const fmtNum = (v, d = 0) => Number(v || 0).toLocaleString('zh-CN', { maximumFractionDigits: d })
+
+
+export const getBomVersions = (search = '', page = 1) => api.get('/bom/versions', { params: { search, page } }).then(r => r.data)
+export const getBomLines = id => api.get(`/bom/versions/${id}`).then(r => r.data)
+export const getBomCost = (id, date) => api.get(`/bom/versions/${id}/cost`, { params: { date }, timeout: 120000 }).then(r => r.data)
+export const setBomStatus = (id, status) => api.post(`/bom/versions/${id}/status`, { status }).then(r => r.data)
+export function importBom(file, confirm = false) {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('confirm', String(confirm))
+  return api.post('/bom/import', form, { timeout: 120000 }).then(r => r.data)
+}
+
+export const getMaterialPurchasePrices = (search = '', page = 1, history = false) =>
+  api.get('/bom/material-prices', { params: { search, page, history } }).then(r => r.data)
+export function importMaterialPurchases(file, confirm = false, mode = 'append') {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('confirm', String(confirm))
+  form.append('mode', mode)
+  return api.post('/bom/material-purchases/import', form, { timeout: 180000 }).then(r => r.data)
+}

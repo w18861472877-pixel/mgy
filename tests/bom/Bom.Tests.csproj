@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="ExcelDataReader" Version="3.8.0" />
+    <PackageReference Include="System.Text.Encoding.CodePages" Version="10.0.0" />
+    <Compile Include="../../backend/MaterialPurchaseImport.cs" Link="MaterialPurchaseImport.cs" />
+    <Compile Include="../../backend/MaterialUnitPriceImport.cs" Link="MaterialUnitPriceImport.cs" />
+    <Compile Include="../../backend/BomImport.cs" Link="BomImport.cs" />
+    <Compile Include="../../backend/BomBaseData.cs" Link="BomBaseData.cs" />
+    <Compile Include="../../backend/BomCostCalculator.cs" Link="BomCostCalculator.cs" />
+  </ItemGroup>
+</Project>

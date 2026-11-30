@@ -54,10 +54,10 @@ cd frontend && npm install && npm run dev   # http://localhost:5173
 
 ## 成品 SKU CSV
 
-- `dim_product` 只维护 `SKU、SKU2、品号、中文名、产品类别`，不再保存未税单价或易飞含税价。
+- `dim_product` 只维护 `SKU、SKU2、品号、中文名、产品类别、品类`，不再保存未税单价或易飞含税价。
 - 新增产品时先导入成品 SKU 主数据，再向 `dim_product_price` 追加对应的公司、未税单价、生效日期和价格版本；销售与生产不再从主数据取价。
 - 新版 5 列文件若含 WPS 常见的裸英寸双引号、中文名英文逗号或单元格内换行，导入端会按 SKU、SKU2 和末尾产品类别恢复，品号允许为空，不会误要求价格尾列。
-- 系统仍兼容旧版 7 列成品 SKU 文件：导入时会修复 WPS 常见的商品名逗号、未转义英寸双引号和单元格内换行，但会忽略其中两个旧价格列。需要预先转换时可运行：`node tools/normalize_dim_product_csv.mjs <输入CSV> <输出CSV>`。
+- 系统兼容原 5 列文件（品类留空）和旧版 7 列成品 SKU 文件：导入时会修复 WPS 常见的商品名逗号、未转义英寸双引号和单元格内换行，但会忽略其中两个旧价格列。需要预先转换时可运行：`node tools/normalize_dim_product_csv.mjs <输入CSV> <输出CSV>`。
 
 ## 成品销售价格历史
 - `dim_product_price` 按 `SKU + 公司 + 生效日期` 维护版本，使用半开区间 `[生效日期, 失效日期)`；销售按订单日期和公司匹配，生产按入库日期匹配。

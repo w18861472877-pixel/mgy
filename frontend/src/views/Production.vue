@@ -361,13 +361,13 @@ function onThemeChange() {
       </div>
     </section>
 
-    <section v-if="(allocation.configured ?? allocation.applied) || (packagingAllocation.configured ?? packagingAllocation.applied)" class="card allocation-card">
+    <section v-if="(allocation.configured ?? allocation.applied) || (packagingAllocation.configured ?? packagingAllocation.applied) || allocation.headcountByMonth?.length" class="card allocation-card">
       <div class="allocation-head">
         <div>
           <span class="eyebrow">LABOR ALLOCATION</span>
           <h3>人工工时去向与勾稽</h3>
         </div>
-        <span class="allocation-state" :class="allocationState.complete ? 'ok' : 'warn'">
+        <span v-if="allocation.configured || allocation.applied || packagingAllocation.configured || packagingAllocation.applied" class="allocation-state" :class="allocationState.complete ? 'ok' : 'warn'">
           {{ allocationState.label }}
         </span>
       </div>
@@ -379,9 +379,12 @@ function onThemeChange() {
         <div><span>其他/间接</span><b>{{ fmtNum(allocation.otherHours, 1) }}<small>小时</small></b><em>人工 {{ money(allocation.otherCost) }}{{ unitLabel() }}</em></div>
         <div><span>勾稽差异</span><b :class="Math.abs(Number(allocation.gapHours || 0)) > 1 ? 'negative' : 'positive'">{{ signedHours(allocation.gapHours) }}<small>小时</small></b><em>已分摊－已覆盖月份出勤</em></div>
       </div>
-      <div v-if="allocation.breakdown?.length" class="allocation-breakdown">
+      <div v-if="allocation.breakdown?.length || allocation.headcountByMonth?.length" class="allocation-breakdown">
         <span v-for="item in allocation.breakdown" :key="`${item.employmentType}-${item.activityCode}`">
           <b>{{ item.activityName }} · {{ item.employmentType }}</b>{{ fmtNum(item.hours, 1) }}h · {{ money(item.laborCost) }}{{ unitLabel() }}
+        </span>
+        <span v-for="item in allocation.headcountByMonth" :key="`headcount-${item.ym}`" class="allocation-headcount" title="薪资表中机加组、生产-直接人工的岗位人数合计，包含各用工性质">
+          <b>机加组直接人工 · {{ item.ym }}</b>{{ fmtNum(item.headcount) }} 人
         </span>
       </div>
       <div v-if="packagingAllocation.applied" class="packaging-allocation-summary">
@@ -391,9 +394,12 @@ function onThemeChange() {
         <div><span>包装勾稽差异</span><b :class="Math.abs(Number(packagingAllocation.gapHours || 0)) > 1 ? 'negative' : 'positive'">{{ signedHours(packagingAllocation.gapHours) }}<small>小时</small></b></div>
         <em>实际包装人工合计 {{ money(packagingAllocation.actualPackagingLabor) }}{{ unitLabel() }}，仅用于人工分摊与效率参考，不进入成品标准成本卡片。</em>
       </div>
-      <div v-if="packagingAllocation.breakdown?.length" class="allocation-breakdown packaging-breakdown">
+      <div v-if="packagingAllocation.breakdown?.length || packagingAllocation.headcountByMonth?.length" class="allocation-breakdown packaging-breakdown">
         <span v-for="item in packagingAllocation.breakdown" :key="`${item.employmentType}-${item.activityCode}`">
           <b>{{ item.activityName }} · {{ item.employmentType }}</b>{{ fmtNum(item.hours, 1) }}h · {{ money(item.laborCost) }}{{ unitLabel() }}
+        </span>
+        <span v-for="item in packagingAllocation.headcountByMonth" :key="`headcount-${item.ym}`" class="allocation-headcount" title="薪资表中包装组、生产-直接人工的岗位人数合计，包含各用工性质">
+          <b>包装组直接人工 · {{ item.ym }}</b>{{ fmtNum(item.headcount) }} 人
         </span>
       </div>
     </section>

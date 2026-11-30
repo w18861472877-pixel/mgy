@@ -336,6 +336,29 @@ const staleRows = computed(() => {
     .sort((a, b) => b.displayAmt - a.displayAmt)
 })
 
+function exportAgingDetails() {
+  if (loading.value || !staleRows.value.length) return
+  const headers = ['品号', '品名', '存货类型', '仓库', '库龄区间', '数量', `当前金额(${unitLabel()})`, `标准成本金额(${unitLabel()})`, `差额(${unitLabel()})`, '成本匹配状态']
+  const rows = staleRows.value.map((row) => [
+    row.code, row.name, row.type, row.wh, row.displayAge, row.displayQty,
+    money(row.displayAmt), row.displayStandardAmt == null ? '' : money(row.displayStandardAmt),
+    row.displayDifference == null ? '' : money(row.displayDifference), row.costStatus
+  ])
+  const csv = [headers, ...rows].map((row) => row.map((value, index) => {
+    const text = String(value ?? '')
+    const safe = (index < 5 || index === 9) && /^[=+\-@\t\r]/.test(text) ? `'${text}` : text
+    return `"${safe.replace(/"/g, '""')}"`
+  }).join(',')).join('\r\n')
+  const url = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `库龄明细_${safeFilePart(data.value?.period || props.period, '最近期间')}_${safeFilePart(staleTypeFilter.value, '全部类型')}_${safeFilePart(staleWarehouseFilter.value === 'all' ? props.warehouse : staleWarehouseFilter.value, '全部仓库')}_${safeFilePart(staleAgeFilter.value, '全部区间')}.csv`
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 0)
+}
+
 const staleTotalPages = computed(() => Math.max(1, Math.ceil(staleRows.value.length / stalePageSize.value)))
 
 const pagedStaleRows = computed(() => {
@@ -648,6 +671,7 @@ onBeforeUnmount(() => {
           <span class="source-tip source-tip-managed" @mouseenter="showTip($event, '来源表：fact_inventory_aging')" @mouseleave="hideTip" @focus="showTip($event, '来源表：fact_inventory_aging')" @blur="hideTip">i</span>
         </div>
         <div class="stale-filters">
+          <button class="btn o" :disabled="loading || !staleRows.length" title="导出当前筛选条件下的全部库龄明细" @click="exportAgingDetails">导出明细</button>
           <label>
             <span>存货类型</span>
             <select v-model="staleTypeFilter" class="sel stale-sel">

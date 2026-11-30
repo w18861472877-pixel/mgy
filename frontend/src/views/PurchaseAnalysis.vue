@@ -197,6 +197,34 @@ async function exportPrices() {
   } finally { exporting.value = false }
 }
 
+function exportCurrentPrices() {
+  if (loading.value || !filteredPriceRows.value.length) return
+  const supplier = priceView.value === 'supplier'
+  const headers = ['品号', '品名', '规格', '单位', ...(supplier ? ['供应商编号', '供应商名称'] : []),
+    '最近月', '最近月数量', '最近月未税价(元)', '上期月份', '上期数量', '上期未税价(元)', '价格环比',
+    `价格影响额(${amountUnit()})`, ...(!supplier ? ['上期供应商数', '最近月供应商数'] : [])]
+  const rows = filteredPriceRows.value.map(row => [
+    row.itemCode, row.itemName, row.specification, row.unit, ...(supplier ? [row.supplierCode, row.supplierName] : []),
+    row.currentMonth, row.currentQuantity, row.currentPrice, row.previousMonth, row.previousQuantity,
+    row.previousPrice, row.changeRate == null ? '' : `${Number((Number(row.changeRate) * 100).toFixed(4))}%`,
+    row.priceImpact == null ? '' : Number((Number(row.priceImpact) / moneyScale(props.unit)).toFixed(2)),
+    ...(!supplier ? [row.previousSupplierCount, row.currentSupplierCount] : [])
+  ])
+  const csv = [headers, ...rows].map(row => row.map((value, index) => {
+    const text = String(value ?? '')
+    const safe = index < (supplier ? 6 : 4) && /^[=+\-@\t\r]/.test(text) ? `'${text}` : text
+    return `"${safe.replace(/"/g, '""')}"`
+  }).join(',')).join('\r\n')
+  const url = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `跨月采购价格明细_${supplier ? '同供应商' : '品号整体'}_${safePart(data.value?.period || props.period)}.csv`
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 0)
+}
+
 function chooseFile(event) {
   importFile.value = event.target.files?.[0] || null
   importValidation.value = null
@@ -285,7 +313,7 @@ onBeforeUnmount(() => { disposeCharts(); window.removeEventListener('resize', re
       </section>
 
       <section class="panel table-panel">
-        <div class="panel-title price-head"><div><b>跨月采购价格变化</b><span>最近两个有正向验收的月份；价格影响额 = 价差 × 最近月数量</span></div><div class="seg"><button :class="{ active: priceView === 'item' }" @click="priceView = 'item'">品号整体</button><button :class="{ active: priceView === 'supplier' }" @click="priceView = 'supplier'">同供应商</button></div></div>
+        <div class="panel-title price-head"><div><b>跨月采购价格变化</b><span>最近两个有正向验收的月份；价格影响额 = 价差 × 最近月数量</span></div><div class="seg"><button :disabled="loading || !filteredPriceRows.length" title="按当前视图、筛选和排序导出全部明细（含所有分页）" @click="exportCurrentPrices">导出当前明细</button><button :class="{ active: priceView === 'item' }" @click="priceView = 'item'">品号整体</button><button :class="{ active: priceView === 'supplier' }" @click="priceView = 'supplier'">同供应商</button></div></div>
         <div class="price-filters">
           <label class="filter-search"><span>物料</span><input v-model="priceItemSearch" placeholder="品号、品名或规格" /></label>
           <label v-if="priceView === 'supplier'" class="filter-search"><span>供应商</span><input v-model="priceSupplierSearch" placeholder="名称或编号" /></label>

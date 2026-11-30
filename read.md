@@ -1,5 +1,179 @@
 # 财务经营分析系统 · AI 接手必读
 
+## 2026-10-26 当前后端：人工必须匹配工艺路线
+
+已发布 `bom-route-labor-20261026-v1`。人工以本品号工艺路线的“厂内”工序为唯一计算入口，逐工序匹配本品号单位工时，并同时按工艺编号、工序名称匹配有效人工费率。路线外工时不生成可计费人工明细；路线有工序但缺工时/费率继续报待补全。重复相同路线只计一次，同名多工艺编号仍提示冲突，不能任意取费率。
+
+此规则替代之前“路线外工时也计入”的旧规则；不采用本级累计工时覆盖下级算法。C1410-01是无自身工艺的汇总层，继续汇总下级有效路线成本。
+
+本机已重启。C1410-01（2C14100001，V1，2026-10-26）按用户已更新数据复算：本级人工0，下级已知人工29.410556元，30条已计价工序均匹配厂内路线；原47.675556中的18.265元路线外人工已剔除，逐笔工时×费率独立复算一致，缺项保留。
+
+本机及Linux纯回归检查通过，新增覆盖无路线/路线外工时不计费、匹配工艺编号、重复/冲突路线及缺工时。云端API权限和销售/SKU健康验证通过；云端当前无BOM业务版本，因此未执行真实C1410云端试算，未同步本机业务数据。前端及历史标准成本/销售成本未改。
+
+后端SHA256：`59d35a1741915dad6ec40f60690c6e678eab2021ffa4c19db98ac52074d4cdd4`。前端保持 `3f52d672c3dcf7871ca6a8478037696764b2b4fff6c8a733e0edd6d2786f4631`。备份：`/var/backups/finance-system/bom-route-labor-20261026-v1/`；回滚：`bash /tmp/finance-bom-route-labor-20261026-v1/rollback.sh`。
+
+
+## 2026-10-26 当前前端：单个成本与组成成本分列
+
+已发布 `bom-single-cost-20261026-v1`。成本结果、半成品成本及人工/委外/追溯明细均采用该品号单个口径。主表列为材料成本（单个）、人工成本（单个）、委外加工成本（单个）、单个合计，并新增“组成成本”。组成成本为未提前舍入的单个合计乘本层组成用量，最终保留6位。组成用量不再混入单个成本；根行组成用量按1显示。
+
+单位化同时去除全部祖先用量。材料/人工金额以累计常规用量还原，委外以累计含损耗用量还原，避免祖先损耗污染半成品单价；子层损耗仍留在该半成品单个的子层成本中。主件原核算汇总及原损耗算法不变，因此组成成本列是单个×本层用量的独立列，不能把父子行再次求和。单件列保留6位，组成成本使用舍入前金额，可能有微小显示舍入差。
+
+缺项继续显示已知单个金额和待补全明细。累计用量为零时不能从本次未取价的贡献金额推断单价，明确显示“单个成本未核算”，组成成本为0。本次不向现有半成品成本库写回价格。
+
+前端构建、原视图检查、12项层级/舍入及9项单个/组成成本检查通过；11项真实浏览器检查通过，包括用量2的行单个/组成分列和全部标签、移动端布局。本机示例材料6.63×2=组成13.26，原主件已知13.56不变。
+
+前端SHA256：`3f52d672c3dcf7871ca6a8478037696764b2b4fff6c8a733e0edd6d2786f4631`。云端资源指纹、服务与数据库健康已验证；后端及业务数据未改。备份：`/var/backups/finance-system/bom-single-cost-20261026-v1/frontend.tgz`；回滚：`bash /tmp/finance-bom-single-cost-20261026-v1/rollback.sh`。
+
+
+## 2026-10-26 当前前端：BOM层级成本计算结果
+
+已发布 `bom-cost-result-20261026-v1`。核算结果按BOM层级列出阶次、元件品号、属性、品名、规格、单位、组成用量、材料、人工、委外及合计；父级汇总自身及下级成本，按1单位主件折算，不能再次累加父子行。用户明确不需要制造费用、管理费用两列。
+
+五个标签：成本计算结果、人工成本明细、委外加工成本明细、半成品成本明细、计算追溯明细。支持按属性及缺项筛选，行内展开自身费用和缺项，完整缺项清单及导出保留。
+
+缺项不阻断已有金额展示。后端原本继续计算已知费用，前端现直接显示各类别KnownAmount及其合计，并标注“已知成本合计”；完整性标记和缺项明细继续保留。API Total为空仍表示完整总成本未确定，不将缺失单价或歧义报价猜成零。未知费用尚未计入；无需改变后端金额规则。
+
+前端构建、原费用视图检查、12项层级/缺项/舍入检查及9项真实浏览器检查通过；本机实测有3项缺项时仍显示已知金额13.56元，材料父子汇总正确。云端只更新前端，后端和业务数据不变。前端SHA256：`74d0f8a0a4cf5262358dcf65e9892a54a02da23b04b78f8994c81a05593cc0f8`。备份：`/var/backups/finance-system/bom-cost-result-20261026-v1/frontend.tgz`；回滚：`bash /tmp/finance-bom-cost-result-20261026-v1/rollback.sh`。
+
+
+## 2026-10-26 当前前端：材料单价归入维度表库
+
+已发布 `material-dimension-20261026-v1`：移除材料进货单价独立侧栏菜单，整合到“明细查询 → 维度表库 → 材料进货单价”，保留追加、覆盖、查询与导出。BOM卡片直接定位该表；旧 `?m=material-prices` 书签自动定位维度表库。材料专用数据使用原接口，不加入通用整批导入表清单。
+
+前端构建及10项Playwright检查通过，云端全部发布资源指纹匹配、服务和数据库健康。后端及业务数据未改。前端SHA256：`6ba833d2c167a380fef005e224b690733e45925c6dcd50ea016e21ebdde294ef`。备份：`/var/backups/finance-system/material-dimension-20261026-v1/frontend.tgz`；回滚：`bash /tmp/finance-material-dimension-20261026-v1/rollback.sh`。
+
+
+## 2026-10-26 当前本地与云端版本：材料单价追加及独立管理
+
+- 已发布 `material-price-library-20261026-v1`。材料单价从 BOM 页移至“数据导入导出 → 材料进货单价”；BOM 基础数据维护区新增同名跳转卡片，沿用现有导航和读写权限。
+- 默认追加：新增材料和价格版本，重复记录跳过；新生效日自动结束上一条未设失效日的模板价格。同生效日内容冲突、明确失效日重叠均拒绝整批写入。覆盖为可选模式，替换文件内品号/单位的全部模板版本。
+- 独立页面提供品号/品名搜索、当前有效价格/历史版本、按当前搜索条件导出完整结果；CSV 导出为相同七列模板，包含规格。当前价格筛选按生效日及失效日判断，过期和未来版本仅在历史模式显示。
+- 本机及云端已重启同步。解析器和BOM检查通过；本机26项API、9项Playwright检查通过；云端26项API和全部发布资源指纹检查通过。验证只提交并清理合成记录，真实材料单价和进货记录指纹不变；真实CSV仅本机预检，未上传。
+- 数据库迁移 `20261026_material_price_append.sql` 仅授予本机账号更新 `effective_to` 列的权限；云端同样为 `finance_runtime` 授予该列权限。
+- 后端 SHA-256：`25490aa568ebd887c8a82d5c8bbac12e5768006348f9fc0b4ee5308afb2b9c3f`；前端 index SHA-256：`4222b8c4651cf64c12a86de2097e97f9f5803f6f6e994148e22c866661499070`。
+- 发布记录：`D:/mgy/.deploy/finance-cloud/material-price-library-20261026-v1/deployment-manifest.txt`；云端完整备份：`/var/backups/finance-system/material-price-library-20261026-v1/`；回滚：`bash /tmp/finance-material-price-library-20261026-v1/rollback.sh`。
+
+
+## 2026-10-26 当前本地与云端版本：材料单价模板
+
+- 已发布 `material-unit-price-20261026-v1`：材料价格入口改用七列材料单价模板，支持 CSV/XLS/XLSX；按单价及有效期核价，不根据缺失的采购税额推断票种。CSV 支持 UTF-8/GB18030，重复行合并、单价保留六位，重叠有效期拒绝导入。
+- 修复旧后端把“不支持 CSV”误报成“超过50MB”的问题。当前新后端分别提示文件为空、文件超限及格式不支持。
+- 本机完成数据库迁移、备份及服务重启；云端完成新增表/视图迁移及 `finance_runtime` 授权，前后端均已更新。运行配置和密钥未随程序包覆盖。
+- 本机真实 CSV 为214869字节，4105行去重后4096条，预检通过。本机和云端各17项接口检查通过，覆盖确认导入、重复导入、六位金额、GBK、预检回滚、列表、销售及SKU健康；所有合成数据已清理，原材料价格和进货记录指纹未变。未提交真实业务导入。
+- 后端 SHA-256：`734aeea9e916141467e79de63f63d50922aee64345084e873be4db68b6f0adc9`；前端 index SHA-256：`24bef1b3ada6c285be54dd46f65ee9365614ecae1ee4b419f9fd4be96b60a7bd`。
+- 发布记录：`D:/mgy/.deploy/finance-cloud/material-unit-price-20261026-v1/deployment-manifest.txt`。云端完整备份：`/var/backups/finance-system/material-unit-price-20261026-v1/`；代码回滚：`bash /tmp/finance-material-unit-price-20261026-v1/rollback.sh`，保留增量表及后续业务数据。
+- 自动审批未允许上传真实CSV；已采用只上传代码、云端合成数据验证的替代方案。真实文件未上传云端。
+
+
+## 2026-10-26 当前本地与云端版本：导入修复及结构同步
+
+- 发布 `local-sync-20261026-v1`：品号覆盖导入保留历史无仓库库龄仍在引用的旧品号，单表和整批一致；上传文件中的主数据正常更新，预检显示保留数量。实现：`backend/ItemMasterImport.cs`。
+- 云端缺少“品类”导致旧 5/新 6/旧 7 列成品 SKU 全部报表头不一致，现已补齐；同时同步 BOM 和材料采购取价结构，当前规范源码的前端、后端依赖及 Skill 均已发布。本地实例已重启。
+- 数据库结构对比 753 字段无差异；公网单表/整批合成数据预检通过，未提交实际业务导入；只读冒烟 39 通过、51 跳过、0 失败。
+- 后端 SHA-256：`1bfcacff4fd012300557382633066ae0ba5375316d5849b67318e98d1b4e75b1`；前端 SHA-256：`2354e7aa97a4da5439360ff22270f3a4e86bc332e5b97eac70c40621fba2098d`。
+- 记录：`D:/mgy/.deploy/finance-cloud/local-sync-20261026-v1/deployment-manifest.txt`；服务器备份：`/var/backups/finance-system/local-sync-20261026-v1`；回滚：`bash /tmp/finance-local-sync-20261026-v1/rollback.sh`。云端角色为 `finance_runtime`，BOM 依赖系统 `postgresql-contrib` 的 `btree_gist` 扩展；详见云端部署说明新章节。
+
+## 2026-10-20 当前云端版本：月度直接人工人数
+
+- 本机和云端均已更新；生产成本人工分摊明细行显示机加组、包装组月度直接人工人数，薪资表按班组及“生产-直接人工”归集合计，多月份逐月显示。
+- 部署 `production-headcount-20261020-v2`；后端 SHA-256：`be0334229ac5de827889623ce482d337ea0de7fd2d4a772bd0f978e824d43287`；前端 SHA-256：`b12d3514db2e3a251d44f49e59b883c84fe75da9cad7d5e93c06cbf334478fc0`。
+- 发布记录：`D:/mgy/.deploy/finance-cloud/production-headcount-20261020-v2/deployment-manifest.txt`。变更前完整备份和回滚保存在 v1 目录；详见云端部署说明。
+
+## 2026-10-07 当前云端版本：事实表整批导入
+
+- 云端已部署 `fact-import-20261007-v1`：事实表库支持 ZIP／多 CSV 整批预检、覆盖或追加、确认导入；维度表和事实表文件按类型隔离。
+- 后端 DLL SHA-256：`58609ccc495a53eac96296826681b513b6f83ab06ca1cfc5fe1936ad9707c31c`；前端 `index.html` SHA-256：`2fd0d9db17e19ce87ec8af270c61a7ed71260739af633b2fbc446ba071209eec`。
+- 备份：`/var/backups/finance-system/fact-import-20261007-v1`；发布记录：`D:/mgy/.deploy/finance-cloud/fact-import-20261007-v1/deployment-manifest.txt`。
+
+## 2026-10-07 当前云端版本：事实表整包导出与明细表分库
+
+- 云端已部署 `fact-library-20261007-v2`：事实表一键导出 ZIP；明细查询按维度表库、事实表库分组并提供子入口。
+- 后端 DLL SHA-256：`c862b15ba8e1de54765db509f6e59e0d5ced6ed66e71ec2b9db4f74c5d8268bf`；前端 `index.html` SHA-256：`f857702f7ba71559bdd36cf67d2caa4c84cbe555a3f6ebc5fc941efb62f1f02e`。
+- 备份：`/var/backups/finance-system/fact-library-20261007-v2`；发布记录：`D:/mgy/.deploy/finance-cloud/fact-library-20261007-v2/deployment-manifest.txt`。
+
+## 2026-09-29 材料核价导入换行修复
+
+- 修复 Linux 上表头 CRLF、数据行 LF 混用导致 PostgreSQL COPY 报 unquoted newline found in data。统一记录换行为 CRLF，保留引号内的字段换行。
+- Windows/Linux 解析器回归通过；Linux PostgreSQL 临时表精确复现旧错误、修复后 COPY 成功并回滚，未向正式业务表写入测试记录。当前源 XLS 的 148 行解析通过。
+- 本地和云端后端 SHA-256：7d934d7eb698dd502e20dcc8ecb5bd196204520cfa5ddd762841c081be0bfcc3。
+- 云端备份：/var/backups/finance-system/material-price-newline-20260929-v1；发布目录：D:/mgy/.deploy/finance-cloud/material-price-newline-20260929-v1。
+
+
+## 2026-09-29 材料核价单（material-price-20260929-v1）
+
+- 明细查询新增“材料核价单”快捷入口（dim_material_price），支持真实 XLS、XLSX、UTF-8/GB18030 CSV；提供空白 XLSX/CSV 模板。
+- 保留采购核价模板的 35 列，重复表头按单头/明细区分；联合主键为单别＋单号＋序号，校验必填、日期、非负单价及重复行。正式导入沿用预检、确认、备份和事务回滚；自动纳入基础资料批量导入导出。
+- 核价为原币参考价，保留含税与审核状态；不自动换算税/汇率、不改实际采购统计。此次仅新增空表，原工作簿 148 条记录仅用于隔离验证。
+- 已更新 mfg-cost-data SKILL、维度/事实参考、数据字典和业务域地图。迁移文件：database/migrations/20260929_create_material_price.sql。
+- 构建含 ExcelDataReader 3.8.0；部署必须同步 FinanceApi.dll、FinanceApi.deps.json 和 ExcelDataReader.dll。
+- 后端 SHA-256：15a316a4bcc3ca0c23d3c2732643d9cecfd9c743ae8e2c628c26be696dd2c3ec；前端 index SHA-256：3d697dcb6e3548554f76c59ed759ff930f6320fccf1c7952f3673e5985cf83af。
+- 备份目录：/var/backups/finance-system/material-price-20260929-v1；发布清单：D:/mgy/.deploy/finance-cloud/material-price-20260929-v1/deployment-manifest.txt。
+
+
+## 2026-09-29 基础资料批量导入导出（最新）
+
+- 明细查询新增整批入口，范围为全部 `dim_` 表：一个 ZIP 导出，每表一个 CSV；支持导入 ZIP 或多个 CSV。批量回导保留英文文件名和全部表头；原单表模板导入继续保留。
+- 整批事务预检回滚后展示各表行数；确认后自动备份并一次提交，任一表失败整批回滚。覆盖带主键表时保留已被引用的键，禁止级联删除业务数据。
+- 前端 index SHA-256：`b97bf5a89637e419e2d4d93cb62d17b5635717896733ecedcde320aec0e53695`；后端 DLL SHA-256：`99e4513109245c877a003fe0220e86f4bed24aedee0543e5e071b9ad7198ba51`。
+- 隔离数据库真实处理器测试、UI 状态与布局检查、前后端构建通过。线上全部前端资源指纹、API/数据库健康、新接口未登录401检查通过。本地运行实例已同步。
+- 发布记录：`D:/mgy/.deploy/finance-cloud/detail-batch-20260929-v1/deployment-manifest.txt`；云端备份：`/var/backups/finance-system/detail-batch-20260929-v1/`。
+
+## 2026-09-29 采购当前明细导出（最新）
+
+- 本地和云端已同步：在“跨月采购价格变化”的视图切换左侧增加“导出当前明细”。CSV 跟随当前视图、筛选、排序和金额单位，包含全部分页。
+- 前端 index.html SHA-256：`51568b41bee289c8dd8c71c35582b4332895f84eb8b4223dba9fe4c8160755e9`。
+- 后端未改动，现场 SHA-256：`aab7f7c7438530d2087c8576800eb9dbca542106c6cede9904a26f9619c4504d`。
+- 专项导出测试、生产构建、线上全部发布文件指纹及 API/数据库健康检查通过。
+- 发布记录：`D:/mgy/.deploy/finance-cloud/purchase-current-export-20260929-v1/deployment-manifest.txt`；备份：`/var/backups/finance-system/purchase-current-export-20260929-v1/frontend.tgz`。
+
+## 2026-09-15 最新部署：原变动费用转入固定成本
+
+- 已部署 `cvp-fixed-transfer-20260915-v1` 到 `49.234.53.40`，代码、前端、取值逻辑说明模块与运行时 Skill 同步。
+- 变动成本仍仅取四项销售快照；固定成本改为费用结构中固定成本、固定费用、变动成本、变动费用四类合计。原变动费用池整体转入固定成本，不分摊到 SKU；不改费用维度原分类，不含损益类。
+- 与最初“销售四项成本 + 变动费用池”的 CVP 模型相比，本次一减一加保持总成本及模型营业利润一致，保本指标按新固定成本重算。
+- 2026-08 / 全部公司：变动成本 1,279,873.94 元；固定成本 966,230.27 元（原 775,163.81 元 + 转入 191,066.46 元）；边际贡献率 21.86045%；保本收入 4,419,992.62 元，保本销量约 10,870 件。
+- 后端 DLL SHA-256：`faae498d5d6f7eed22f0ee7d5ca92604a189e5ae95111c07c4fa9e1f1acb639b`。
+- 前端 index.html SHA-256：`5ec4c6298f3ca2c49c48aab43c681bc9305e826fe84e2dfef28fe3bc23611894`。
+- 验证：前后端构建、Skill 校验通过；12 组原口径基线及发布后专项对账通过（含费用总额、固定成本、全部 SKU、保本指标、负边际贡献、空期间）；线上只读冒烟 39 通过、51 跳过、0 失败；公开页面资源与发布包一致。
+- 记录：`D:/mgy/.deploy/finance-cloud/cvp-fixed-transfer-20260915-v1/deployment-manifest.txt`。
+- 回滚：`bash /tmp/finance-cvp-fixed-transfer-20260915-v1/rollback.sh`；备份 `/var/backups/finance-system/cvp-fixed-transfer-20260915-v1/`。
+
+## 2026-09-15 历史部署：本量利仅取销售四项成本
+
+- 已部署 `cvp-four-costs-20260915-v2` 到 `49.234.53.40`，后端、前端及运行时 mfg-cost-data Skill 已同步。
+- 变动成本仅取直接材料、委外加工、机加人工、包装人工四项销售快照；移除费用池叠加、SKU 公共费用分摊及 API `variableExpense` 字段。固定成本归集口径保持原规则。
+- 页面统一称“变动成本”，卡片说明为“仅销售四项成本”；取值逻辑说明模块与 Skill 公式、SQL 示例同步更新。
+- 2026-08 / 全部公司：变动成本 1,279,873.94 元，边际贡献率 21.86045%；旧版计入的额外费用 191,066.46 元已排除。
+- 后端 DLL SHA-256：`b2de627676fbce8f78ab91ac73fcdc6150351277dc7b0c5a0864cfacb0926c84`。
+- 前端 index.html SHA-256：`559884c5ed56ac16f7b186caa43b0dafa515619edde2010e32155577d8d472f2`。
+- 验证：前后端构建、Skill 校验通过；线上 12 组月份/公司及全部 SKU 专项对账通过，覆盖负边际贡献和空期间；只读冒烟 39 通过、51 跳过、0 失败；公开 CVP/取值说明资源指纹一致。
+- 记录：`D:/mgy/.deploy/finance-cloud/cvp-four-costs-20260915-v2/deployment-manifest.txt`。
+- 回滚：`bash /tmp/finance-cvp-four-costs-20260915-v2/rollback.sh`；备份 `/var/backups/finance-system/cvp-four-costs-20260915-v2/`。
+
+## 2026-09-12 历史部署：库龄明细导出
+
+- 已部署 `aging-detail-export-20260912-v1` 到 `49.234.53.40`，仅更新前端。
+- 库龄明细筛选条件左侧增加“导出明细”：按当前筛选导出全部记录，CSV 使用当前金额单位，缺失成本留空。
+- 当前前端 index.html SHA-256：`01085c81c15bf7993d46f018071ab79e54527ee56f23c2a6b09d5bb17840bded`。
+- 当前后端 DLL SHA-256：`271b43344e8ac3d21a2d97b1073cd76fea218d112117c3719eb31672d8b5eff3`。
+- 验证：前端构建和 CSV 行为测试通过；线上静态资源指纹一致、API/数据库健康；只读冒烟 39 通过、51 跳过、0 失败。
+- 记录：`D:/mgy/.deploy/finance-cloud/aging-detail-export-20260912-v1/deployment-manifest.txt`。
+- 回滚：`bash /tmp/finance-aging-detail-export-20260912-v1/rollback.sh`；备份 `/var/backups/finance-system/aging-detail-export-20260912-v1/frontend.tgz`。
+
+
+## 2026-09-12 历史部署：导入未匹配数据清单
+
+- 已部署 `unmatched-import-20260912-v1` 到 `49.234.53.40`，以下为当前指纹，旧日期章节保留为历史记录。
+- 后端 DLL SHA-256：`271b43344e8ac3d21a2d97b1073cd76fea218d112117c3719eb31672d8b5eff3`。
+- 前端 index.html SHA-256：`8f34a6da907dea92853121db96b96538655d0970e566aaf1aafa5b898a34cf55`。
+- 库龄、品号信息缺口支持全部记录导出；销售无生效价格、未匹配基准价格、库存标准成本映射五类缺口同步支持。原销售标准成本导出保留。
+- 导出使用本次预检/导入响应的清单；更换文件、表、导入模式或重新校验时清除旧清单。错误提示旁提供 CSV 导出，非阻断缺口在预检/成功结果旁提供导出。
+- 验证：前后端构建成功；只读冒烟 39 通过、51 跳过、0 失败；CSV 行数/转义/状态测试与隔离临时 SQL 表测试通过。线上服务、数据库健康且启动错误为 0。
+- 部署记录：`D:/mgy/.deploy/finance-cloud/unmatched-import-20260912-v1/deployment-manifest.txt`。
+- 回滚：`bash /tmp/finance-unmatched-import-20260912-v1/rollback.sh`；备份 `/var/backups/finance-system/unmatched-import-20260912-v1/`。
+
+
 > 更新日期：2026-08-25
 > 项目版本：v0.9.13
 > 项目根目录：`D:\mgy\财务经营分析系统`  
@@ -24,10 +198,10 @@
 - **云端部署的目录结构、构建/部署/回滚流程、指纹校验，见专档 [`云端部署说明.md`](云端部署说明.md)**（要部署云服务器时先读它，不要每次重新探索）。
 - 腾讯云地址：`49.234.53.40`；应用目录：`/opt/finance-system`。
 - SSH 密钥（Windows）：`D:\mgy\.deploy\finance-cloud\id_ed25519`；`scp`/`ssh` 必须带 `-i` 该密钥，否则命令会挂起等密码。
-- 当前线上后端 DLL SHA-256：`25a1baf76a047784f56d9d9c7f905a036a3ed981c087eac630810f1f62b904b0`（2026-08-25 `monitoring-long-task-20260825-v1`：AI 流式/设计生成长任务从普通接口 P95 中分离）。上一版 `0aca7bebdcbf8ae79857732239f4edc57680cde5fbf0be2d3eb370796b2cbb3f`。
-- 当前线上前端 `index.html` SHA-256：`1d9f13363cfee158e8c95a0621e44dcfc9f1b5d4663b4b695e3f3009e6b7490a`（运行监控新增长任务计数和独立页签）。
+- 当前线上后端 DLL SHA-256：`faae498d5d6f7eed22f0ee7d5ca92604a189e5ae95111c07c4fa9e1f1acb639b`（cvp-fixed-transfer-20260915-v1）。
+- 当前线上前端 `index.html` SHA-256：`5ec4c6298f3ca2c49c48aab43c681bc9305e826fe84e2dfef28fe3bc23611894`（固定成本含原变动费用池）。
 - 当前线上 nginx 主配置 SHA-256：`cba7024048ce30d45c9f91cc5dd3c9730cd9e60d0b2cdbd6d48977662113ae00`；HTTPS 响应已启用同源脚本/连接约束的 CSP。
-- 当前线上 `mfg-cost-data/SKILL.md` SHA-256：`3705e8105367b93f01aa69e7495f7d0b17705817643820d798707a308c5d5fc1`（2026-08-24：成品直接材料、委外加工和标准人工统一有效标准成本口径）。配套字典：`reference/dimensions.md` `8ea2ca61…`、`reference/facts.md` `954be03c…`。
+- 当前线上 `mfg-cost-data/SKILL.md` SHA-256：`b6450e24b76502a7ec8a50ef602d6f0688da9545add740146011ed028b967112`；`reference/facts.md`：`28eba055575f23d49bfb8973fd68ab74fb6ec73494f8f4dc46005c373b37dc2b`（原变动费用转入固定成本）。
 - 当前线上 `slide-design/SKILL.md` SHA-256：`6bbb771d421e43521ee9cf0ef2dca682b685387fb78f1f8da11ffc9acc835486`（2026-08-18 热更新：铁律 4 对比度、图表标签色、禁止 absolute；**不编译、不重启**）。本地工作区应与之一致。
 - 最新部署记录：[`monitoring-long-task-20260825-v1/deployment-manifest.txt`](../.deploy/finance-cloud/monitoring-long-task-20260825-v1/deployment-manifest.txt)（上一成功版 [`dim-product-five-column-csv-20260825-v2`](../.deploy/finance-cloud/dim-product-five-column-csv-20260825-v2/deployment-manifest.txt)）。
 - 云端备份：`/var/backups/finance-system/monitoring-long-task-20260825-v1/`。

@@ -1,4 +1,4 @@
-<script setup>
+﻿<script setup>
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { changePassword, clearStoredSession, getCompanies, getInventoryPeriods, getPeriods, getStoredUser, getWarehouses, logout, storeSession } from './api'
 import Ai from './views/Ai.vue'
@@ -12,6 +12,7 @@ const BudgetFill = defineAsyncComponent(() => import('./views/BudgetFill.vue'))
 const CashFlow = defineAsyncComponent(() => import('./views/CashFlow.vue'))
 const Cvp = defineAsyncComponent(() => import('./views/Cvp.vue'))
 const DetailQuery = defineAsyncComponent(() => import('./views/DetailQuery.vue'))
+const BomManagement = defineAsyncComponent(() => import('./views/BomManagement.vue'))
 const Inventory = defineAsyncComponent(() => import('./views/Inventory.vue'))
 const DataLogicGuide = defineAsyncComponent(() => import('./views/DataLogicGuide.vue'))
 const LlmConfig = defineAsyncComponent(() => import('./views/LlmConfig.vue'))
@@ -105,6 +106,7 @@ const groups = [
       { key: 'cvp', permission: 'cvp', icon: '△', name: '本量利分析', comp: Cvp, period: true },
       { key: 'sales-analysis', permission: 'overview', icon: '↗', name: '销售分析', comp: SalesAnalysis, period: true },
       { key: 'sku-profitability', permission: 'overview', icon: '◇', name: 'SKU 盈利', comp: SkuProfitability, period: true },
+      { key: 'bom', permission: 'detailview', icon: '料', name: 'BOM 核价基础', badge: '开发中', comp: BomManagement },
       { key: 'prod', permission: 'prod', icon: '▣', name: '生产成本', comp: Production, period: true },
       { key: 'outsourcing-payment', permission: 'outsourcing', icon: '￥', name: '委外付款', comp: OutsourcingPayment, period: true },
       { key: 'purchase-analysis', permission: 'outsourcing', icon: '购', name: '采购分析', comp: PurchaseAnalysis, period: true },
@@ -115,7 +117,10 @@ const groups = [
   {
     title: '数据导入导出',
     items: [
-      { key: 'detail-query', permission: 'detailview', icon: '≣', name: '明细查询', comp: DetailQuery }
+      { key: 'detail-query', permission: 'detailview', icon: '≣', name: '明细查询', comp: DetailQuery, children: [
+        { key: 'detail-dim', permission: 'detailview', icon: '◇', name: '维度表库', comp: DetailQuery, props: { tableType: 'dim' } },
+        { key: 'detail-fact', permission: 'detailview', icon: '▤', name: '事实表库', comp: DetailQuery, props: { tableType: 'fact' } }
+      ] }
     ]
   },
   {
@@ -159,8 +164,9 @@ const canUseAi = computed(() => canAccess('ai') && scopeAllows({ key: 'ai' }))
 const visibleGroups = computed(() => groups
   .map((group) => ({ ...group, items: group.items.filter((item) => canAccess(item.permission || item.key) && scopeAllows(item)) }))
   .filter((group) => group.items.length))
-const allItems = computed(() => visibleGroups.value.flatMap((group) => group.items))
+const allItems = computed(() => visibleGroups.value.flatMap((group) => group.items.flatMap((item) => [item, ...(item.children || [])])))
 const active = ref(new URLSearchParams(location.search).get('m') || 'overview')
+if (active.value === 'material-prices') { active.value = 'detail-dim'; drill.value = { module: 'detail-dim', table: 'dim_material_unit_price' } }
 const moduleViewStates = new Map()
 const open = ref(Object.fromEntries(groups.map((group) => [group.title, true])))
 
@@ -627,15 +633,23 @@ function closeMobilePanelsOnDesktop() {
               <span class="caret" :class="{ closed: !open[group.title] }">⌃</span>
             </div>
             <div v-show="open[group.title]" class="groupitems icon-grid">
-              <a
-                v-for="item in group.items"
-                :key="item.key"
-                :class="{ on: active === item.key }"
-                @click="selectItem(item)"
-              >
-                <span class="ic">{{ item.icon }}</span>
-                <span class="navtxt">{{ item.name }}</span>
-              </a>
+              <template v-for="item in group.items" :key="item.key">
+                <a :class="{ on: active === item.key }" @click="selectItem(item)">
+                  <span class="ic">{{ item.icon }}</span>
+                  <span class="navtxt">{{ item.name }}<span v-if="item.badge" class="nav-badge">{{ item.badge }}</span></span>
+                  <span v-if="item.children" class="nav-parent-caret">⌄</span>
+                </a>
+                <a
+                  v-for="child in item.children || []"
+                  :key="child.key"
+                  class="nav-child"
+                  :class="{ on: active === child.key }"
+                  @click="selectItem(child)"
+                >
+                  <span class="ic">{{ child.icon }}</span>
+                  <span class="navtxt">{{ child.name }}</span>
+                </a>
+              </template>
             </div>
           </div>
         </nav>

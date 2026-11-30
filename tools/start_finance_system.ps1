@@ -25,23 +25,46 @@ $backendProject = Join-Path $backend "FinanceApi.csproj"
 $backendDll = Join-Path $backend "bin\Debug\net10.0\FinanceApi.dll"
 $databasePasswordFile = "C:\ProgramData\FinanceApi\database-password.dpapi"
 
-$node = $null
-$nodeVersionRoots = @(
-    (Join-Path $env:USERPROFILE ".workbuddy\binaries\node\versions"),
-    (Join-Path $workspace ".workbuddy\binaries\node\versions")
-)
-foreach ($nodeVersions in $nodeVersionRoots) {
-    if (-not [string]::IsNullOrWhiteSpace($node) -or -not (Test-Path -LiteralPath $nodeVersions)) { continue }
-    $node = Get-ChildItem -LiteralPath $nodeVersions -Directory |
-        Sort-Object Name -Descending |
-        ForEach-Object { Join-Path $_.FullName "node.exe" } |
-        Where-Object { Test-Path -LiteralPath $_ } |
+function Resolve-NodeExecutable([string]$WorkspaceDir) {
+    if (-not [string]::IsNullOrWhiteSpace($env:FINANCE_NODE_EXE) -and (Test-Path -LiteralPath $env:FINANCE_NODE_EXE)) {
+        return $env:FINANCE_NODE_EXE
+    }
+
+    $standardCandidates = @(
+        (Join-Path $env:ProgramFiles "nodejs\node.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "nodejs\node.exe")
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    foreach ($candidate in $standardCandidates) {
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+
+    $toolsDir = Join-Path $WorkspaceDir ".tools"
+    if (Test-Path -LiteralPath $toolsDir) {
+        $bundledNode = Get-ChildItem -LiteralPath $toolsDir -Directory -Filter "node-*" -ErrorAction SilentlyContinue |
+            Sort-Object {
+                if ($_.Name -match 'v?(\d+)\.(\d+)\.(\d+)') {
+                    [version]("$($Matches[1]).$($Matches[2]).$($Matches[3])")
+                }
+                else {
+                    [version]"0.0.0"
+                }
+            } -Descending |
+            ForEach-Object { Join-Path $_.FullName "node.exe" } |
+            Where-Object { Test-Path -LiteralPath $_ } |
+            Select-Object -First 1
+        if (-not [string]::IsNullOrWhiteSpace($bundledNode)) { return $bundledNode }
+    }
+
+    $pathNodes = @(Get-Command node.exe -All -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -Unique)
+    $preferredPathNode = $pathNodes |
+        Where-Object { $_ -notmatch '[\\/]\.workbuddy[\\/]|[\\/]\.cache[\\/]' } |
         Select-Object -First 1
+    if (-not [string]::IsNullOrWhiteSpace($preferredPathNode)) { return $preferredPathNode }
+
+    return ($pathNodes | Select-Object -First 1)
 }
-if ([string]::IsNullOrWhiteSpace($node)) {
-    $nodeCommand = Get-Command node.exe -ErrorAction SilentlyContinue
-    if ($null -ne $nodeCommand) { $node = $nodeCommand.Source }
-}
+
+$node = Resolve-NodeExecutable $workspace
 
 $proxyScript = Join-Path $PSScriptRoot "ai_https_proxy.mjs"
 $viteScript = Join-Path $frontend "node_modules\vite\bin\vite.js"
@@ -229,6 +252,7 @@ try {
     Require-Path $backendProject "后端项目"
     Require-Path $databasePasswordFile "受 Windows 保护的数据库连接密钥"
     Require-Path $node "Node.js 运行程序"
+    Write-Host "[环境] Node.js：$node" -ForegroundColor DarkGray
     Require-Path $proxyScript "AI 转发脚本"
     Require-Path $viteScript "前端 Vite 程序"
     New-Item -ItemType Directory -Path $logDir -Force | Out-Null

@@ -18,10 +18,38 @@ if ($AllowRemote -and -not $Integration) {
 }
 
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
-if (-not $dotnet) { $dotnet = 'D:\mgy\.dotnet\dotnet.exe' }
-$node = (Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
-if (-not $node) { $node = 'C:\Users\Administrator\.workbuddy\binaries\node\versions\22.22.2\node.exe' }
+$workspace = Split-Path -Parent $root
+$dotnet = Join-Path $workspace '.dotnet\dotnet.exe'
+if (-not (Test-Path -LiteralPath $dotnet)) {
+  $dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+}
+$node = $null
+if (-not [string]::IsNullOrWhiteSpace($env:FINANCE_NODE_EXE) -and (Test-Path -LiteralPath $env:FINANCE_NODE_EXE)) {
+  $node = $env:FINANCE_NODE_EXE
+}
+if (-not $node) {
+  foreach ($candidate in @((Join-Path $env:ProgramFiles 'nodejs\node.exe'), (Join-Path ${env:ProgramFiles(x86)} 'nodejs\node.exe'))) {
+    if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate)) { $node = $candidate; break }
+  }
+}
+if (-not $node) {
+  $toolsDir = Join-Path $workspace '.tools'
+  if (Test-Path -LiteralPath $toolsDir) {
+    $node = Get-ChildItem -LiteralPath $toolsDir -Directory -Filter 'node-*' -ErrorAction SilentlyContinue |
+      Sort-Object {
+        if ($_.Name -match 'v?(\d+)\.(\d+)\.(\d+)') { [version]("$($Matches[1]).$($Matches[2]).$($Matches[3])") }
+        else { [version]'0.0.0' }
+      } -Descending |
+      ForEach-Object { Join-Path $_.FullName 'node.exe' } |
+      Where-Object { Test-Path -LiteralPath $_ } |
+      Select-Object -First 1
+  }
+}
+if (-not $node) {
+  $pathNodes = @(Get-Command node.exe -All -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -Unique)
+  $node = ($pathNodes | Where-Object { $_ -notmatch '[\\/]\.workbuddy[\\/]|[\\/]\.cache[\\/]' } | Select-Object -First 1)
+  if (-not $node) { $node = ($pathNodes | Select-Object -First 1) }
+}
 if (-not (Test-Path -LiteralPath $dotnet)) { throw "dotnet was not found: $dotnet" }
 if (-not (Test-Path -LiteralPath $node)) { throw "Node.js was not found: $node" }
 

@@ -49,6 +49,17 @@ public sealed class BackupBusyException : Exception
 
 public sealed class DatabaseBackupService
 {
+    const int MaxFailedMetadataFiles = 10;
+    static readonly TimeSpan[] ScheduledRetryBackoff =
+    [
+        TimeSpan.FromMinutes(5),
+        TimeSpan.FromMinutes(15),
+        TimeSpan.FromMinutes(30),
+        TimeSpan.FromHours(1),
+        TimeSpan.FromHours(2),
+        TimeSpan.FromHours(4)
+    ];
+
     readonly string _connectionString;
     readonly NpgsqlConnectionStringBuilder _connection;
     readonly string _host;
@@ -59,8 +70,12 @@ public sealed class DatabaseBackupService
     readonly BackupOptions _options;
     readonly string _backupDirectory;
     readonly SemaphoreSlim _operationLock = new(1, 1);
+    readonly object _scheduleStateLock = new();
     readonly JsonSerializerOptions _json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     volatile string? _activeOperation;
+    int _consecutiveScheduledFailures;
+    DateOnly? _scheduledBackoffDate;
+    DateTime? _nextScheduledRetryAt;
 
     public DatabaseBackupService(string connectionString, BackupOptions options, string contentRoot)
     {
@@ -111,12 +126,15 @@ public sealed class DatabaseBackupService
             .Select(x => new { x.FileName, Result = x.LastRestoreDrill })
             .FirstOrDefault();
         var totalBytes = backups.Where(x => x.Success).Sum(x => x.SizeBytes);
+        var (consecutiveScheduledFailures, nextScheduledRetryAt) = GetScheduledBackoffSnapshot();
         return new
         {
             checkedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
             enabled = _options.Enabled,
             schedule = _options.DailyAt,
             nextRunAt = GetNextRunAt(),
+            nextScheduledRetryAt,
+            consecutiveScheduledFailures,
             retentionDays = _options.RetentionDays,
             maxFiles = _options.MaxFiles,
             directory = _backupDirectory,
@@ -219,6 +237,7 @@ public sealed class DatabaseBackupService
                 await ComputeSha256Async(backupPath, cancellationToken), _sourceDatabase, reason, true, null, null,
                 snapshotManifest);
             await WriteMetadataAsync(metadataPath, metadata, cancellationToken);
+            ResetScheduledBackoff();
             await ApplyRetentionAsync(fileName, cancellationToken);
             return metadata;
         }
@@ -227,6 +246,9 @@ public sealed class DatabaseBackupService
             TryDelete(backupPath);
             var failed = new BackupMetadata(fileName, createdAt, 0, "", _sourceDatabase, reason, false, ex.Message, null);
             await WriteMetadataAsync(metadataPath, failed, CancellationToken.None);
+            if (string.Equals(reason, "scheduled", StringComparison.OrdinalIgnoreCase))
+                RecordScheduledFailure(createdAt);
+            try { await PruneFailedMetadataAsync(fileName, CancellationToken.None); } catch { }
             throw;
         }
         finally
@@ -353,7 +375,102 @@ public sealed class DatabaseBackupService
         if (!TimeOnly.TryParse(_options.DailyAt, out var schedule)) schedule = new TimeOnly(2, 0);
         var now = DateTime.Now;
         if (TimeOnly.FromDateTime(now) < schedule) return false;
-        return !(await ListAsync(cancellationToken)).Any(x => x.Success && x.CreatedAt.Date == now.Date);
+
+        var today = DateOnly.FromDateTime(now);
+        lock (_scheduleStateLock)
+        {
+            if (_scheduledBackoffDate.HasValue && _scheduledBackoffDate.Value != today)
+            {
+                _consecutiveScheduledFailures = 0;
+                _scheduledBackoffDate = null;
+                _nextScheduledRetryAt = null;
+            }
+            if (_nextScheduledRetryAt is { } retryAt && now < retryAt)
+                return false;
+        }
+
+        var backups = await ListAsync(cancellationToken);
+        if (backups.Any(x => x.Success && x.CreatedAt.Date == now.Date))
+        {
+            ResetScheduledBackoff();
+            return false;
+        }
+
+        // Cross-restart guard: if a scheduled backup already failed moments ago, wait at least one backoff window.
+        var latestFailedScheduled = backups.FirstOrDefault(x =>
+            !x.Success
+            && x.CreatedAt.Date == now.Date
+            && string.Equals(x.Reason, "scheduled", StringComparison.OrdinalIgnoreCase));
+        if (latestFailedScheduled != null)
+        {
+            var earliestRetry = latestFailedScheduled.CreatedAt.Add(ScheduledRetryBackoff[0]);
+            if (now < earliestRetry)
+            {
+                lock (_scheduleStateLock)
+                {
+                    if (_nextScheduledRetryAt == null || _nextScheduledRetryAt < earliestRetry)
+                    {
+                        _scheduledBackoffDate = today;
+                        _nextScheduledRetryAt = earliestRetry;
+                        if (_consecutiveScheduledFailures == 0) _consecutiveScheduledFailures = 1;
+                    }
+                }
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public async Task CleanupFailedMetadataAsync(CancellationToken cancellationToken = default)
+    {
+        if (!await _operationLock.WaitAsync(0, cancellationToken)) return;
+        try
+        {
+            await PruneFailedMetadataAsync(null, cancellationToken);
+        }
+        finally
+        {
+            _operationLock.Release();
+        }
+    }
+
+    void RecordScheduledFailure(DateTime failedAt)
+    {
+        var today = DateOnly.FromDateTime(failedAt);
+        lock (_scheduleStateLock)
+        {
+            if (_scheduledBackoffDate != today)
+            {
+                _scheduledBackoffDate = today;
+                _consecutiveScheduledFailures = 0;
+            }
+            _consecutiveScheduledFailures++;
+            var delay = ScheduledRetryBackoff[Math.Min(_consecutiveScheduledFailures - 1, ScheduledRetryBackoff.Length - 1)];
+            _nextScheduledRetryAt = failedAt.Add(delay);
+        }
+    }
+
+    void ResetScheduledBackoff()
+    {
+        lock (_scheduleStateLock)
+        {
+            _consecutiveScheduledFailures = 0;
+            _scheduledBackoffDate = null;
+            _nextScheduledRetryAt = null;
+        }
+    }
+
+    (int ConsecutiveFailures, DateTime? NextRetryAt) GetScheduledBackoffSnapshot()
+    {
+        var now = DateTime.Now;
+        var today = DateOnly.FromDateTime(now);
+        lock (_scheduleStateLock)
+        {
+            if (_scheduledBackoffDate != today) return (0, null);
+            var nextRetry = _nextScheduledRetryAt is { } retryAt && retryAt > now ? retryAt : (DateTime?)null;
+            return (_consecutiveScheduledFailures, nextRetry);
+        }
     }
 
     DateTime? GetNextRunAt()
@@ -516,6 +633,88 @@ public sealed class DatabaseBackupService
             TryDelete(SafeBackupPath(backup.FileName));
             TryDelete(SafeBackupPath(backup.FileName) + ".json");
         }
+        await PruneFailedMetadataAsync(null, cancellationToken);
+    }
+
+    async Task PruneFailedMetadataAsync(string? keepFileName, CancellationToken cancellationToken)
+    {
+        var failedEntries = new List<(string MetadataPath, BackupMetadata Metadata)>();
+        foreach (var path in Directory.EnumerateFiles(_backupDirectory, "*.json", SearchOption.TopDirectoryOnly))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var metadata = JsonSerializer.Deserialize<BackupMetadata>(await File.ReadAllTextAsync(path, cancellationToken), _json);
+                if (metadata is { Success: false })
+                    failedEntries.Add((path, metadata));
+            }
+            catch (JsonException) { }
+            catch (IOException) { }
+        }
+
+        if (failedEntries.Count > 0)
+        {
+            var ordered = failedEntries
+                .OrderByDescending(x => keepFileName != null && x.Metadata.FileName.Equals(keepFileName, StringComparison.OrdinalIgnoreCase))
+                .ThenByDescending(x => x.Metadata.CreatedAt)
+                .ToList();
+
+            var cutoff = DateTime.Now.AddDays(-_options.RetentionDays);
+            var seenScheduledDailyErrors = new HashSet<(DateTime Date, string Error)>();
+            var keptCount = 0;
+
+            foreach (var (metadataPath, metadata) in ordered)
+            {
+                var isKeepTarget = keepFileName != null
+                    && metadata.FileName.Equals(keepFileName, StringComparison.OrdinalIgnoreCase);
+
+                var isDuplicateScheduledDailyError = false;
+                if (string.Equals(metadata.Reason, "scheduled", StringComparison.OrdinalIgnoreCase))
+                {
+                    var key = (metadata.CreatedAt.Date, (metadata.Error ?? "").Trim());
+                    if (!seenScheduledDailyErrors.Add(key))
+                        isDuplicateScheduledDailyError = true;
+                }
+
+                var shouldDelete = !isKeepTarget && (
+                    isDuplicateScheduledDailyError
+                    || metadata.CreatedAt < cutoff
+                    || keptCount >= MaxFailedMetadataFiles);
+
+                if (shouldDelete)
+                {
+                    TryDelete(metadataPath);
+                    TryDeleteEmptyDump(metadata.FileName);
+                }
+                else
+                {
+                    keptCount++;
+                }
+            }
+        }
+
+        var staleTmpCutoff = DateTime.UtcNow.AddHours(-1);
+        foreach (var tmpPath in Directory.EnumerateFiles(_backupDirectory, "*.tmp", SearchOption.TopDirectoryOnly))
+        {
+            try
+            {
+                if (File.GetLastWriteTimeUtc(tmpPath) < staleTmpCutoff)
+                    TryDelete(tmpPath);
+            }
+            catch { }
+        }
+    }
+
+    void TryDeleteEmptyDump(string fileName)
+    {
+        try
+        {
+            var path = SafeBackupPath(fileName);
+            var info = new FileInfo(path);
+            if (info.Exists && info.Length == 0)
+                info.Delete();
+        }
+        catch { }
     }
 
     async Task WriteMetadataAsync(string path, BackupMetadata metadata, CancellationToken cancellationToken)
@@ -560,6 +759,9 @@ public sealed class DatabaseBackupWorker : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken);
+        try { await _backup.CleanupFailedMetadataAsync(stoppingToken); }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+        catch { }
         using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
         do
         {

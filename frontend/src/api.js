@@ -52,6 +52,19 @@ api.interceptors.response.use(response => response, error => {
 export const getPeriods = () => api.get('/overview/periods').then(r => r.data)
 export const getCompanies = () => api.get('/overview/companies').then(r => r.data)
 export const getOverview = (period, company) => api.get('/overview', { params: { period, company } }).then(r => r.data)
+export const getOverviewDrilldown = (params) => api.get('/overview/drilldown', { params }).then(r => r.data)
+export const getExpenseDetailMappings = () => api.get('/expense-detail/mappings').then(r => r.data)
+export const importExpenseDetails = ({ period, company, refreshMode = 'subjects', allowCostFallback = false, confirm = false, previewToken = '', files = [] }) => {
+  const form = new FormData()
+  form.append('period', period)
+  form.append('company', company)
+  form.append('refreshMode', refreshMode)
+  if (confirm) form.append('previewToken', previewToken)
+  form.append('allowCostFallback', String(allowCostFallback))
+  form.append('confirm', String(confirm))
+  for (const file of files) form.append('files', file)
+  return api.post('/expense-detail/import', form, { timeout: 180000 }).then(r => r.data)
+}
 export const getDetailTables = () => api.get('/detail/tables').then(r => r.data)
 export const clearDetailTable = (table) => {
   const form = new FormData()

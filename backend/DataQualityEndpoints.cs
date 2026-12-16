@@ -349,6 +349,26 @@ public static class DataQualityEndpoints
             "费用一级/二级科目无法匹配费用结构，CVP 固定成本归集可能遗漏。", "在费用结构维度补充科目映射。",
             @"SELECT COUNT(*)::bigint FROM fact_expense e WHERE NOT EXISTS(SELECT 1 FROM dim_expense_structure d WHERE d.""一级科目""=e.""一级科目"" AND d.""二级科目""=e.""二级科目"")",
             @"SELECT e.""月份"",e.""公司"",e.""一级科目"",e.""二级科目"",e.""金额"" FROM fact_expense e WHERE NOT EXISTS(SELECT 1 FROM dim_expense_structure d WHERE d.""一级科目""=e.""一级科目"" AND d.""二级科目""=e.""二级科目"") LIMIT 10"));
+        rules.Add(new QualityRule("expense_detail_reconcile_mismatch", "fact_expense_detail", "期间费用发生明细", "reference", "warning", "费用明细与利润表汇总额存在差异",
+            "已导入底层凭证/存货单据明细的科目，其明细合计数与 fact_expense 汇总额偏差超过 0.05 元。", "请重新执行该月费用明细导入或核对是否手工改动了 fact_expense。",
+            @"SELECT COUNT(*)::bigint FROM (
+                SELECT d.""月份"", d.""公司"", d.""一级科目"", d.""二级科目"",
+                       SUM(d.""核算金额"")::numeric AS det_amt,
+                       COALESCE((SELECT SUM(e.""金额"")::numeric FROM fact_expense e
+                                 WHERE btrim(e.""月份"")=d.""月份"" AND btrim(e.""公司"")=d.""公司""
+                                   AND btrim(e.""一级科目"")=d.""一级科目"" AND btrim(e.""二级科目"")=d.""二级科目""), 0) AS exp_amt
+                FROM fact_expense_detail d
+                GROUP BY 1,2,3,4
+              ) t WHERE ABS(t.det_amt - t.exp_amt) > 0.05",
+            @"SELECT ""月份"", ""公司"", ""一级科目"", ""二级科目"", det_amt AS ""明细合计"", exp_amt AS ""汇总金额"", (det_amt - exp_amt) AS ""差异"" FROM (
+                SELECT d.""月份"", d.""公司"", d.""一级科目"", d.""二级科目"",
+                       SUM(d.""核算金额"")::numeric AS det_amt,
+                       COALESCE((SELECT SUM(e.""金额"")::numeric FROM fact_expense e
+                                 WHERE btrim(e.""月份"")=d.""月份"" AND btrim(e.""公司"")=d.""公司""
+                                   AND btrim(e.""一级科目"")=d.""一级科目"" AND btrim(e.""二级科目"")=d.""二级科目""), 0) AS exp_amt
+                FROM fact_expense_detail d
+                GROUP BY 1,2,3,4
+              ) t WHERE ABS(t.det_amt - t.exp_amt) > 0.05 LIMIT 10"));
         rules.Add(new QualityRule("outsourcing_weight_missing", "fact_outsourcing_receipt", "委外进货", "reference", "error", "委外品名缺少单位重量",
             "委外品名无法匹配单位重量，按重量计算的加工费会变为零。", "在委外子件重量维度补充品名和重量。",
             @"SELECT COUNT(*)::bigint FROM fact_outsourcing_receipt o WHERE NOT EXISTS(SELECT 1 FROM dim_outsourcing_weight w WHERE w.""品名""=o.""品名"")",

@@ -75,6 +75,8 @@ public sealed class DataScopeGuard
             if (policy.Kind == DataScopeKind.SummaryOnly)
             {
                 if (path.StartsWithSegments("/api/detail")
+                    || path.StartsWithSegments("/api/expense-detail")
+                    || path.StartsWithSegments("/api/overview/drilldown")
                     || path.StartsWithSegments("/api/cashflow")
                     || path.StartsWithSegments("/api/sales-analysis")
                     || path.StartsWithSegments("/api/purchase-analysis")
@@ -119,6 +121,7 @@ public sealed class DataScopeGuard
                 }
 
                 if (path.StartsWithSegments("/api/detail")
+                    || path.StartsWithSegments("/api/expense-detail")
                     || path.StartsWithSegments("/api/inventory")
                     || path == "/api/inventory2"
                     || path.StartsWithSegments("/api/production")
@@ -181,6 +184,7 @@ public sealed class DataScopeGuard
 
     static bool IsCompanyScopedEndpoint(PathString path)
         => path == "/api/overview"
+           || path.StartsWithSegments("/api/overview/drilldown")
            || path == "/api/cashflow"
            || path == "/api/cvp"
            || path.StartsWithSegments("/api/sales-analysis")

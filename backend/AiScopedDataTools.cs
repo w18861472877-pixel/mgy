@@ -25,6 +25,7 @@ public sealed class AiScopedDataTools
         ["fact_payroll"] = "薪资明细",
         ["fact_labor_allocation"] = "人工工时分摊",
         ["fact_expense"] = "期间费用",
+        ["fact_expense_detail"] = "期间费用发生明细",
         ["fact_cash_flow"] = "资金流水",
         ["fact_inventory_aging"] = "存货库龄",
         ["fact_raw_material_inventory"] = "原材料进销存",
@@ -41,6 +42,7 @@ public sealed class AiScopedDataTools
         ["dim_outsourcing_price"] = "委外工艺单价",
         ["dim_outsourcing_weight"] = "委外子件重量",
         ["dim_expense_structure"] = "费用结构",
+        ["dim_expense_mapping"] = "费用科目与单据映射",
         ["dim_labor_activity"] = "工时去向字典",
         ["app_budget"] = "预算"
     };

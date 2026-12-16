@@ -2,6 +2,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
 import { getOverview, fmtMoney, fmtNum, fmtPct, moneyUnit } from '../api'
+import PnlDrillDrawer from '../components/PnlDrillDrawer.vue'
 
 const props = defineProps({
   period: { type: String, default: 'all' },
@@ -966,6 +967,25 @@ onBeforeUnmount(() => {
   flowChart?.dispose()
 })
 
+const drillOpen = ref(false)
+const drillRow = ref(null)
+const isSummaryOnlyScope = computed(() => (props.user?.data_scope || '').trim() === '仅查看汇总')
+
+function canDrillRow(row) {
+  if (isSummaryOnlyScope.value || !row?.key) return false
+  if (row.type === 'subtotal') return false
+  return row.key === 'revenue' ||
+    row.key.startsWith('cost.') ||
+    row.key.startsWith('expense.') ||
+    row.key.startsWith('expenseDetail.')
+}
+
+function openRowDrill(row) {
+  if (!canDrillRow(row)) return
+  drillRow.value = row
+  drillOpen.value = true
+}
+
 watch(() => [props.period, props.company], load)
 watch(() => props.unit, render)
 </script>
@@ -1054,7 +1074,16 @@ watch(() => props.unit, render)
                     <span v-else-if="row.indent" class="row-spacer"></span>
                     {{ row.label }}
                   </td>
-                  <td :class="amountClass(row)">{{ fmtStatementMoney(row.value) }}</td>
+                  <td :class="amountClass(row)">
+                    <button
+                      v-if="canDrillRow(row)"
+                      type="button"
+                      class="drill-amt-btn"
+                      :title="`点击穿透查看「${row.label}」发生明细`"
+                      @click="openRowDrill(row)"
+                    >{{ fmtStatementMoney(row.value) }}</button>
+                    <template v-else>{{ fmtStatementMoney(row.value) }}</template>
+                  </td>
                   <td class="muted">{{ rowRatio(row) }}</td>
                   <td :class="rowPreviousValue(row) == null ? 'muted' : amountClass({ ...row, value: rowPreviousValue(row) })">
                     {{ rowPreviousMoney(row) }}
@@ -1157,6 +1186,15 @@ watch(() => props.unit, render)
         </aside>
       </div>
     </template>
+
+    <PnlDrillDrawer
+      :open="drillOpen"
+      :period="props.period"
+      :company="props.company"
+      :unit="props.unit"
+      :row="drillRow"
+      @close="drillOpen = false"
+    />
   </div>
 </template>
 
@@ -1278,4 +1316,6 @@ watch(() => props.unit, render)
 @container page-content (max-width: 560px){
   .summary-panel{grid-template-columns:1fr}
 }
+.drill-amt-btn{border:none;background:transparent;padding:0;font:inherit;color:inherit;cursor:pointer;text-decoration:underline dotted rgba(148,163,184,.72);text-underline-offset:3px}
+.drill-amt-btn:hover{color:var(--accent-finance,#1d4ed8);text-decoration:underline solid currentColor}
 </style>

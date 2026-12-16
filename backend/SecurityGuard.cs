@@ -224,6 +224,8 @@ public static class SecurityGuard
         if (path.StartsWithSegments("/api/outsourcing-payment")) return "outsourcing";
         if (path.StartsWithSegments("/api/purchase-analysis")) return "outsourcing";
         if (path == "/api/detail/import" || path == "/api/detail/batch-import" || path == "/api/detail/import-template" || path == "/api/detail/clear") return "dataio";
+        if (path.StartsWithSegments("/api/expense-detail"))
+            return HttpMethods.IsGet(request.Method) ? "detailview" : "dataio";
         if (path.StartsWithSegments("/api/detail")) return "detailview";
         if (path.StartsWithSegments("/api/sales-cost"))
             return HttpMethods.IsPost(request.Method) ? "dataio" : "detailview";

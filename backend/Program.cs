@@ -1380,7 +1380,7 @@ static (string CategoryName, string InventoryType) ItemCategoryFromCode(string? 
         _ => ("未识别", "其他")
     };
 }
-static string NormalizeItemMasterCsvForImport(string csvText, out bool normalized)
+static string NormalizeItemMasterCsvForImport(string csvText, out bool normalized, List<string> categoryChanges)
 {
     var rows = ParseCsvRecords(csvText).ToList();
     Dictionary<int, string>? headerByColumn = null;
@@ -1431,13 +1431,10 @@ static string NormalizeItemMasterCsvForImport(string csvText, out bool normalize
         var category = ItemCategoryFromCode(values["品号类别编码"]);
         values["品号类别名称"] = category.CategoryName;
         values["存货分类"] = category.InventoryType;
-        if (items.TryGetValue(values["品号"], out var previous)
-            && !string.Equals(previous["品号类别编码"], values["品号类别编码"], StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException(
-                $"CSV 第 {rowIndex + 1} 行品号 {values["品号"]} 与前一条记录的品号类别编码不一致："
-                + $"{previous["品号类别编码"]} / {values["品号类别编码"]}");
-        if (!items.ContainsKey(values["品号"])) itemOrder.Add(values["品号"]);
-        // ERP 可能导出同品号的历史重行；类别一致时使用文件中最后一条主数据。
+        if (!items.TryGetValue(values["品号"], out var previous)) itemOrder.Add(values["品号"]);
+        else if (!string.Equals(previous["品号类别编码"], values["品号类别编码"], StringComparison.OrdinalIgnoreCase))
+            categoryChanges.Add($"第 {rowIndex + 1} 行 {values["品号"]}：{previous["品号类别编码"]} → {values["品号类别编码"]}");
+        // 同一文件内出现重复品号（如将最新 ERP 导出追贴在旧主数据末尾）时，以后出现的新记录为准覆盖旧记录。
         items[values["品号"]] = values;
     }
     if (items.Count == 0) throw new InvalidDataException("品号信息 CSV 没有可导入的数据");
@@ -2925,6 +2922,7 @@ static string TableCnName(string table) => table switch
     "fact_payroll" => "薪资明细",
     "fact_labor_allocation" => "人工工时分摊",
     "fact_expense" => "期间费用",
+    "fact_expense_detail" => "期间费用发生明细",
     "fact_cash_flow" => "资金流水",
     "fact_inventory_aging" => "存货库龄",
     "fact_raw_material_inventory" => "原材料进销存",
@@ -2944,6 +2942,7 @@ static string TableCnName(string table) => table switch
     "dim_outsourcing_weight" => "委外子件重量",
     "dim_labor_activity" => "工时去向字典",
     "dim_expense_structure" => "费用结构",
+    "dim_expense_mapping" => "费用科目与单据映射",
     "app_metric_target" => "经营指标目标",
     "app_budget" => "预算",
     "app_user" => "账号",
@@ -3604,6 +3603,7 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
                 ? ConvertInventoryCostMappingCsvToCsv(decodedText)
                 : decodedText;
         var csvNormalized = false;
+        var categoryChanges = new List<string>();
         if (isCsv)
         {
             csvText = NormalizeTrailingEmptyCsvColumns(csvText, out var trailingColumnsNormalized);
@@ -3616,7 +3616,7 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
         }
         if (isCsv && string.Equals(table, "dim_item_master", StringComparison.OrdinalIgnoreCase))
         {
-            csvText = NormalizeItemMasterCsvForImport(csvText, out var itemMasterNormalized);
+            csvText = NormalizeItemMasterCsvForImport(csvText, out var itemMasterNormalized, categoryChanges);
             csvNormalized |= itemMasterNormalized;
         }
         if (isCsv && string.Equals(table, "dim_outsourcing_price", StringComparison.OrdinalIgnoreCase))
@@ -3723,7 +3723,8 @@ app.MapPost("/api/detail/import", async (HttpContext ctx) =>
                 exactDuplicatesRemoved,
                 duplicateFile = duplicate != null,
                 previousImport = duplicate,
-                message = (simulation.PreservedRows > 0 ? $"另保留历史库龄仍在使用的 {simulation.PreservedRows:N0} 条旧品号；" : "")
+                message = (categoryChanges.Count > 0 ? $"警告：同品号类别变更 {categoryChanges.Count} 次，按最后一行覆盖，请核对（{string.Join("；", categoryChanges.Take(5))}）；" : "")
+                    + (simulation.PreservedRows > 0 ? $"另保留历史库龄仍在使用的 {simulation.PreservedRows:N0} 条旧品号；" : "")
                     + (table == "dim_standard_hours" ? "单位工时已按小时四舍五入保留4位小数；" : "")
                     + (exactDuplicatesRemoved > 0 ? $"已合并 {exactDuplicatesRemoved} 条完全重复记录；" : "") + (csvNormalized ? "已自动规范化 WPS CSV；" : "")
                     + (salesPricing != null ? $"销售收入已自动处理：实际收入 {salesPricing.ActualRevenueRows:N0} 行、成交单价计算 {salesPricing.TransactionPriceRows:N0} 行、价格表估算 {salesPricing.PriceTableRows:N0} 行；四项成本已按标准成本自动计算 {salesPricing.CostMatchedRows:N0} 行；" : "")
@@ -4170,6 +4171,14 @@ app.MapGet("/api/overview", async (string? period, string? company) =>
     try { using var db = Db(); return Results.Ok(await ComputeOverview(db, NormPeriod(period), NormCompany(company))); }
     catch (Exception ex) { return Results.Problem(ex.ToString()); }
 });
+app.MapExpenseDetailEndpoints(
+    connStr,
+    builder.Environment.ContentRootPath,
+    p => NormPeriod(p),
+    c => NormCompany(c),
+    (p, col) => Where(p, col),
+    c => CompanyAnd(c),
+    col => YmExpr(col));
 
 // ============ 现金流量分析 ============
 app.MapGet("/api/cashflow", async (string? period, string? company) =>

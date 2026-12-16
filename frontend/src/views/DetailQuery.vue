@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import DetailBatch from '../components/DetailBatch.vue'
+import ExpenseDetailImportPanel from '../components/ExpenseDetailImportPanel.vue'
 import MaterialPurchase from '../components/MaterialPurchase.vue'
 import { clearDetailTable, exportDetailTable, exportUnmatchedStandardCosts, getMaterialPurchasePrices, fmtNum, getDetailPreview, getDetailTables, getSalesCostRecalculationPreview, importDetailTable, recalculateSalesCosts } from '../api'
 
@@ -79,6 +80,7 @@ const isSemiFinishedCost = computed(() => selectedTable.value === 'fact_semi_fin
 const isOutsourcingPrice = computed(() => selectedTable.value === 'dim_outsourcing_price')
 const isOutsourcingWeight = computed(() => selectedTable.value === 'dim_outsourcing_weight')
 const isMaterialPrice = computed(() => selectedTable.value === 'dim_material_price')
+const isExpenseDetailImport = computed(() => selectedTable.value === 'fact_expense' || selectedTable.value === 'fact_expense_detail')
 const supportsXlsxImport = computed(() => isLaborAllocation.value || isInventoryCostMapping.value || isMaterialPrice.value)
 const hasImportTemplate = computed(() => ['dim_labor_rate', 'dim_item_route', 'dim_standard_hours'].includes(selectedTable.value) || isLaborAllocation.value || isPayroll.value || isSales.value || isProduct.value || isItemMaster.value || isInventoryAging.value || isInventoryCostMapping.value || isProductPrice.value || isStandardCost.value || isSemiFinishedCost.value || isOutsourcingPrice.value || isOutsourcingWeight.value)
 const salesCostCompany = computed(() => props.company || 'all')
@@ -102,7 +104,7 @@ const inventoryAgingTableAvailable = computed(() =>
 )
 
 const quickPicks = computed(() => {
-  const preferred = ['dim_material_unit_price', 'dim_material_price', 'dim_item_master', 'fact_inventory_aging', 'dim_inventory_cost_mapping']
+  const preferred = ['fact_expense_detail', 'dim_expense_mapping', 'dim_material_unit_price', 'dim_material_price', 'dim_item_master', 'fact_inventory_aging', 'dim_inventory_cost_mapping']
   const picked = preferred
     .map(name => visibleTables.value.find(item => item.name === name))
     .filter(Boolean)
@@ -556,6 +558,14 @@ onMounted(loadTables)
           <div v-if="!canManageData" class="detail-readonly-notice">
             当前账号为只读明细权限：可以查询和导出，但不能导入数据或执行销售成本重算。
           </div>
+
+          <ExpenseDetailImportPanel
+            v-if="isExpenseDetailImport"
+            :period="props.period"
+            :company="props.company"
+            :can-manage="canManageData"
+            @imported="loadTables(); loadPreview(); emit('data-changed', { action: 'import' })"
+          />
 
           <div v-if="canManageData" class="detail-import-box">
             <div class="detail-import-copy">
